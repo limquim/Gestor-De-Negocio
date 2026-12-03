@@ -52,6 +52,20 @@ const LIC = {
     return raw.toUpperCase();
   },
 
+  // Texto práctico para enviar al administrador: incluye ID y nombre del negocio para autocompletar en admin.html
+  deviceShareText() {
+    const id = this.deviceCode();
+    const biz = ((typeof LDB !== 'undefined' && LDB.mem?.settings?.[0]?.business_name) || '').trim();
+    return biz ? `${id} | ${biz}` : id;
+  },
+
+  extractDeviceId(raw) {
+    const s = String(raw || '').trim().toUpperCase();
+    const m = s.match(/DEV-[A-Z0-9-]+/);
+    if (m) return m[0];
+    return s.split(/[|,;\n]/)[0].trim();
+  },
+
   // Extrae los IDs de dispositivos autorizados (acepta 1 o 2+ equipos en payload.dev o payload.devs)
   parseAllowedDevices(payload) {
     if (!payload) return {any: true, list: []};
@@ -420,7 +434,7 @@ const LIC = {
         </div>
       </div>`;
 
-    $('#lgCopyDev').onclick = () => copyText(this.deviceCode(), 'ID de dispositivo copiado');
+    $('#lgCopyDev').onclick = () => copyText(this.deviceShareText(), 'ID y nombre del negocio copiados');
     $('#lgActForm').onsubmit = (e) => {
       e.preventDefault();
       run(async () => {
@@ -517,12 +531,19 @@ async function viewSuscripcion() {
       </div>
     </div>`;
 
-  $('#suCopyDev').onclick = () => copyText(LIC.deviceCode(), 'ID de dispositivo copiado');
+  $('#suCopyDev').onclick = () => copyText(LIC.deviceShareText(), 'ID y nombre del negocio copiados');
+  if ($('#suDev2')) {
+    $('#suDev2').addEventListener('blur', () => {
+      const clean = LIC.extractDeviceId($('#suDev2').value);
+      if (clean) $('#suDev2').value = clean;
+    });
+  }
   if ($('#suWaDuo')) {
     $('#suWaDuo').onclick = () => {
-      const d2 = ($('#suDev2')?.value || '').trim().toUpperCase();
+      const d2 = LIC.extractDeviceId($('#suDev2')?.value || '');
       if (!d2) return toast('Pega primero el ID del 2.º dispositivo (ej: DEV-XXXXXXXX)', true);
       if (d2 === LIC.deviceCode()) return toast('Ese ID es el mismo de este teléfono. Pega el ID del segundo equipo.', true);
+      $('#suDev2').value = d2;
       window.open(LIC.renewWhatsAppUrl(d2), '_blank', 'noopener');
     };
   }
