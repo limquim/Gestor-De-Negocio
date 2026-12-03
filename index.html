@@ -243,13 +243,13 @@ $('#view').addEventListener('change', (e) => {
 async function enter() {
   $('#onboarding').classList.add('hidden');
   $('#app').classList.remove('hidden');
-  await loadModulesConfig();
+  if (typeof loadModulesConfig === 'function') await loadModulesConfig();
   await loadRate();
-  await loadMethods();
+  if (typeof loadMethods === 'function') await loadMethods();
   if (typeof loadBusinessRules === 'function') await loadBusinessRules();
-  await loadRole();
-  applyRoleUI();
-  applyModsUI();
+  if (typeof loadRole === 'function') await loadRole();
+  if (typeof applyRoleUI === 'function') applyRoleUI();
+  if (typeof applyModsUI === 'function') applyModsUI();
   if (typeof LIC !== "undefined") await LIC.checkOnBoot();
   if (typeof GDRIVE !== "undefined" && GDRIVE.state.connected && GDRIVE.hasValidToken()) {
     setTimeout(() => GDRIVE.checkRemoteUpdate({interactive: false}), 2000);
@@ -258,16 +258,6 @@ async function enter() {
   render();
   autoRate().then(() => { if (tab === 'inicio') render(); }).catch(() => {});
 }
-
-run(async () => {
-  db = LDB.createClient();
-  await LDB.ensureReady();
-  if (!LDB.isInitialized()) {
-    showOnboarding();
-  } else {
-    await enter();
-  }
-});
 </script>
 <script src="onboarding.js"></script>
 <script src="escaner.js"></script>
@@ -295,5 +285,17 @@ run(async () => {
 <script src="prestamos.js"></script>
 <script src="configuracion.js"></script>
 <script src="shell.js"></script>
+<script>
+// Arranque garantizado después de cargar y ejecutar todos los módulos de la app
+run(async () => {
+  db = LDB.createClient();
+  await LDB.ensureReady();
+  if (!LDB.isInitialized()) {
+    showOnboarding();
+  } else {
+    await enter();
+  }
+});
+</script>
 </body>
 </html>
