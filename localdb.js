@@ -1725,45 +1725,50 @@ const LDB = {
     if (fnName === 'registrar_prestamo') {
       const lid = this.nextId('loans');
       const kind = P.p_kind === 'otorgado' ? 'otorgado' : 'recibido';
-      const principal = this.r2(Math.max(0, Number(P.p_principal_usd || 0)));
-      const alreadyPaid = this.r2(Math.min(principal, Math.max(0, Number(P.p_already_paid_usd || 0))));
+      const debtCur = P.p_debt_currency === 'VES' ? 'VES' : 'USD';
+      const principal = this.r2(Math.max(0, Number(P.p_principal_amount ?? P.p_principal_usd ?? 0)));
+      const alreadyPaid = this.r2(Math.min(principal, Math.max(0, Number(P.p_already_paid_amount ?? P.p_already_paid_usd ?? 0))));
       if (!(principal > 0)) return {data: null, error: new Error('El monto del préstamo debe ser mayor que cero')};
-      const lender = String(P.p_lender_name || '').trim() || (kind === 'recibido' ? 'Préstamo bancario' : 'Préstamo otorgado');
+      const lender = String(P.p_lender_name || '').trim() || (kind === 'recibido' ? 'Préstamo recibido' : 'Préstamo otorgado');
       const moveCash = !!P.p_move_cash;
       let initAmt = 0, initCur = null, accId = P.p_account_id ? Number(P.p_account_id) : null;
+      const effRate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 0) || 0);
+
       if (moveCash) {
         const acc = accById(accId);
         if (!acc) return {data: null, error: new Error('Selecciona una cuenta válida para registrar el movimiento de caja')};
         initCur = acc.currency || 'USD';
         const netCap = Math.max(0, principal - alreadyPaid);
-        if (initCur === 'VES') {
-          const effRate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 0) || 0);
-          if (!(effRate > 0)) return {data: null, error: new Error('Indica una tasa de cambio válida para mover dinero en bolívares')};
-          initAmt = this.r2(netCap * effRate);
+        if (initCur !== debtCur) {
+          if (!(effRate > 0)) return {data: null, error: new Error('Indica una tasa de cambio válida para convertir entre moneda principal y bolívares')};
+          initAmt = initCur === 'VES' ? this.r2(netCap * effRate) : this.r2(netCap / effRate);
         } else {
           initAmt = this.r2(netCap);
         }
         if (initAmt > 0) {
           const signed = kind === 'recibido' ? initAmt : -initAmt;
-          await this.addAccMove(acc.id, signed, 'prestamo', (kind === 'recibido' ? 'Desembolso préstamo: ' : 'Préstamo otorgado: ') + lender);
+          await this.addAccMove(acc.id, signed, 'prestamo', (kind === 'recibido' ? 'Préstamo recibido: ' : 'Préstamo otorgado: ') + lender);
         }
       }
+
       const rem = this.r2(principal - alreadyPaid);
-      const totalInst = Math.max(0, parseInt(P.p_total_installments || 0, 10) || 0);
-      const paidInst = Math.max(0, parseInt(P.p_paid_installments || 0, 10) || 0);
+      const safeRate = effRate > 0 ? effRate : 1;
+      const principalUsd = debtCur === 'VES' ? this.r2(principal / safeRate) : principal;
+      const alreadyUsd = debtCur === 'VES' ? this.r2(alreadyPaid / safeRate) : alreadyPaid;
+
       const row = {
         id: lid,
         kind,
+        debt_currency: debtCur,
         lender_name: lender,
         phone: P.p_phone ? String(P.p_phone).trim() : null,
-        principal_usd: principal,
-        paid_principal_usd: alreadyPaid,
+        principal_amount: principal,
+        paid_principal_amount: alreadyPaid,
+        paid_interest_amount: 0,
+        principal_usd: principalUsd,
+        paid_principal_usd: alreadyUsd,
         paid_interest_usd: 0,
-        expected_interest_usd: this.r2(Math.max(0, Number(P.p_expected_interest_usd || 0))),
-        installment_usd: this.r2(Math.max(0, Number(P.p_installment_usd || 0))),
-        total_installments: totalInst,
-        paid_installments: totalInst > 0 ? Math.min(totalInst, paidInst) : paidInst,
-        frequency: P.p_frequency || 'mensual',
+        exchange_rate: safeRate,
         start_date: P.p_start_date || today,
         next_due_date: rem <= 0.01 ? null : (P.p_next_due_date || null),
         account_id: accId,
@@ -1788,36 +1793,45 @@ const LDB = {
       const acc = accById(P.p_account_id);
       if (!acc) return {data: null, error: new Error('Selecciona una cuenta válida')};
 
-      const cur = acc.currency || 'USD';
-      const effRate = cur === 'VES' ? Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 0) || 0) : Number(P.p_rate || rate || 1);
-      if (cur === 'VES' && !(effRate > 0)) {
-        return {data: null, error: new Error('Indica una tasa de cambio válida para operar con una cuenta en bolívares')};
+      const debtCur = loan.debt_currency === 'VES' ? 'VES' : 'USD';
+      const accCur = acc.currency || 'USD';
+      const needRate = (accCur !== debtCur) || (accCur === 'VES') || (debtCur === 'VES');
+      const effRate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 0) || 0);
+      if (accCur !== debtCur && !(effRate > 0)) {
+        return {data: null, error: new Error('Indica una tasa de cambio válida para convertir entre moneda principal y bolívares')};
       }
+      const safeRate = effRate > 0 ? effRate : (Number(loan.exchange_rate || 1) || 1);
 
-      const capUsd = this.r2(Math.max(0, Number(P.p_principal_usd || 0)));
-      const intUsd = this.r2(Math.max(0, Number(P.p_interest_usd || 0)));
-      const totUsd = this.r2(capUsd + intUsd);
-      if (!(totUsd > 0)) return {data: null, error: new Error('Indica el monto de abono a capital y/o intereses')};
+      const capDebt = this.r2(Math.max(0, Number(P.p_principal_debt ?? P.p_principal_usd ?? 0)));
+      const intDebt = this.r2(Math.max(0, Number(P.p_interest_debt ?? P.p_interest_usd ?? 0)));
+      const totDebt = this.r2(capDebt + intDebt);
+      if (!(totDebt > 0)) return {data: null, error: new Error('Indica un monto mayor que cero')};
 
-      const remBefore = this.r2(Math.max(0, Number(loan.principal_usd || 0) - Number(loan.paid_principal_usd || 0)));
-      if (capUsd > remBefore + 0.02) {
-        return {data: null, error: new Error(`El abono a capital (${capUsd}) supera el saldo pendiente (${remBefore}). Coloca la diferencia en Intereses si corresponde.`)};
+      const loanPrincipal = Number(loan.principal_amount ?? loan.principal_usd ?? 0);
+      const loanPaid = Number(loan.paid_principal_amount ?? loan.paid_principal_usd ?? 0);
+      const remBefore = this.r2(Math.max(0, loanPrincipal - loanPaid));
+      if (capDebt > remBefore + 0.02) {
+        return {data: null, error: new Error(`El abono a capital (${capDebt}) supera el saldo pendiente (${remBefore}).`)};
       }
 
       const amtOrig = (P.p_amount_orig != null && Number(P.p_amount_orig) > 0)
         ? this.r2(Number(P.p_amount_orig))
-        : (cur === 'VES' ? this.r2(totUsd * effRate) : totUsd);
+        : (accCur === debtCur ? totDebt : (accCur === 'VES' ? this.r2(totDebt * safeRate) : this.r2(totDebt / safeRate)));
+
+      const capUsd = debtCur === 'VES' ? this.r2(capDebt / safeRate) : capDebt;
+      const intUsd = debtCur === 'VES' ? this.r2(intDebt / safeRate) : intDebt;
+      const totUsd = this.r2(capUsd + intUsd);
       const payDate = P.p_date || today;
       const payId = this.nextId('loan_payments');
 
-      // Movimiento real de dinero en la cuenta
+      // Movimiento real de dinero en la cuenta elegida
       const signedCash = loan.kind === 'recibido' ? -amtOrig : amtOrig;
-      const mvNote = (loan.kind === 'recibido' ? 'Cuota préstamo: ' : 'Cobro préstamo: ') + loan.lender_name + (P.p_reference ? ' (Ref: ' + P.p_reference + ')' : '');
+      const mvNote = (loan.kind === 'recibido' ? 'Pago préstamo: ' : 'Cobro préstamo: ') + loan.lender_name + (P.p_reference ? ' (Ref: ' + P.p_reference + ')' : '');
       await this.addAccMove(acc.id, signedCash, 'prestamo', mvNote);
 
-      // Si es préstamo recibido con intereses, registrar SOLO el interés como gasto financiero (sin descontar caja dos veces)
+      // Si es préstamo recibido con interés opcional, registrar SOLO el interés como gasto financiero (sin mover caja doble)
       let expenseId = null;
-      if (loan.kind === 'recibido' && intUsd > 0.004) {
+      if (loan.kind === 'recibido' && intDebt > 0.004 && intUsd > 0.004) {
         const etypes = this.mem.expense_types || [];
         let intType = etypes.find(t => /inter[eé]s/i.test(String(t.name || '')) && t.active !== false);
         if (!intType) {
@@ -1827,15 +1841,16 @@ const LDB = {
         }
         expenseId = this.nextId('expenses');
         const exps = this.mem.expenses || [];
+        const intOrigAcc = accCur === debtCur ? intDebt : (accCur === 'VES' ? this.r2(intDebt * safeRate) : this.r2(intDebt / safeRate));
         exps.unshift({
           id: expenseId,
           expense_type_id: intType.id,
-          description: `Intereses préstamo #${lid} (${loan.lender_name})`,
+          description: `Interés préstamo #${lid} (${loan.lender_name})`,
           account_id: null,
-          currency: cur,
-          amount: cur === 'VES' ? this.r2(intUsd * effRate) : intUsd,
+          currency: accCur,
+          amount: intOrigAcc,
           amount_usd: intUsd,
-          exchange_rate: effRate,
+          exchange_rate: safeRate,
           expense_date: payDate,
           status: 'registrado',
           loan_id: lid,
@@ -1850,8 +1865,12 @@ const LDB = {
         loan_id: lid,
         payment_date: payDate,
         account_id: acc.id,
-        currency: cur,
-        exchange_rate: effRate,
+        currency: accCur,
+        debt_currency: debtCur,
+        exchange_rate: safeRate,
+        principal_debt: capDebt,
+        interest_debt: intDebt,
+        total_debt: totDebt,
         principal_usd: capUsd,
         interest_usd: intUsd,
         total_usd: totUsd,
@@ -1866,10 +1885,17 @@ const LDB = {
       lp.unshift(payRow);
       await this.saveTable('loan_payments', lp, false);
 
-      loan.paid_principal_usd = this.r2(Math.min(Number(loan.principal_usd || 0), Number(loan.paid_principal_usd || 0) + capUsd));
+      loan.debt_currency = debtCur;
+      loan.principal_amount = loanPrincipal;
+      loan.paid_principal_amount = this.r2(Math.min(loanPrincipal, loanPaid + capDebt));
+      loan.paid_interest_amount = this.r2(Number(loan.paid_interest_amount ?? loan.paid_interest_usd ?? 0) + intDebt);
+      loan.paid_principal_usd = debtCur === 'USD'
+        ? loan.paid_principal_amount
+        : this.r2(Number(loan.paid_principal_usd || 0) + capUsd);
       loan.paid_interest_usd = this.r2(Number(loan.paid_interest_usd || 0) + intUsd);
       loan.paid_installments = (Number(loan.paid_installments) || 0) + 1;
-      const remAfter = this.r2(Math.max(0, Number(loan.principal_usd || 0) - loan.paid_principal_usd));
+
+      const remAfter = this.r2(Math.max(0, loanPrincipal - loan.paid_principal_amount));
       if (remAfter <= 0.01) {
         loan.status = 'pagado';
         loan.next_due_date = null;
@@ -1878,8 +1904,8 @@ const LDB = {
         if (P.p_next_due_date !== undefined) loan.next_due_date = P.p_next_due_date || null;
       }
       await this.saveTable('loans', this.mem.loans);
-      await this.addAudit('INSERT', 'loan_payments', payId, null, {loan_id: lid, principal_usd: capUsd, interest_usd: intUsd});
-      return {data: {payment_id: payId, remaining_usd: remAfter, status: loan.status}, error: null};
+      await this.addAudit('INSERT', 'loan_payments', payId, null, {loan_id: lid, principal: capDebt, interest: intDebt, currency: debtCur});
+      return {data: {payment_id: payId, remaining: remAfter, debt_currency: debtCur, status: loan.status}, error: null};
     }
 
     if (fnName === 'anular_cuota_prestamo') {
@@ -1892,13 +1918,19 @@ const LDB = {
 
       if (p.account_id && Number(p.amount_orig || 0) > 0) {
         const revSigned = loan?.kind === 'recibido' ? Number(p.amount_orig) : -Number(p.amount_orig);
-        await this.addAccMove(p.account_id, revSigned, 'anulacion', 'Anulación cuota préstamo #' + (p.loan_id || ''));
+        await this.addAccMove(p.account_id, revSigned, 'anulacion', 'Anulación pago préstamo #' + (p.loan_id || ''));
       }
       if (p.expense_id) {
         const ex = (this.mem.expenses || []).find(x => Number(x.id) === Number(p.expense_id));
         if (ex) { ex.status = 'anulado'; await this.saveTable('expenses', this.mem.expenses, false); }
       }
       if (loan) {
+        const capBack = Number(p.principal_debt ?? p.principal_usd ?? 0);
+        const intBack = Number(p.interest_debt ?? p.interest_usd ?? 0);
+        const curPaidAmt = Number(loan.paid_principal_amount ?? loan.paid_principal_usd ?? 0);
+        const curPaidInt = Number(loan.paid_interest_amount ?? loan.paid_interest_usd ?? 0);
+        loan.paid_principal_amount = this.r2(Math.max(0, curPaidAmt - capBack));
+        loan.paid_interest_amount = this.r2(Math.max(0, curPaidInt - intBack));
         loan.paid_principal_usd = this.r2(Math.max(0, Number(loan.paid_principal_usd || 0) - Number(p.principal_usd || 0)));
         loan.paid_interest_usd = this.r2(Math.max(0, Number(loan.paid_interest_usd || 0) - Number(p.interest_usd || 0)));
         loan.paid_installments = Math.max(0, (Number(loan.paid_installments) || 0) - 1);
@@ -1912,12 +1944,10 @@ const LDB = {
       const lid = Number(P.p_id);
       const loan = (this.mem.loans || []).find(x => Number(x.id) === lid);
       if (!loan || loan.status === 'anulado') return {data: true, error: null};
-      // Revertir todas las cuotas activas primero
       const activePays = (this.mem.loan_payments || []).filter(p => Number(p.loan_id) === lid && p.status !== 'anulado');
       for (const p of activePays) {
         await this.execRpc('anular_cuota_prestamo', {p_id: p.id});
       }
-      // Revertir desembolso inicial si movió dinero de una cuenta
       if (loan.moved_cash_on_create && loan.account_id && Number(loan.initial_cash_amount || 0) > 0) {
         const revInit = loan.kind === 'recibido' ? -Number(loan.initial_cash_amount) : Number(loan.initial_cash_amount);
         await this.addAccMove(loan.account_id, revInit, 'anulacion', 'Anulación préstamo #' + lid + ' (' + loan.lender_name + ')');

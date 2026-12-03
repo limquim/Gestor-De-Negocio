@@ -64,15 +64,16 @@ async function viewInicio() {
     q(db.from('ventas_resumen').select('customer,total_usd').gte('sale_date', m0).neq('status', 'anulada')),
     q(db.from('sale_items').select('product_id,sales!inner(sale_date,status)').gte('sales.sale_date', d30).neq('sales.status', 'anulada')),
     q(db.from('settings').select('*').eq('id', 1).single()),
-    loansOn ? db.from('loans').select('kind,principal_usd,paid_principal_usd,status').eq('status', 'activo').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([])
+    loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([])
   ]);
   const stock = stockRaw.filter(x => !untrSet.has(Number(x.product_id)));
   const U = (n) => fmtCur(n), ut = (r) => r.ingresos - r.costo_ventas - r.gastos;
   const dl = (a, b) => b ? (a - b) / Math.abs(b) * 100 : null, dtxt = (a, b, l) => { const v = dl(a, b); return v === null ? '' : `${v >= 0 ? '+' : ''}${fmt(v, 0)}% ${l}`; };
   const cajaUsdReal = accs.filter(x => x.currency === 'USD').reduce((a, x) => a + Number(x.balance || 0), 0);
   const cajaVesReal = accs.filter(x => x.currency !== 'USD').reduce((a, x) => a + Number(x.balance || 0), 0);
-  const loansPay = (loansAct || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0)), 0);
-  const loansRec = (loansAct || []).filter(l => l.kind === 'otorgado').reduce((s, l) => s + Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0)), 0);
+  const _lRem = (l) => typeof loanRemainingUsd === 'function' ? loanRemainingUsd(l) : Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0));
+  const loansPay = (loansAct || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + _lRem(l), 0);
+  const loansRec = (loansAct || []).filter(l => l.kind === 'otorgado').reduce((s, l) => s + _lRem(l), 0);
   const caja = cajaUsdReal + (S.rate ? cajaVesReal / S.rate : 0), inv = stock.reduce((a, x) => a + +x.valor_usd, 0), cap = caja + inv + mes.por_cobrar + loansRec - mes.por_pagar - loansPay;
   const U1 = ut(mes), mg = mes.ingresos > 0 ? U1 / mes.ingresos * 100 : 0, gHoy = h.ingresos - h.costo_ventas, bajos = stock.filter(x => x.bajo_minimo).length;
   const bar = (lab, val, max, right) => `<div class="bl"><div class="rl" style="border:0;padding:.2rem 0"><span>${esc(lab)}</span><b>${right}</b></div><div class="bar w"><i style="width:${max > 0 ? Math.max(2, val / max * 100) : 0}%"></i></div></div>`;

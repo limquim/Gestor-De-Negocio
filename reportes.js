@@ -137,10 +137,11 @@ async function viewReportes() {
     q(db.from('sales').select('id,subtotal_usd,discount_usd,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
     q(db.from('products').select('id,category_id,avg_cost_usd,manual_cost_usd')),
     q(db.from('product_categories').select('id,name')),
-    loansOn ? db.from('loans').select('kind,principal_usd,paid_principal_usd,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || [])) : Promise.resolve([])
+    loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || [])) : Promise.resolve([])
   ]);
-  const loansPayUsd = (loansList || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0)), 0);
-  const loansRecUsd = (loansList || []).filter(l => l.kind === 'otorgado').reduce((s, l) => s + Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0)), 0);
+  const _lRemR = (l) => typeof loanRemainingUsd === 'function' ? loanRemainingUsd(l) : Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0));
+  const loansPayUsd = (loansList || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + _lRemR(l), 0);
+  const loansRecUsd = (loansList || []).filter(l => l.kind === 'otorgado').reduce((s, l) => s + _lRemR(l), 0);
 
   // Calcular ventas y utilidad agrupadas por categoría de producto
   const catNameById = new Map(catsList.map(c => [Number(c.id), c.name]));
