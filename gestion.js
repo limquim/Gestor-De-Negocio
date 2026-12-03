@@ -620,53 +620,429 @@ async function viewReinicio() {
   });
 }
 
-// ---------- Deuda general de cada cliente (por cobrar) ----------
-async function viewDeudas() {
-  const rows = await q(db.from('deudas_clientes').select('*').order('debt_usd', {ascending: false})), tot = rows.reduce((a, r) => a + +r.debt_usd, 0);
-  $('#view').innerHTML = `<div class="stat warn" style="margin-bottom:1rem"><span>Total por cobrar</span><b>${fmtCur(tot)}</b><span>${S.rate ? fmt(tot * S.rate) + ' Bs a la tasa de hoy | ' : ''}${rows.length} ${rows.length === 1 ? 'cliente' : 'clientes'}</span></div>
-    <div class="list" id="dcL">${rows.map((r, i) => `<button class="item" data-i="${i}"><span><b>${esc(r.customer)}</b><small>${r.num_ventas} ${r.num_ventas === 1 ? 'venta pendiente' : 'ventas pendientes'} | desde hace ${diasDesde(r.desde)} días</small></span>
-      <span class="n"><b>${fmtCur(r.debt_usd)}</b><small>${S.rate ? fmt(r.debt_usd * S.rate) + ' Bs hoy' : ''}</small></span></button>`).join('') || '<p class="mut">Nadie te debe nada.</p>'}</div>`;
-  $('#dcL').onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) run(() => debtSheet(rows[+b.dataset.i])); };
+// ---------- Deuda general de cada cliente (Por cobrar + Cobranza WhatsApp en 1 toque) ----------
+const DC = {f: 'all', q: ''};
+function dcSentKey() { return 'gdn_dc_rem_' + caracasDate(); }
+function dcGetSent() {
+  try { return new Set(JSON.parse(localStorage.getItem(dcSentKey()) || '[]').map(String)); } catch (e) { return new Set(); }
 }
+function dcMarkSent(key) {
+  const s = dcGetSent();
+  s.add(String(key));
+  try { localStorage.setItem(dcSentKey(), JSON.stringify([...s])); } catch (e) {}
+}
+const dcCustKey = (c) => (c?.customer_id != null ? String(c.customer_id) : ('gen:' + String(c?.customer || 'general').toLowerCase()));
+
+function buildDebtReminderText({customer, sales, totalUsd, overdueUsd, bizName, payTxt, tone = 'cordial', includeSales = true, includePay = true, includeBs = true}) {
+  const hoy = caracasDate();
+  const firstName = String(customer || 'cliente').trim().split(/\s+/)[0] || 'cliente';
+  const showBs = includeBs && S.bimoneda !== false && Number(S.rate || 0) > 0;
+  const totBs = showBs ? fmtSec(totalUsd * S.rate) : '';
+  const balLine = `${fmtCur(totalUsd)}${showBs ? ` (${totBs} a la tasa de hoy: ${fmt(S.rate, 2)} ${secSym()}/${curLabel()})` : ''}`;
+  const lines = [];
+
+  if (tone === 'estado') {
+    lines.push(`*ESTADO DE CUENTA — ${String(bizName || 'MI NEGOCIO').toUpperCase()}*`);
+    lines.push(`Fecha: ${dmy(hoy)}`);
+    lines.push(`Cliente: ${customer || 'Cliente general'}`);
+    lines.push('');
+    lines.push(`Hola ${firstName}, te compartimos el detalle actualizado de tu saldo pendiente:`);
+  } else if (tone === 'vencida') {
+    lines.push(`Hola ${firstName}, te saludamos de *${bizName || 'nuestro negocio'}*.`);
+    lines.push(`Notamos que tienes un saldo vencido pendiente de pago por *${balLine}*${overdueUsd > 0.01 && overdueUsd < totalUsd - 0.01 ? ` (de los cuales ${fmtCur(overdueUsd)} ya están vencidos)` : ''}.`);
+  } else {
+    lines.push(`¡Hola ${firstName}! Te saludamos de *${bizName || 'nuestro negocio'}* 😊`);
+    lines.push(`Te escribimos con un recordatorio cordial de tu saldo pendiente por *${balLine}*.`);
+  }
+
+  if (includeSales && Array.isArray(sales) && sales.length) {
+    lines.push('');
+    lines.push('*Detalle de ventas pendientes:*');
+    sales.slice(0, 12).forEach(s => {
+      const rem = Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0));
+      const isOver = s.due_date && s.due_date < hoy;
+      const dueStr = s.due_date ? (isOver ? ` · Vencida (${dmy(s.due_date)})` : ` · Vence ${dmy(s.due_date)}`) : '';
+      lines.push(`• Venta #${s.id} (${dmy(s.sale_date)}): *${fmtCur(rem)}*${dueStr}`);
+    });
+    if (sales.length > 12) lines.push(`• ...y ${sales.length - 12} venta(s) más.`);
+    lines.push(`*Total pendiente: ${fmtCur(totalUsd)}*${showBs ? ` (${totBs})` : ''}`);
+  }
+
+  if (includePay && payTxt && payTxt.trim()) {
+    lines.push('');
+    lines.push(payTxt.trim());
+  }
+
+  lines.push('');
+  if (tone === 'vencida') {
+    lines.push('Agradecemos nos envíes tu comprobante apenas realices el pago o nos indiques cuándo puedes ponerte al día. ¡Muchas gracias!');
+  } else {
+    lines.push('Cuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!');
+  }
+  return lines.join('\n');
+}
+
+async function openDebtReminderSheet(c, singleSale = null) {
+  let sales = [];
+  if (singleSale) {
+    sales = [singleSale];
+  } else {
+    let qb = db.from('ventas_resumen').select('id,sale_date,total_usd,paid_usd,due_date').eq('status', 'pendiente').order('sale_date').order('id');
+    qb = c.customer_id === null || c.customer_id === undefined ? qb.is('customer_id', null) : qb.eq('customer_id', c.customer_id);
+    sales = await q(qb);
+  }
+  const [set, payTxt] = await Promise.all([
+    q(db.from('settings').select('business_name').eq('id', 1).single()).catch(() => ({})),
+    typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve('')
+  ]);
+
+  const hoy = caracasDate();
+  const totalUsd = sales.reduce((a, s) => a + Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), 0);
+  const overdueUsd = sales.filter(s => s.due_date && s.due_date < hoy).reduce((a, s) => a + Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), 0);
+  const bizName = set?.business_name || 'Mi negocio';
+  const bi = S.bimoneda !== false && Number(S.rate || 0) > 0;
+  let tone = overdueUsd > 0.01 ? 'vencida' : 'cordial';
+  let curPhone = c.phone || '';
+
+  openSheet(`Cobrar por WhatsApp · ${esc(c.customer || 'Cliente')}`, `
+    <div class="stack">
+      <div class="card" style="margin:0;padding:.75rem .9rem;background:var(--bg)">
+        <div class="title-row">
+          <b>${esc(c.customer || 'Cliente general')}</b>
+          <b class="${overdueUsd > 0.01 ? 'neg' : 'warn'}">${fmtCur(totalUsd)}</b>
+        </div>
+        <small class="mut" style="display:block">${sales.length} ${sales.length === 1 ? 'venta pendiente' : 'ventas pendientes'}${bi ? ` · ${fmtSec(totalUsd * S.rate)} a la tasa de hoy` : ''}${overdueUsd > 0.01 ? ` · <span class="bad">Vencido: ${fmtCur(overdueUsd)}</span>` : ''}</small>
+      </div>
+
+      ${!curPhone && c.customer_id != null ? `<div class="card stack" id="drPhBox" style="margin:0;padding:.7rem .85rem;border-left:4px solid var(--tag);gap:.45rem">
+        <small class="mut">Este cliente no tiene WhatsApp guardado. Puedes agregarlo aquí o abrir WhatsApp para elegir el contacto:</small>
+        <div class="row0" style="gap:.4rem">
+          <input id="drPhInp" type="tel" placeholder="Ej: 0414-0000000" style="margin:0;flex:1">
+          <button type="button" class="btn ghost" id="drPhSave" data-nodelay="1" style="min-height:44px;padding:.35rem .75rem;font-size:.85rem">Guardar</button>
+        </div>
+      </div>` : ''}
+
+      <div class="stack" style="gap:.35rem">
+        <small class="mut"><b>Tono del mensaje:</b></small>
+        <div class="chips" id="drTone">
+          <button type="button" data-t="cordial" class="${tone === 'cordial' ? 'on' : ''}">Cordial</button>
+          <button type="button" data-t="estado" class="${tone === 'estado' ? 'on' : ''}">Estado de cuenta</button>
+          <button type="button" data-t="vencida" class="${tone === 'vencida' ? 'on' : ''}">Saldo vencido</button>
+        </div>
+      </div>
+
+      <div class="stack" style="gap:.4rem">
+        <label class="chk"><input type="checkbox" id="drIncSales" checked> Incluir detalle de ventas pendientes</label>
+        ${payTxt ? `<label class="chk"><input type="checkbox" id="drIncPay" checked> Incluir mis datos de pago (Pago Móvil / cuentas)</label>`
+          : `<div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.4rem;padding:.5rem .7rem;background:var(--bg);border:1px dashed var(--line);border-radius:10px">
+              <small class="mut">Aún no has guardado tus datos de Pago Móvil / Zelle.</small>
+              <button type="button" class="lnk" id="drGoPay" style="font-size:.82rem;padding:0">Configurar en Cuentas &rsaquo;</button>
+            </div>`}
+        ${bi ? `<label class="chk"><input type="checkbox" id="drIncBs" checked> Incluir monto en ${esc(secSym())} a la tasa de hoy (${fmt(S.rate, 2)})</label>` : ''}
+      </div>
+
+      <label>Vista previa del mensaje (puedes editarlo antes de enviar)
+        <textarea id="drMsg" rows="8"></textarea>
+      </label>
+
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="drSendWa" data-nodelay="1">Enviar por WhatsApp</button>
+        <button type="button" class="btn ghost" id="drCopy" data-nodelay="1">Copiar mensaje</button>
+      </div>
+    </div>`);
+
+  const build = () => {
+    $('#drMsg').value = buildDebtReminderText({
+      customer: c.customer || 'Cliente general',
+      sales,
+      totalUsd,
+      overdueUsd,
+      bizName,
+      payTxt,
+      tone,
+      includeSales: !!$('#drIncSales')?.checked,
+      includePay: !!$('#drIncPay')?.checked,
+      includeBs: !!$('#drIncBs')?.checked
+    });
+  };
+  build();
+
+  $('#drTone').onclick = (e) => {
+    const b = e.target.closest('[data-t]'); if (!b) return;
+    tone = b.dataset.t;
+    document.querySelectorAll('#drTone button').forEach(x => x.classList.toggle('on', x === b));
+    build();
+  };
+  ['drIncSales', 'drIncPay', 'drIncBs'].forEach(id => {
+    if ($('#' + id)) $('#' + id).onchange = build;
+  });
+
+  if ($('#drGoPay')) {
+    $('#drGoPay').onclick = () => {
+      closeSheet();
+      SUB.fin = 'cuentas';
+      go('finanzas');
+      toast('Edita una cuenta y llena "Datos para recibir pagos"');
+    };
+  }
+
+  if ($('#drPhSave')) {
+    $('#drPhSave').onclick = () => run(async () => {
+      const ph = ($('#drPhInp')?.value || '').trim();
+      if (!ph) throw new Error('Escribe el teléfono del cliente');
+      await q(db.from('parties').update({phone: ph}).eq('id', c.customer_id));
+      curPhone = ph;
+      c.phone = ph;
+      $('#drPhBox')?.classList.add('hidden');
+      toast('WhatsApp guardado en el cliente');
+    });
+  }
+
+  $('#drSendWa').onclick = () => {
+    const msg = ($('#drMsg')?.value || '').trim();
+    if (!msg) return toast('El mensaje está vacío', true);
+    dcMarkSent(dcCustKey(c));
+    const url = curPhone
+      ? `https://wa.me/${waDigits(curPhone)}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(url, '_blank');
+    toast('Abriendo WhatsApp · marcado como recordado hoy');
+    if (tab === 'ventas' && SUB.ven === 'cobrar') render();
+  };
+
+  $('#drCopy').onclick = () => {
+    const msg = ($('#drMsg')?.value || '').trim();
+    if (!msg) return;
+    dcMarkSent(dcCustKey(c));
+    copyText(msg, 'Mensaje de cobro copiado');
+    if (tab === 'ventas' && SUB.ven === 'cobrar') render();
+  };
+}
+
+async function viewDeudas() {
+  const [rows, payTxt] = await Promise.all([
+    q(db.from('deudas_clientes').select('*').order('debt_usd', {ascending: false})),
+    typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve('')
+  ]);
+  const sentToday = dcGetSent();
+  const tot = rows.reduce((a, r) => a + Number(r.debt_usd || 0), 0);
+  const totOver = rows.reduce((a, r) => a + Number(r.vencido_usd || 0), 0);
+  const overClients = rows.filter(r => Number(r.vencidas || 0) > 0).length;
+  const remCount = rows.filter(r => sentToday.has(dcCustKey(r))).length;
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+
+  $('#view').innerHTML = `
+    <div class="stats">
+      <div class="stat warn">
+        <span>Total por cobrar</span>
+        <b>${fmtCur(tot)}</b>
+        <span>${showBs ? fmtSec(tot * S.rate) + ' hoy' : `${rows.length} ${rows.length === 1 ? 'cliente' : 'clientes'}`}</span>
+      </div>
+      <div class="stat ${totOver > 0.01 ? 'bad' : ''}">
+        <span>Saldo vencido</span>
+        <b>${fmtCur(totOver)}</b>
+        <span>${overClients ? `${overClients} ${overClients === 1 ? 'cliente vencido' : 'clientes vencidos'}` : 'Sin saldos vencidos'}</span>
+      </div>
+      <div class="stat">
+        <span>Clientes con deuda</span>
+        <b>${rows.length}</b>
+        <span>${remCount ? `${remCount} recordado(s) hoy` : 'Listos para gestionar'}</span>
+      </div>
+    </div>
+
+    ${!payTxt && rows.length ? `<div class="card" style="border-left:4px solid var(--pri);padding:.75rem .9rem">
+      <div class="title-row" style="gap:.5rem">
+        <small class="mut" style="flex:1"><b>Consejo:</b> guarda tu Pago Móvil o Zelle en <i>Finanzas &gt; Cuentas</i> para que se agregue solo a tus recordatorios de cobro por WhatsApp.</small>
+        <button type="button" class="lnk" id="dcCfgPay" style="font-size:.82rem;white-space:nowrap">Configurar &rsaquo;</button>
+      </div>
+    </div>` : ''}
+
+    ${rows.length ? `<div class="card stack" style="margin-bottom:.8rem">
+      <input id="dcQ" type="search" placeholder="Buscar cliente o teléfono..." value="${esc(DC.q)}">
+      <div class="chips" id="dcFChips">
+        <button type="button" data-f="all" class="${DC.f === 'all' ? 'on' : ''}">Todos (${rows.length})</button>
+        <button type="button" data-f="venc" class="${DC.f === 'venc' ? 'on' : ''}">Vencidas (${overClients})</button>
+        <button type="button" data-f="pend_rem" class="${DC.f === 'pend_rem' ? 'on' : ''}">Sin recordar hoy</button>
+        <button type="button" data-f="nophone" class="${DC.f === 'nophone' ? 'on' : ''}">Sin WhatsApp</button>
+      </div>
+      <div class="row0" style="justify-content:flex-end">
+        <button type="button" class="btn ghost" id="dcXlsx" style="min-height:38px;padding:.35rem .8rem;font-size:.85rem">Exportar Excel (.xlsx)</button>
+      </div>
+    </div>` : ''}
+
+    <div class="list" id="dcL"></div>`;
+
+  const getFiltered = () => {
+    const t = DC.q.trim().toLowerCase();
+    return rows.filter(r => {
+      if (DC.f === 'venc' && !(Number(r.vencidas || 0) > 0)) return false;
+      if (DC.f === 'pend_rem' && sentToday.has(dcCustKey(r))) return false;
+      if (DC.f === 'nophone' && (r.phone || '').trim()) return false;
+      if (!t) return true;
+      return `${r.customer || ''} ${r.phone || ''}`.toLowerCase().includes(t);
+    });
+  };
+
+  const draw = () => {
+    const list = getFiltered();
+    if (!rows.length) {
+      $('#dcL').innerHTML = '<div class="card"><p class="mut" style="margin:0">Nadie te debe nada por ahora. ¡Excelente!</p></div>';
+      return;
+    }
+    $('#dcL').innerHTML = list.map(r => {
+      const idx = rows.indexOf(r);
+      const isOver = Number(r.vencidas || 0) > 0;
+      const isSent = sentToday.has(dcCustKey(r));
+      const dAge = diasDesde(r.desde);
+      return `<div class="loan-item ${isOver ? 'ord-late' : ''}">
+        <button type="button" class="loan-item-main" data-i="${idx}">
+          <span style="flex:1;min-width:140px">
+            <b>${esc(r.customer)}${isSent ? ' <span class="badge ok" style="font-size:.68rem;vertical-align:middle">Recordado hoy</span>' : ''}</b>
+            <small style="display:block;color:var(--mut)">${r.num_ventas} ${r.num_ventas === 1 ? 'venta pendiente' : 'ventas pendientes'}${dAge != null ? ` · desde hace ${dAge} ${dAge === 1 ? 'día' : 'días'}` : ''}</small>
+            ${isOver ? `<small class="bad" style="display:block"><b>${r.vencidas} ${r.vencidas === 1 ? 'vencida' : 'vencidas'} (${fmtCur(r.vencido_usd)})</b></small>` : (r.proxima_vence ? `<small style="display:block;color:var(--mut)">Próximo vencimiento: ${dmy(r.proxima_vence)}</small>` : '')}
+          </span>
+          <span class="n" style="flex:none">
+            <b class="${isOver ? 'neg' : 'warn'}" style="display:block">${fmtCur(r.debt_usd)}</b>
+            ${showBs ? `<small style="display:block;color:var(--mut)">${fmtSec(r.debt_usd * S.rate)}</small>` : ''}
+          </span>
+        </button>
+        <div class="loan-item-foot">
+          <small class="mut">${r.phone ? esc(r.phone) : 'Sin teléfono registrado'}</small>
+          <div class="row0" style="gap:.4rem">
+            <button type="button" class="btn ghost" data-wa="${idx}" data-nodelay="1" style="min-height:36px;padding:.25rem .7rem;font-size:.82rem">WhatsApp</button>
+            <button type="button" class="btn" data-i="${idx}" data-nodelay="1" style="min-height:36px;padding:.25rem .8rem;font-size:.82rem">Cobrar</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('') || '<p class="mut">No hay clientes con ese filtro.</p>';
+  };
+  draw();
+
+  if ($('#dcCfgPay')) $('#dcCfgPay').onclick = () => { SUB.fin = 'cuentas'; go('finanzas'); };
+  if ($('#dcQ')) $('#dcQ').oninput = (e) => { DC.q = e.target.value; draw(); };
+  if ($('#dcFChips')) {
+    $('#dcFChips').onclick = (e) => {
+      const b = e.target.closest('[data-f]'); if (!b) return;
+      DC.f = b.dataset.f;
+      document.querySelectorAll('#dcFChips button').forEach(x => x.classList.toggle('on', x === b));
+      draw();
+    };
+  }
+  if ($('#dcXlsx')) {
+    $('#dcXlsx').onclick = () => run(async () => {
+      const list = getFiltered();
+      if (!list.length) return toast('No hay cuentas por cobrar para exportar', true);
+      const cc = curCode(), sc = secSym();
+      const sheetRows = [
+        ['Cliente', 'Teléfono', 'Ventas pendientes', 'Vencidas', 'Desde', 'Días transcurridos', `Total por cobrar (${cc})`, `Saldo vencido (${cc})`, ...(showBs ? [`Total hoy (${sc})`] : [])],
+        ...list.map(r => [
+          r.customer || 'Cliente general',
+          r.phone || '',
+          Number(r.num_ventas || 0),
+          Number(r.vencidas || 0),
+          r.desde || '',
+          diasDesde(r.desde) ?? '',
+          Number(r.debt_usd || 0),
+          Number(r.vencido_usd || 0),
+          ...(showBs ? [Math.round(Number(r.debt_usd || 0) * S.rate * 100) / 100] : [])
+        ])
+      ];
+      await exportExcelSheets(`cuentas_por_cobrar_${caracasDate()}.xlsx`, [{name: 'Por cobrar', rows: sheetRows}]);
+    });
+  }
+  $('#dcL').onclick = (e) => {
+    const waB = e.target.closest('[data-wa]');
+    if (waB) { run(() => openDebtReminderSheet(rows[+waB.dataset.wa])); return; }
+    const b = e.target.closest('[data-i]');
+    if (b) run(() => debtSheet(rows[+b.dataset.i]));
+  };
+}
+
 async function debtSheet(c) {
   let qb = db.from('ventas_resumen').select('id,sale_date,total_usd,paid_usd,due_date').eq('status', 'pendiente').order('sale_date').order('id');
   qb = c.customer_id === null ? qb.is('customer_id', null) : qb.eq('customer_id', c.customer_id);
-  const [sales, accs, payTxt] = await Promise.all([q(qb), loadActiveAccounts(), getPaymentDetailsText()]);
-  const hoy = caracasDate(), bal = (s) => s.total_usd - s.paid_usd, total = sales.reduce((a, s) => a + bal(s), 0);
-  openSheet(esc(c.customer), `<form id="dcF" class="stack"><p><b>Deuda total: ${fmtCur(total)}</b>${S.rate ? ' (' + fmt(total * S.rate) + ' Bs a la tasa de hoy)' : ''}</p>
-    <p class="mut">Marca las ventas que quieres pagar. Si el monto no alcanza para todas, se pagan completas las más antiguas y la siguiente queda con un abono y lo que falta abierto.</p>
+  const [sales, accs] = await Promise.all([q(qb), loadActiveAccounts()]);
+  const hoy = caracasDate(), bal = (s) => Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), total = sales.reduce((a, s) => a + bal(s), 0);
+  const bi = S.bimoneda !== false;
+
+  openSheet(esc(c.customer), `<form id="dcForm" class="stack"><p><b>Deuda total: ${fmtCur(total)}</b>${bi && S.rate ? ' (' + fmtSec(total * S.rate) + ' a la tasa de hoy)' : ''}</p>
+    <p class="mut" style="margin:0">Marca las ventas a cobrar. Si el abono no alcanza para todas, se saldan primero las más antiguas y la siguiente queda con abono.</p>
     <div class="list" id="dcS">${sales.map(s => `<div class="item"><label class="chk" style="flex:1"><input type="checkbox" data-s="${s.id}" checked><span><b>Venta #${s.id}</b>
-      <small>${s.sale_date}${s.due_date && s.due_date < hoy ? ' | vencida' : ''} | debe ${fmtCur(bal(s))}</small><small class="al" style="display:block"></small></span></label></div>`).join('')}</div>
+      <small>${dmy(s.sale_date)}${s.due_date && s.due_date < hoy ? ' | <span class="bad">vencida</span>' : s.due_date ? ' | vence ' + dmy(s.due_date) : ''} | debe ${fmtCur(bal(s))}</small><small class="al" style="display:block"></small></span></label></div>`).join('')}</div>
     <label>Cuenta<select name="acc">${acctOpts(accs)}</select></label>
     <small id="dcAccBal" style="display:block;margin-top:-.45rem"></small>
-    <label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${S.rate || ''}"></label>
+    <div id="dcRateW" class="${bi ? '' : 'hidden'}">
+      <label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="any" min="0.0001" value="${bi ? (S.rate || '') : 1}" ${bi ? '' : 'disabled'}></label>
+    </div>
     <label>Método<select name="method"></select></label>
-    <label>Monto a cobrar<input name="amount" type="number" step="0.01" min="0.01" required></label><p class="mut" id="dcSum"></p>
+    <label id="dcAmtLbl">Monto a cobrar<input name="amount" type="number" step="0.01" min="0.01" required></label><p class="mut" id="dcSum"></p>
     <label>Referencia<input name="ref"></label>
-    <div class="row"><button class="btn" type="submit" id="dcGo">Registrar cobro</button>${c.phone ? '<button class="btn ghost" type="button" id="dcWa">Recordar por WhatsApp</button>' : ''}</div></form>`);
-  const el = $('#dcF').elements, cur = () => accs.find(a => String(a.id) === el.acc.value).currency, factor = () => cur() === 'USD' ? 1 : (+el.rate.value || 0);
-  const chosen = (s) => document.querySelector(`[data-s="${s.id}"]`).checked, selDebt = () => sales.filter(chosen).reduce((a, s) => a + bal(s), 0);
-  const alloc = () => { let rem = (num(el.amount.value) || 0) / (factor() || 1); return sales.map(s => { if (!chosen(s)) return {s, a: 0, st: ''}; const a = Math.min(bal(s), Math.max(rem, 0)); rem -= a; return {s, a, st: a >= bal(s) - 0.01 ? 'full' : a > 0.004 ? 'part' : 'none'}; }); };
-  const paint = () => {
-    const al = alloc(), usd = al.reduce((x, y) => x + y.a, 0), sel = selDebt(), over = (num(el.amount.value) || 0) / (factor() || 1) - sel;
-    al.forEach(x => { const l = document.querySelector(`[data-s="${x.s.id}"]`).closest('.item').querySelector('.al'); l.className = 'al ' + (x.st === 'full' ? 'in' : x.st === 'part' ? 'warn' : 'mut'); l.style.display = 'block';
-      l.textContent = x.st === 'full' ? 'Se paga completa' : x.st === 'part' ? `Abono de ${fmtCur(x.a)}: queda abierta debiendo ${fmtCur(bal(x.s) - x.a)}` : x.st === 'none' ? 'No alcanza: queda pendiente' : ''; });
-    $('#dcSum').textContent = over > 0.02 ? `El monto supera la deuda de las ventas elegidas por ${fmtCur(over)}.` : `Cobrarás ${fmtCur(usd)}. Quedan pendientes ${fmtCur(Math.max(sel - usd, 0))} de las ventas elegidas.`;
-    if ($('#dcAccBal')) $('#dcAccBal').innerHTML = accBalanceLine(accs.find(a => String(a.id) === el.acc.value), 0, false);
+    <div class="row">
+      <button class="btn" type="submit" id="dcGo">Registrar cobro</button>
+      <button class="btn ghost" type="button" id="dcWa" data-nodelay="1">Recordar / WhatsApp</button>
+    </div></form>`);
+
+  const f = $('#sheet #dcForm') || $('#dcForm');
+  const el = f.elements;
+  const curAcc = () => accs.find(a => String(a.id) === el.acc.value);
+  const cur = () => curAcc()?.currency || 'USD';
+  const syncRateUI = () => {
+    const needR = bi && cur() === 'VES';
+    $('#dcRateW')?.classList.toggle('hidden', !needR);
+    if (el.rate) el.rate.disabled = !needR;
+    if ($('#dcAmtLbl')) $('#dcAmtLbl').firstChild.textContent = `Monto a cobrar (${cur() === 'VES' ? secSym() : curLabel()})`;
   };
-  const fillM = () => { el.method.innerHTML = optList(accMethods(accs.find(a => String(a.id) === el.acc.value))); };
+  const factor = () => cur() === 'USD' ? 1 : (bi ? (+el.rate.value || 0) : 1);
+  const chosen = (s) => document.querySelector(`[data-s="${s.id}"]`)?.checked;
+  const selDebt = () => sales.filter(chosen).reduce((a, s) => a + bal(s), 0);
+  const alloc = () => {
+    const ft = factor();
+    let rem = ft > 0 ? (num(el.amount.value) || 0) / ft : 0;
+    return sales.map(s => {
+      if (!chosen(s)) return {s, a: 0, st: ''};
+      const a = Math.min(bal(s), Math.max(rem, 0));
+      rem -= a;
+      return {s, a, st: a >= bal(s) - 0.01 ? 'full' : a > 0.004 ? 'part' : 'none'};
+    });
+  };
+  const paint = () => {
+    syncRateUI();
+    const ft = factor();
+    const al = alloc(), usd = al.reduce((x, y) => x + y.a, 0), sel = selDebt(), over = ft > 0 ? (num(el.amount.value) || 0) / ft - sel : 0;
+    al.forEach(x => {
+      const l = document.querySelector(`[data-s="${x.s.id}"]`).closest('.item').querySelector('.al');
+      l.className = 'al ' + (x.st === 'full' ? 'in' : x.st === 'part' ? 'warn' : 'mut');
+      l.style.display = 'block';
+      l.textContent = x.st === 'full' ? 'Se paga completa' : x.st === 'part' ? `Abono de ${fmtCur(x.a)}: queda abierta debiendo ${fmtCur(bal(x.s) - x.a)}` : x.st === 'none' ? 'No alcanza: queda pendiente' : '';
+    });
+    $('#dcSum').textContent = (cur() === 'VES' && !(ft > 0))
+      ? 'Escribe una tasa de cambio válida para cobrar en bolívares.'
+      : over > 0.02
+        ? `El monto supera la deuda de las ventas elegidas por ${fmtCur(over)}.`
+        : `Cobrarás ${fmtCur(usd)}. Quedan pendientes ${fmtCur(Math.max(sel - usd, 0))} de las ventas elegidas.`;
+    if ($('#dcAccBal')) $('#dcAccBal').innerHTML = accBalanceLine(curAcc(), 0, false);
+  };
+  const fillM = () => { el.method.innerHTML = optList(accMethods(curAcc())); };
   let pf = factor();
-  const fill = () => { pf = factor(); el.amount.value = (selDebt() * pf).toFixed(2); paint(); };
-  const conv = () => { const nf = factor(), usd = pf ? (num(el.amount.value) || 0) / pf : selDebt(); pf = nf; el.amount.value = (usd * nf).toFixed(2); paint(); };
+  const fill = () => { syncRateUI(); pf = factor(); el.amount.value = (selDebt() * (pf || 1)).toFixed(2); paint(); };
+  const conv = () => { syncRateUI(); const nf = factor(), usd = pf ? (num(el.amount.value) || 0) / pf : selDebt(); pf = nf; if (nf > 0) el.amount.value = (usd * nf).toFixed(2); paint(); };
   fillM(); fill();
-  $('#dcS').addEventListener('change', fill); el.acc.onchange = () => { fillM(); conv(); }; el.rate.oninput = conv; el.amount.oninput = paint;
-  $('#dcF').onsubmit = (e) => {
+  $('#dcS').addEventListener('change', fill);
+  el.acc.onchange = () => { fillM(); conv(); };
+  if (el.rate) el.rate.oninput = conv;
+  el.amount.oninput = paint;
+
+  f.onsubmit = (e) => {
     e.preventDefault();
     run(async () => {
       const ids = sales.filter(chosen).map(s => s.id); if (!ids.length) throw new Error('Marca al menos una venta');
-      const a = accs.find(x => String(x.id) === el.acc.value);
-      const amtOrig = num(el.amount.value), rt = S.bimoneda === false ? 1 : (+el.rate.value || S.rate || 1);
-      const paidUsd = a?.currency === 'USD' ? amtOrig : (rt ? amtOrig / rt : 0);
+      const a = curAcc();
+      if (!a) throw new Error('Selecciona una cuenta válida');
+      const amtOrig = num(el.amount.value);
+      const isVes = a.currency === 'VES';
+      const rt = isVes ? (+el.rate.value || 0) : (bi ? (S.rate || 1) : 1);
+      if (isVes && !(rt > 0)) throw new Error('Escribe una tasa de cambio válida para cobrar en bolívares');
+      const paidUsd = isVes ? (amtOrig / rt) : amtOrig;
       const prevDebt = selDebt();
       const refVal = el.ref.value.trim() || null;
       const res = await q(db.rpc('cobrar_ventas', {p_sale_ids: ids, p_account_id: +el.acc.value, p_method: el.method.value, p_amount: amtOrig, p_reference: refVal, p_rate: rt}));
@@ -683,9 +1059,9 @@ async function debtSheet(c) {
           prevBalanceUsd: prevDebt,
           paidUsd: Math.round(paidUsd * 100) / 100,
           paidOrig: amtOrig,
-          paidCur: a?.currency || 'USD',
+          paidCur: a.currency || 'USD',
           methodLabel: METHODS[el.method.value] || el.method.value,
-          accountName: a?.name || '',
+          accountName: a.name || '',
           reference: refVal,
           remainingUsd: Math.max(0, Number(res.pendiente_usd ?? (prevDebt - paidUsd))),
           rate: rt
@@ -695,7 +1071,7 @@ async function debtSheet(c) {
       }
     });
   };
-  if (c.phone) $('#dcWa').onclick = () => window.open(waLink(c, `Hola ${(c.customer || '').split(' ')[0]}, te recordamos que tienes un saldo pendiente de ${fmtCur(total)}${S.rate ? ' (' + fmt(total * S.rate) + ' Bs a la tasa de hoy)' : ''}.${payTxt ? '\n\n' + payTxt : ''}\n\nGracias por tu atención.`), '_blank');
+  $('#dcWa').onclick = () => run(() => openDebtReminderSheet(c));
 }
 
 // ---------- Módulos opcionales (se activan en Configuración > Negocio) ----------

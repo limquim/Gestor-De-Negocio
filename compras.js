@@ -656,14 +656,20 @@ async function debtForm(cfg) {
     ${bi ? '<span class="mut">El precio en dólares no cambia. Lo que se paga en Bs depende de la tasa del día del pago; puedes modificarla.</span>' : ''}</p>
     <label>Cuenta<select name="acc">${acctOpts(accs)}</select></label>
     <small id="dAccBal" style="display:block;margin-top:-.45rem"></small>
-    <label class="${bi ? '' : 'hidden'}">Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${bi ? (S.rate || '') : 1}"></label>
+    <div id="dRateW" class="${bi ? '' : 'hidden'}"><label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="any" min="0.0001" value="${bi ? (S.rate || '') : 1}" ${bi ? '' : 'disabled'}></label></div>
     <label>Método<select name="method"></select></label>
     <label>Monto<input name="amount" type="number" step="0.01" min="0.01" required></label><p class="mut" id="dEq"></p>
     <label>Referencia<input name="ref"></label><button class="btn" type="submit">${cfg.title}</button></form>`);
   const el = $('#dF').elements, curAcc = () => accs.find(a => String(a.id) === el.acc.value), cur = () => curAcc().currency;
+  const syncDRate = () => {
+    const needR = bi && cur() === 'VES';
+    $('#dRateW')?.classList.toggle('hidden', !needR);
+    if (el.rate) el.rate.disabled = !needR;
+  };
   const eq = () => {
-    const r = bi ? (+el.rate.value || 0) : 1, a = num(el.amount.value) || 0, usd = cur() === 'USD' ? a : (r ? a / r : 0);
-    $('#dEq').textContent = `Equivale a ${fmtCur(usd)} | quedaría debiendo ${fmtCur(Math.max(bal - usd, 0))}`;
+    syncDRate();
+    const r = (bi && cur() === 'VES') ? (+el.rate.value || 0) : 1, a = num(el.amount.value) || 0, usd = cur() === 'USD' ? a : (r ? a / r : 0);
+    $('#dEq').textContent = (cur() === 'VES' && !(r > 0)) ? 'Indica una tasa válida para operar en bolívares.' : `Equivale a ${fmtCur(usd)} | quedaría debiendo ${fmtCur(Math.max(bal - usd, 0))}`;
     $('#dAccBal').innerHTML = accBalanceLine(curAcc(), a, isOut);
   };
   const full = () => { el.amount.value = (bal * (cur() === 'USD' ? 1 : (bi ? (+el.rate.value || 0) : 1))).toFixed(2); eq(); };

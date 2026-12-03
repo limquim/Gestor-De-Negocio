@@ -488,6 +488,7 @@ const LDB = {
     if (name === 'deudas_clientes') {
       const vr = this.computeView('ventas_resumen');
       const parties = new Map((this.mem.parties || []).map(p => [Number(p.id), p]));
+      const hoy = this.todayStr();
       const map = {};
       vr.filter(v => v.status === 'pendiente').forEach(v => {
         const bal = this.r2(Number(v.total_usd || 0) - Number(v.paid_usd || 0));
@@ -495,10 +496,27 @@ const LDB = {
         const key = v.customer_id == null ? 'null' : String(v.customer_id);
         const p = v.customer_id != null ? parties.get(Number(v.customer_id)) : null;
         if (!map[key]) {
-          map[key] = {customer_id: v.customer_id ?? null, customer: v.customer || p?.name || 'Cliente general', phone: p?.phone || null, num_ventas: 0, debt_usd: 0, desde: v.sale_date};
+          map[key] = {
+            customer_id: v.customer_id ?? null,
+            customer: v.customer || p?.name || 'Cliente general',
+            phone: p?.phone || null,
+            num_ventas: 0,
+            debt_usd: 0,
+            vencidas: 0,
+            vencido_usd: 0,
+            proxima_vence: null,
+            desde: v.sale_date
+          };
         }
         map[key].num_ventas++;
         map[key].debt_usd = this.r2(map[key].debt_usd + bal);
+        if (v.due_date && v.due_date < hoy) {
+          map[key].vencidas++;
+          map[key].vencido_usd = this.r2(map[key].vencido_usd + bal);
+        }
+        if (v.due_date && (!map[key].proxima_vence || v.due_date < map[key].proxima_vence)) {
+          map[key].proxima_vence = v.due_date;
+        }
         if (v.sale_date && (!map[key].desde || v.sale_date < map[key].desde)) map[key].desde = v.sale_date;
       });
       return Object.values(map);

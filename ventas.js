@@ -682,7 +682,7 @@ async function saleSheet(id) {
     ${canProfit ? profitHtml(d) : ''}
     <div class="row">
       <button class="btn" id="sT">Ticket</button>
-      ${!anul && bal > 0.01 ? '<button class="btn" id="sC">Registrar cobro</button>' : ''}
+      ${!anul && bal > 0.01 ? '<button class="btn" id="sC">Registrar cobro</button><button class="btn ghost" id="sRemWa" data-nodelay="1">Recordar pago</button>' : ''}
       ${d.items.length ? '<button class="btn ghost" id="sDup">Duplicar</button>' : ''}
       ${!anul && canEdit ? '<button class="btn ghost" id="sE">Corregir</button><button class="btn ghost" id="sR">Devolución</button><button class="btn ghost" id="sA" style="color:var(--bad)">Anular</button>' : ''}
     </div>`);
@@ -705,6 +705,12 @@ async function saleSheet(id) {
     await q(db.rpc('anular_venta', {p_id: id})); closeSheet(); toast('Venta anulada'); render();
   });
   if (bal > 0.01 && $('#sC')) $('#sC').onclick = () => run(() => cobroForm(id, bal, s.parties?.name || 'Cliente general', s.parties?.phone || ''));
+  if (bal > 0.01 && $('#sRemWa') && typeof openDebtReminderSheet === 'function') {
+    $('#sRemWa').onclick = () => run(() => openDebtReminderSheet(
+      {customer_id: s.customer_id ?? null, customer: s.parties?.name || 'Cliente general', phone: s.parties?.phone || ''},
+      {id: s.id, sale_date: s.sale_date, total_usd: s.total_usd, paid_usd: paid, due_date: s.due_date || null}
+    ));
+  }
 }
 
 async function cobroForm(id, bal, customer = 'Cliente general', phone = '') {

@@ -713,23 +713,36 @@ async function paymentReceiptBlob(doc, set) {
   return new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('No se pudo crear el comprobante')), 'image/png'));
 }
 
+function printRawBTText(text) {
+  const clean = thermalSanitize(text || '');
+  const out = [0x1B, 0x40];
+  for (let i = 0; i < clean.length; i++) out.push(clean.charCodeAt(i) & 0x7f);
+  out.push(0x0A, 0x0A, 0x0A, 0x0A, 0x1D, 0x56, 0x42, 0x00);
+  const b64 = bytesToBase64(new Uint8Array(out));
+  toast(/Android/i.test(navigator.userAgent || '') ? 'Enviando comprobante a impresora térmica (RawBT)...' : 'Abriendo RawBT (para Android + impresora térmica). En PC usa "Imprimir".');
+  window.location.href = 'rawbt:base64,' + b64;
+}
+
 async function showPaymentReceipt(doc) {
   const set = await q(db.from('settings').select('*').eq('id', 1).single()).catch(() => ({}));
   const text = paymentReceiptText(doc, set);
   const blobP = paymentReceiptBlob(doc, set).catch(() => null);
+  const rawbtOn = typeof hasMod === 'function' && hasMod('rawbt');
   openSheet('Comprobante de pago', `
     <div id="tPrev"><pre class="ticket">${esc(text)}</pre></div>
     <div class="row">
       <button class="btn" id="prShare">Enviar por WhatsApp</button>
-      <button class="btn ghost" id="prDown">Descargar foto</button>
+      ${rawbtOn ? '<button class="btn ghost" id="prRaw">Térmica (RawBT)</button>' : '<button class="btn ghost" id="prDown">Descargar foto</button>'}
     </div>
     <div class="row">
       <button class="btn ghost" id="prPrint">Imprimir</button>
+      ${rawbtOn ? '<button class="btn ghost" id="prDown">Descargar foto</button>' : ''}
       <button class="btn ghost" id="prTxt">Enviar como texto</button>
     </div>`);
   showPrev(blobP, set);
   const fname = 'comprobante-pago-' + caracasDate();
   $('#prShare').onclick = () => run(async () => shareImage(await blobP, doc.phone, fname));
+  if ($('#prRaw')) $('#prRaw').onclick = () => printRawBTText(text);
   $('#prDown').onclick = () => run(async () => { const b = await blobP; if (!b) throw new Error('No se pudo crear la imagen'); downloadBlob(b, fname + '.png'); });
   $('#prPrint').onclick = () => printTicket(text, set.ticket_paper);
   $('#prTxt').onclick = () => window.open(`https://wa.me/${waDigits(doc.phone)}?text=${encodeURIComponent(text)}`, '_blank');
