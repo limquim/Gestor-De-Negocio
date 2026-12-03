@@ -4,7 +4,7 @@ const r2 = (n) => Math.round(n * 100) / 100;
 
 async function cData() {
   const [products, sups, accs, taxes] = await Promise.all([
-    q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
+    q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo,is_service,expiry_date').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
     q(db.from('parties').select('id,name,phone').eq('is_supplier', true).eq('active', true).order('name')),
     loadActiveAccounts(),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || []))
@@ -42,8 +42,19 @@ async function viewCompra() {
 
   CV.cart = editing
     ? old.items.map(i => {
+        const p = pm[i.product_id];
         const cVal = initCur === 'VES' ? r2(+i.unit_cost_usd * (+old.b.exchange_rate || 1)) : r2(+i.unit_cost_usd);
-        return {pid: i.product_id, name: i.products?.name || pm[i.product_id]?.name || ('Producto #' + i.product_id), unit: i.products?.unit || pm[i.product_id]?.unit || 'und', qty: +i.quantity, cost: cVal};
+        return {
+          pid: i.product_id,
+          name: i.products?.name || p?.name || ('Producto #' + i.product_id),
+          unit: i.products?.unit || p?.unit || 'und',
+          qty: +i.quantity,
+          cost: cVal,
+          pack: 1,
+          usePack: false,
+          expiry: p?.expiry_date || '',
+          showExp: !!p?.expiry_date
+        };
       })
     : [];
   CV.pays = editing
@@ -94,7 +105,20 @@ async function viewCompra() {
   const cur = () => $('#cCur').value, rate = () => +$('#cRate').value || 0;
   const inUsd = (v) => cur() === 'USD' ? v : (rate() ? v / rate() : 0);
   const payUsd = (p) => { const a = D.accs.find(x => x.id === +p.acc); return !a ? 0 : a.currency === 'USD' ? p.amount : (rate() ? p.amount / rate() : 0); };
-  const newLine = (pid) => { const p = pm[pid], u = +p.last_cost_usd || +p.avg_cost_usd || 0; return {pid, name: p.name, unit: p.unit, qty: 1, cost: r2(cur() === 'USD' ? u : u * rate())}; };
+  const newLine = (pid) => {
+    const p = pm[pid], u = +p.last_cost_usd || +p.avg_cost_usd || 0;
+    return {
+      pid, name: p.name, unit: p.unit, qty: 1, cost: r2(cur() === 'USD' ? u : u * rate()),
+      pack: 1, usePack: false,
+      expiry: p.expiry_date || '',
+      showExp: !!p.expiry_date
+    };
+  };
+  const effQty = (c) => Math.round((Number(c.qty || 0) * (c.usePack ? Math.max(1, Number(c.pack || 1)) : 1)) * 1000) / 1000;
+  const effUnitCost = (c) => {
+    const pk = c.usePack ? Math.max(1, Number(c.pack || 1)) : 1;
+    return pk > 1 ? Math.round((Number(c.cost || 0) / pk) * 10000) / 10000 : Number(c.cost || 0);
+  };
 
   const totals = () => {
     const cartSub = CV.cart.reduce((a, c) => a + c.qty * inUsd(c.cost), 0);
@@ -105,7 +129,14 @@ async function viewCompra() {
     $('#cTot').innerHTML = `${ivaOn ? `Subtotal: ${fmtCur(cartSub)} | IVA (${qty(ivaPct)}%): ${fmtCur(tax)}<br>` : ''}<span class="big">${fmtCur(tot)}</span><br><span class="mut">${fmt(tot * rt)} Bs a la tasa indicada${ivaOn ? ' · El IVA se prorratea al costo real en inventario' : ''}</span>`;
     $('#cBal').innerHTML = `Pagado: <b>${fmtCur(paid)}</b> | ` + (bal > 0.01 ? `<span class="warn">Queda por pagar: <b>${fmtCur(bal)}</b> (${fmt(bal * rt)} Bs)</span>` : bal < -0.01 ? `<span class="warn">El pago supera el total por ${fmtCur(-bal)}</span>` : 'Pago completo');
     $('#cDueW').classList.toggle('hidden', !(bal > 0.01));
-    document.querySelectorAll('#cCart .pl').forEach(l => { const c = CV.cart[+l.dataset.i]; l.querySelector('.lt').textContent = 'Total: ' + (cur() === 'USD' ? fmtCur(c.qty * c.cost) : fmtSec(c.qty * c.cost)); });
+    document.querySelectorAll('#cCart .pl').forEach(l => {
+      const c = CV.cart[+l.dataset.i];
+      const totStr = cur() === 'USD' ? fmtCur(c.qty * c.cost) : fmtSec(c.qty * c.cost);
+      const uStr = c.usePack && Number(c.pack) > 1
+        ? ` · Entran ${qty(effQty(c))} ${c.unit} (${cur() === 'USD' ? fmtCur(effUnitCost(c), 4) : fmtSec(effUnitCost(c))}/${c.unit})`
+        : '';
+      l.querySelector('.lt').textContent = 'Total: ' + totStr + uStr;
+    });
     document.querySelectorAll('#cPays .payl').forEach(l => {
       const p = CV.pays[+l.dataset.i], a = D.accs.find(x => x.id === +p.acc), u = payUsd(p);
       l.querySelector('.eq').textContent = '≈ ' + fmtCur(u) + (S.bimoneda !== false ? ' | ' + fmtSec(u * rt) : '');
@@ -115,9 +146,27 @@ async function viewCompra() {
     return {sub: cartSub, tax, ivaOn, ivaPct, tot, paid, bal};
   };
   const drawCart = () => {
-    $('#cCart').innerHTML = CV.cart.map((c, i) => `<div class="pl" data-i="${i}"><div><b>${esc(c.name)}</b><small class="lt"></small><button class="lnk bad" data-rm="${i}">Quitar</button></div>
-      <div class="stack" style="gap:.3rem"><label>Cant. (${esc(c.unit)})<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"></label>
-      <label>Costo (${cur() === 'USD' ? esc(curLabel()) : esc(secSym())})<input data-f="cost" type="number" step="0.01" min="0" value="${c.cost}"></label></div></div>`).join('') || (openingNoItems ? '<p class="mut">Sin artículos detallados (mantiene el monto inicial).</p>' : '<p class="mut">Busca y agrega productos.</p>');
+    const cSym = cur() === 'USD' ? esc(curLabel()) : esc(secSym());
+    $('#cCart').innerHTML = CV.cart.map((c, i) => {
+      const pr = pm[c.pid];
+      const canExp = pr && !pr.is_service;
+      return `<div class="pl" data-i="${i}" style="flex-direction:column;align-items:stretch;gap:.45rem">
+        <div class="title-row">
+          <div><b>${esc(c.name)}</b><small class="lt" style="display:block"></small></div>
+          <div class="row0" style="gap:.35rem">
+            <button type="button" class="lnk" data-pack="${i}" style="font-size:.8rem">${c.usePack ? 'Por unidad' : 'Por bulto/caja'}</button>
+            ${canExp && !c.showExp ? `<button type="button" class="lnk" data-exp="${i}" style="font-size:.8rem">+ Venc.</button>` : ''}
+            <button type="button" class="lnk bad" data-rm="${i}" style="font-size:.8rem">Quitar</button>
+          </div>
+        </div>
+        <div class="grid" style="gap:.45rem">
+          <label>${c.usePack ? 'Cant. bultos/cajas' : `Cant. (${esc(c.unit)})`}<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"></label>
+          ${c.usePack ? `<label>${esc(c.unit)} por bulto/caja<input data-f="pack" type="number" step="0.001" min="1" value="${c.pack}"></label>` : ''}
+          <label>${c.usePack ? `Costo del bulto (${cSym})` : `Costo unit. (${cSym})`}<input data-f="cost" type="number" step="0.01" min="0" value="${c.cost}"></label>
+          ${c.showExp && canExp ? `<label>Vencimiento lote<input data-f="expiry" type="date" value="${esc(c.expiry || '')}"></label>` : ''}
+        </div>
+      </div>`;
+    }).join('') || (openingNoItems ? '<p class="mut">Sin artículos detallados (mantiene el monto inicial).</p>' : '<p class="mut">Busca y agrega productos.</p>');
     totals();
   };
   const drawPays = () => {
@@ -166,8 +215,27 @@ async function viewCompra() {
     const id = +b.dataset.add, ex = CV.cart.find(c => c.pid === id); if (ex) ex.qty++; else CV.cart.push(newLine(id));
     $('#cSearch').value = ''; $('#cRes').innerHTML = ''; drawCart();
   };
-  $('#cCart').addEventListener('input', (e) => { const l = e.target.closest('.pl'); if (l && e.target.dataset.f) { CV.cart[+l.dataset.i][e.target.dataset.f] = +e.target.value || 0; totals(); } });
-  $('#cCart').addEventListener('click', (e) => { if (e.target.dataset.rm !== undefined) { CV.cart.splice(+e.target.dataset.rm, 1); drawCart(); } });
+  $('#cCart').addEventListener('input', (e) => {
+    const l = e.target.closest('.pl'); if (!l || !e.target.dataset.f) return;
+    const fkey = e.target.dataset.f;
+    CV.cart[+l.dataset.i][fkey] = fkey === 'expiry' ? e.target.value : (+e.target.value || 0);
+    totals();
+  });
+  $('#cCart').addEventListener('click', (e) => {
+    if (e.target.dataset.rm !== undefined) { CV.cart.splice(+e.target.dataset.rm, 1); drawCart(); return; }
+    if (e.target.dataset.pack !== undefined) {
+      const c = CV.cart[+e.target.dataset.pack];
+      c.usePack = !c.usePack;
+      if (c.usePack && !(Number(c.pack) > 1)) c.pack = 12;
+      if (!c.usePack) c.pack = 1;
+      drawCart();
+      return;
+    }
+    if (e.target.dataset.exp !== undefined) {
+      CV.cart[+e.target.dataset.exp].showExp = true;
+      drawCart();
+    }
+  });
   $('#cPays').addEventListener('input', (e) => {
     const l = e.target.closest('.payl'), f = e.target.dataset.f; if (!l || !f) return;
     const p = CV.pays[+l.dataset.i];
@@ -210,7 +278,7 @@ async function viewCompra() {
           p_rate: rate(),
           p_due_date: $('#cDue').value || null,
           p_notes: $('#cNotes').value.trim() || null,
-          p_items: CV.cart.map(c => ({product_id: c.pid, quantity: c.qty, unit_cost: c.cost})),
+          p_items: CV.cart.map(c => ({product_id: c.pid, quantity: effQty(c), unit_cost: effUnitCost(c), expiry_date: (c.showExp && c.expiry) ? c.expiry : null})),
           p_purchase_date: $('#cDate')?.value || old.b.purchase_date || null,
           p_apply_iva: t.ivaOn,
           p_iva_percent: t.ivaOn ? t.ivaPct : 0,
@@ -232,7 +300,7 @@ async function viewCompra() {
     }
 
     const id = await q(db.rpc('registrar_compra', {p_supplier_id: +$('#cSup').value || null, p_currency: cur(), p_rate: rate(), p_apply_iva: t.ivaOn, p_iva_percent: t.ivaOn ? t.ivaPct : 0, p_notes: $('#cNotes').value.trim() || null,
-      p_items: CV.cart.map(c => ({product_id: c.pid, quantity: c.qty, unit_cost: c.cost}))}));
+      p_items: CV.cart.map(c => ({product_id: c.pid, quantity: effQty(c), unit_cost: effUnitCost(c), expiry_date: (c.showExp && c.expiry) ? c.expiry : null}))}));
     let perr = null;
     try { for (const p of cleanPays) await q(db.rpc('registrar_pago_compra', {p_purchase_id: id, p_account_id: p.account_id, p_method: p.method, p_amount: p.amount, p_reference: p.reference, p_rate: rate()})); }
     catch (e) { perr = e.message || 'error desconocido'; }
@@ -263,7 +331,10 @@ async function viewHistCompras() {
         <label>Desde<input id="chFrom" type="date" value="${esc(CH.from)}"></label>
         <label>Hasta<input id="chTo" type="date" value="${esc(CH.to)}"></label>
       </div>
-      ${CH.q || CH.from || CH.to || CH.f !== 'all' ? '<div class="row" style="margin:0"><button type="button" class="lnk" id="chClr" style="padding:0">Limpiar filtros</button></div>' : ''}
+      <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem">
+        ${CH.q || CH.from || CH.to || CH.f !== 'all' ? '<button type="button" class="lnk" id="chClr" style="padding:0">Limpiar filtros</button>' : '<span></span>'}
+        <button type="button" class="btn ghost" id="chXlsx" style="min-height:38px;padding:.35rem .8rem;font-size:.85rem">Exportar Excel (.xlsx)</button>
+      </div>
     </div>
     <div class="list" id="chL"></div>`;
 
@@ -314,6 +385,28 @@ async function viewHistCompras() {
   $('#chTo').onchange = (e) => { CH.to = e.target.value; render(); };
   $('#chF').onclick = (e) => { const b = e.target.closest('button'); if (b) { CH.f = b.dataset.f; render(); } };
   if ($('#chClr')) $('#chClr').onclick = () => { CH.f = 'all'; CH.q = ''; CH.from = ''; CH.to = ''; render(); };
+  if ($('#chXlsx')) $('#chXlsx').onclick = () => run(async () => {
+    const t = CH.q.trim().toLowerCase();
+    const list = rows.filter(r => {
+      if (CH.f === 'pend' && r.status !== 'registrada') return false;
+      if (CH.f === 'pagada' && r.status !== 'pagada') return false;
+      if (CH.f === 'anulada' && r.status !== 'anulada') return false;
+      if (CH.from && r.purchase_date && r.purchase_date < CH.from) return false;
+      if (CH.to && r.purchase_date && r.purchase_date > CH.to) return false;
+      if (!t) return true;
+      return (`#${r.id} ${r.supplier || 'Sin proveedor'} ${r.purchase_date || ''}`).toLowerCase().includes(t);
+    });
+    if (!list.length) return toast('No hay compras para exportar', true);
+    const cc = curCode(), sc = secSym();
+    const sheetRows = [
+      ['Compra #', 'Fecha', 'Vence', 'Estado', 'Proveedor', `Total ${cc}`, 'Tasa', `Total ${sc} Hist.`, `Pagado ${cc}`, `Por pagar ${cc}`],
+      ...list.map(r => {
+        const tot = Number(r.total_usd || 0), pd = Number(r.paid_usd || 0), rt = Number(r.exchange_rate || 0);
+        return [r.id, r.purchase_date, r.due_date || '', ST[r.status] || r.status, r.supplier || 'Sin proveedor', tot, rt, Math.round(tot * rt * 100) / 100, pd, Math.max(0, Math.round((tot - pd) * 100) / 100)];
+      })
+    ];
+    await exportExcelSheets(`libro_compras_${caracasDate()}.xlsx`, [{name: 'Compras', rows: sheetRows}]);
+  });
   $('#chL').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => purchaseSheet(+b.dataset.id)); };
 }
 

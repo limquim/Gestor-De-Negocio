@@ -162,10 +162,21 @@ async function viewModulos() {
       </div>
 
       <div class="card stack">
-        <h2>Módulos activos en tu negocio</h2>
+        <h2>Módulos esenciales del negocio</h2>
         <p class="mut" style="margin:0">Activa solo lo que usas para mantener la app limpia y rápida. Tus datos nunca se borran al ocultar un módulo.</p>
         <div class="list" style="margin-top:.3rem">
-          ${MOD_CATALOG.map(m => `<label class="item chk" style="cursor:pointer;gap:.75rem">
+          ${MOD_CATALOG.filter(m => ['inventory', 'purchases', 'production', 'planning', 'quotes', 'catalog', 'marketing', 'payroll'].includes(m.k)).map(m => `<label class="item chk" style="cursor:pointer;gap:.75rem">
+            <input type="checkbox" name="mod_${m.k}" ${curMods[m.k] ? 'checked' : ''}>
+            <span style="flex:1"><b>${esc(m.name)}</b><small>${esc(m.desc)}</small></span>
+          </label>`).join('')}
+        </div>
+      </div>
+
+      <div class="card stack">
+        <h2>Herramientas opcionales avanzadas</h2>
+        <p class="mut" style="margin:0">Desactivadas por defecto para no recargar tu pantalla. Enciéndelas solo si tu negocio las utiliza.</p>
+        <div class="list" style="margin-top:.3rem">
+          ${MOD_CATALOG.filter(m => ['orders', 'labels', 'rawbt', 'loans'].includes(m.k)).map(m => `<label class="item chk" style="cursor:pointer;gap:.75rem">
             <input type="checkbox" name="mod_${m.k}" ${curMods[m.k] ? 'checked' : ''}>
             <span style="flex:1"><b>${esc(m.name)}</b><small>${esc(m.desc)}</small></span>
           </label>`).join('')}
@@ -479,6 +490,7 @@ function openTutorial(startStep = 0) {
       tips: [
         'Toca un <b>producto rápido</b>, búscalo por nombre o usa el ícono de cámara para <b>escanear su código de barras</b>.',
         'Toca una cuenta en <b>Cobro rápido</b> para marcar el pago completo en 1 toque, o agrega pagos parciales/mixtos.',
+        'Si el cliente se demora, toca <b>Dejar en espera</b> para pausar su carrito y atender al siguiente sin perder nada.',
         'Si no agregas pago, la venta queda automáticamente en <b>Por cobrar (crédito)</b>.',
         'Al guardar, envía el ticket como <b>foto o texto por WhatsApp</b> o imprímelo (si usas impresora térmica Bluetooth, activa <b>RawBT</b> en Configuración &gt; Módulos).',
         '<b>¿Trabajas por encargo?</b> Activa <b>Pedidos y encargos</b> en Configuración &gt; Módulos para llevar abonos, fechas de entrega y estados.'
@@ -505,6 +517,7 @@ function openTutorial(startStep = 0) {
       tips: [
         '<b>Más &gt; Finanzas:</b> registra gastos, controla tus cuentas, haz tu <b>Cierre de caja</b> diario y, si tienes créditos bancarios, activa <b>Préstamos</b> en Módulos.',
         '<b>Modo Empleado (candado arriba):</b> crea un PIN de dueño para ocultar costos, ganancias y ajustes cuando atienda un vendedor.',
+        '<b>Exportar a Excel (.xlsx):</b> descarga tus reportes, libro de ventas, compras e inventario en Excel para tu contador en 1 toque.',
         '<b>Respaldo en Google Drive:</b> conéctalo en <b>Configuración &gt; Respaldo y Google Drive</b> para guardar copias automáticas gratis.'
       ],
       action: (S.role !== 'vendedor') ? {label: 'Ir a Configuración', fn: () => { SUB.cfg = 'menu'; go('configuracion'); }} : null

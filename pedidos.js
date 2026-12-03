@@ -254,13 +254,46 @@ async function orderSheet(id) {
 
   if ($('#ordAb')) {
     $('#ordAb').onclick = () => run(async () => {
-      const raw = prompt(`Monto total abonado hasta ahora en ${curLabel()} (actual: ${fmt(dep)}, total pedido: ${fmt(total)}):`, String(dep || ''));
-      if (raw === null) return;
-      const val = Math.max(0, Math.min(total, Number(String(raw).replace(',', '.')) || 0));
-      await q(db.from('orders').update({deposit_usd: Math.round(val * 100) / 100}).eq('id', o.id));
-      toast(`Abono actualizado a ${fmtCur(val)}`);
-      render();
-      await orderSheet(o.id);
+      const accs = await loadActiveAccounts();
+      const rem = Math.max(0, Math.round((total - dep) * 100) / 100);
+      openSheet(`Registrar abono · Pedido #${o.id}`, `<form id="oaF" class="stack">
+        <p class="mut" style="margin:0">Total pedido: <b>${fmtCur(total)}</b> · Ya abonado: <b>${fmtCur(dep)}</b> · Resta: <b>${fmtCur(rem)}</b></p>
+        <label>Nuevo abono a sumar (${esc(curLabel())})<input name="add" type="number" step="0.01" min="0.01" max="${rem.toFixed(2)}" value="${rem.toFixed(2)}" required></label>
+        ${accs.length ? `
+          <label class="chk"><input type="checkbox" name="to_acc"> Sumar este dinero de una vez a una cuenta de caja/banco</label>
+          <div id="oaAccW" class="stack hidden" style="gap:.4rem">
+            <label style="margin:0">Cuenta donde entra<select name="acc">${acctOpts(accs)}</select></label>
+            <small class="mut">Nota: si sumas el abono aquí, al facturar el pedido solo cobra el saldo restante para no duplicarlo en caja.</small>
+          </div>
+        ` : ''}
+        <div class="row"><button class="btn" type="submit">Guardar abono</button><button type="button" class="btn ghost" id="oaBack">Volver</button></div>
+      </form>`);
+      const af = $('#oaF'), ael = af.elements;
+      if (ael.to_acc) ael.to_acc.onchange = () => $('#oaAccW')?.classList.toggle('hidden', !ael.to_acc.checked);
+      $('#oaBack').onclick = () => run(() => orderSheet(o.id));
+      af.onsubmit = (e) => {
+        e.preventDefault();
+        run(async () => {
+          const addUsd = Math.max(0, Math.min(rem, num(ael.add.value) || 0));
+          if (!(addUsd > 0)) throw new Error('Escribe un monto mayor que cero');
+          const nextDep = Math.round((dep + addUsd) * 100) / 100;
+          await q(db.from('orders').update({deposit_usd: nextDep}).eq('id', o.id));
+          if (ael.to_acc?.checked && ael.acc?.value) {
+            const acc = accs.find(x => String(x.id) === ael.acc.value);
+            const rt = S.bimoneda !== false ? Number(S.rate || 1) : 1;
+            const amt = acc?.currency === 'VES' ? Math.round(addUsd * rt * 100) / 100 : addUsd;
+            await q(db.from('account_movements').insert({
+              account_id: Number(ael.acc.value),
+              kind: 'cobro',
+              amount: amt,
+              note: `Abono Pedido #${o.id} (${cname})`
+            }));
+          }
+          toast(`Abono registrado · Total abonado: ${fmtCur(nextDep)}`);
+          render();
+          await orderSheet(o.id);
+        });
+      };
     });
   }
 

@@ -158,7 +158,10 @@ paintTheme();
 
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button.btn'); if (!b) return;
-  const t = Date.now(); if (b._t && t - b._t < 2000) { e.stopImmediatePropagation(); e.preventDefault(); return; }
+  if (b.dataset.nodelay === '1' || (b.type === 'button' && b.classList.contains('ghost'))) return;
+  const form = b.closest('form');
+  if (form && b.type !== 'button' && typeof form.checkValidity === 'function' && !form.checkValidity()) return;
+  const t = Date.now(); if (b._t && t - b._t < 900) { e.stopImmediatePropagation(); e.preventDefault(); return; }
   b._t = t;
 }, true);
 

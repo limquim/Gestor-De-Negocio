@@ -214,6 +214,7 @@ async function accSheet(a, D, allAccs) {
       <button data-k="gasto">Gastos</button>
       <button data-k="capital">Aportes/Retiros</button>
       <button data-k="transferencia">Transf.</button>
+      ${typeof hasMod === 'function' && hasMod('loans') ? '<button data-k="prestamo">Préstamos</button>' : ''}
       <button data-k="ajuste">Ajustes</button>
     </div>
     <div id="amTbl"></div>`);

@@ -1,13 +1,25 @@
 // Generador de Etiquetas de Precio y Códigos de Barras (Code 128B 100% offline, activable en Configuración > Módulos)
-const ETQ = {
-  q: '',
-  cat: 'all',
-  layout: 'sheetA4',     // 'sheetA4' | 'thermal58' | 'card'
-  priceMode: 'both',     // 'both' | 'usd' | 'bs' | 'none'
-  showBarcode: true,
-  showBiz: true,
-  copies: {}             // { [productId]: number }
-};
+const ETQ_LS = 'gdn_etq_prefs_v1';
+const ETQ = (() => {
+  const def = {q: '', cat: 'all', layout: 'sheetA4', priceMode: 'both', showBarcode: true, showBiz: true, copies: {}};
+  try {
+    const saved = JSON.parse(localStorage.getItem(ETQ_LS) || 'null');
+    if (saved && typeof saved === 'object') {
+      if (['sheetA4', 'thermal58', 'card'].includes(saved.layout)) def.layout = saved.layout;
+      if (['both', 'usd', 'bs', 'none'].includes(saved.priceMode)) def.priceMode = saved.priceMode;
+      if (typeof saved.showBarcode === 'boolean') def.showBarcode = saved.showBarcode;
+      if (typeof saved.showBiz === 'boolean') def.showBiz = saved.showBiz;
+    }
+  } catch (e) {}
+  return def;
+})();
+function saveEtqPrefs() {
+  try {
+    localStorage.setItem(ETQ_LS, JSON.stringify({
+      layout: ETQ.layout, priceMode: ETQ.priceMode, showBarcode: ETQ.showBarcode, showBiz: ETQ.showBiz
+    }));
+  } catch (e) {}
+}
 
 const C128_PAT = [
   '212222','222122','222221','121223','121322','131222','122213','122312','132212','221213',
@@ -533,10 +545,10 @@ async function viewEtiquetas() {
   };
   drawList();
 
-  $('#etLayout').onchange = (e) => { ETQ.layout = e.target.value; paintPreview(); };
-  $('#etPrice').onchange = (e) => { ETQ.priceMode = e.target.value; paintPreview(); };
-  $('#etBar').onchange = (e) => { ETQ.showBarcode = e.target.checked; paintPreview(); };
-  $('#etBiz').onchange = (e) => { ETQ.showBiz = e.target.checked; paintPreview(); };
+  $('#etLayout').onchange = (e) => { ETQ.layout = e.target.value; saveEtqPrefs(); paintPreview(); };
+  $('#etPrice').onchange = (e) => { ETQ.priceMode = e.target.value; saveEtqPrefs(); paintPreview(); };
+  $('#etBar').onchange = (e) => { ETQ.showBarcode = e.target.checked; saveEtqPrefs(); paintPreview(); };
+  $('#etBiz').onchange = (e) => { ETQ.showBiz = e.target.checked; saveEtqPrefs(); paintPreview(); };
   $('#etQ').oninput = (e) => { ETQ.q = e.target.value; drawList(); };
   if ($('#etCat')) {
     $('#etCat').onclick = (e) => {

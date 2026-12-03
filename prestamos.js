@@ -1,5 +1,5 @@
 // Módulo opcional: Préstamos del negocio (créditos bancarios/terceros y dinero prestado desde caja)
-// Separa abono a capital vs intereses para mantener reportes de ganancia 100% precisos.
+// Separa abono a capital vs intereses, soporta cuentas en moneda principal o Bs, y proyecta próximas cuotas.
 const LN = {f: 'activos', q: ''};
 
 const LN_FREQ = {
@@ -9,13 +9,14 @@ const LN_FREQ = {
   libre: 'Pagos libres (sin fecha fija)'
 };
 
-function nextLoanDate(baseDate, freq) {
+function nextLoanDate(baseDate, freq, steps = 1) {
   if (!baseDate || freq === 'libre') return '';
   const d = new Date(String(baseDate).slice(0, 10) + 'T12:00:00');
   if (isNaN(d.getTime())) return '';
-  if (freq === 'semanal') d.setDate(d.getDate() + 7);
-  else if (freq === 'quincenal') d.setDate(d.getDate() + 15);
-  else d.setMonth(d.getMonth() + 1);
+  const n = Math.max(1, Number(steps) || 1);
+  if (freq === 'semanal') d.setDate(d.getDate() + 7 * n);
+  else if (freq === 'quincenal') d.setDate(d.getDate() + 15 * n);
+  else d.setMonth(d.getMonth() + n);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
@@ -30,6 +31,67 @@ function loanDueInfo(loan) {
   if (diff === 0) return {state: 'today', cls: 'out', txt: 'Cuota HOY', days: 0};
   if (diff <= 3) return {state: 'soon', cls: 'low', txt: `Vence en ${diff}d (${dmy(loan.next_due_date)})`, days: diff};
   return {state: 'ok', cls: '', txt: `Próx: ${dmy(loan.next_due_date)}`, days: diff};
+}
+
+// Estima desglose capital + interés por cuota cuando el usuario define cuota fija y número total de cuotas
+function estimateInstallmentSplit(loan) {
+  const cap = Number(loan.principal_usd || 0);
+  const paid = Number(loan.paid_principal_usd || 0);
+  const rem = Math.max(0, Math.round((cap - paid) * 100) / 100);
+  const inst = Number(loan.installment_usd || 0);
+  const totN = Number(loan.total_installments || 0);
+  const paidN = Number(loan.paid_installments || 0);
+  const leftN = totN > paidN ? (totN - paidN) : 0;
+
+  if (inst > 0 && leftN > 0) {
+    const capPart = Math.min(rem, Math.round((rem / leftN) * 100) / 100);
+    const intPart = Math.max(0, Math.round((inst - capPart) * 100) / 100);
+    return {cap: capPart, intr: intPart, total: Math.round((capPart + intPart) * 100) / 100};
+  }
+  if (inst > 0) {
+    if (inst <= rem + 0.01) return {cap: Math.min(rem, inst), intr: 0, total: Math.min(rem, inst)};
+    return {cap: rem, intr: Math.round((inst - rem) * 100) / 100, total: inst};
+  }
+  if (leftN > 0) {
+    const capPart = Math.min(rem, Math.round((rem / leftN) * 100) / 100);
+    return {cap: capPart, intr: 0, total: capPart};
+  }
+  return {cap: rem, intr: 0, total: rem};
+}
+
+// Genera tabla proyectada de las próximas cuotas (hasta 12) para préstamos activos
+function buildProjectedSchedule(loan) {
+  if (!loan || loan.status !== 'activo') return [];
+  const cap = Number(loan.principal_usd || 0);
+  const paid = Number(loan.paid_principal_usd || 0);
+  let rem = Math.max(0, Math.round((cap - paid) * 100) / 100);
+  if (rem <= 0.01) return [];
+
+  const totN = Number(loan.total_installments || 0);
+  const paidN = Number(loan.paid_installments || 0);
+  const inst = Number(loan.installment_usd || 0);
+  const freq = loan.frequency || 'mensual';
+  const startDate = loan.next_due_date || '';
+  if (!startDate && !(totN > paidN) && !(inst > 0)) return [];
+
+  let count = 0;
+  if (totN > paidN) count = Math.min(12, totN - paidN);
+  else if (inst > 0) count = Math.min(12, Math.max(1, Math.ceil(rem / inst)));
+  else count = 1;
+
+  const baseSplit = estimateInstallmentSplit(loan);
+  const rows = [];
+  for (let i = 0; i < count && rem > 0.01; i++) {
+    const numCuota = paidN + i + 1;
+    const isLast = (totN > 0 && numCuota >= totN) || (rem <= baseSplit.cap + 0.02);
+    const capPart = isLast ? rem : Math.min(rem, baseSplit.cap);
+    const intPart = baseSplit.intr;
+    const totPart = Math.round((capPart + intPart) * 100) / 100;
+    rem = Math.max(0, Math.round((rem - capPart) * 100) / 100);
+    const dueDate = startDate ? (i === 0 ? startDate : nextLoanDate(startDate, freq, i)) : '';
+    rows.push({num: numCuota, date: dueDate, cap: capPart, intr: intPart, total: totPart, remAfter: rem});
+  }
+  return rows;
 }
 
 async function viewPrestamos() {
@@ -67,7 +129,7 @@ async function viewPrestamos() {
       <div class="row0" style="gap:.5rem">
         <button type="button" class="btn" id="lnAddTop" style="flex:1">+ Registrar préstamo</button>
       </div>
-      <p class="mut" style="margin:0">Lleva el control de tus créditos bancarios o préstamos de caja cuota a cuota. El abono a capital reduce tu deuda y solo los intereses se contabilizan como gasto.</p>
+      <p class="mut" style="margin:0">Lleva el control de tus créditos bancarios o préstamos de caja cuota a cuota. El abono a capital baja tu deuda y solo los intereses se contabilizan como gasto.</p>
       <input id="lnQ" type="search" placeholder="Buscar banco, entidad o persona..." value="${esc(LN.q)}">
       <div class="chips" id="lnF">
         <button type="button" data-f="activos" class="${LN.f === 'activos' ? 'on' : ''}">Activos (${actLoans.length})</button>
@@ -126,16 +188,16 @@ async function viewPrestamos() {
     document.querySelectorAll('#lnF button').forEach(x => x.classList.toggle('on', x === b));
     draw();
   };
-  $('#lnAdd').onclick = () => loanForm(null, accs);
-  if ($('#lnAddTop')) $('#lnAddTop').onclick = () => loanForm(null, accs);
-  $('#lnL').onclick = (e) => { const b = e.target.closest('[data-lid]'); if (b) run(() => loanSheet(+b.dataset.lid, accs)); };
+  $('#lnAdd').onclick = () => run(() => loanForm(null));
+  if ($('#lnAddTop')) $('#lnAddTop').onclick = () => run(() => loanForm(null));
+  $('#lnL').onclick = (e) => { const b = e.target.closest('[data-lid]'); if (b) run(() => loanSheet(+b.dataset.lid)); };
 }
 
-async function loanSheet(id, accsCache = null) {
+async function loanSheet(id) {
   const [loan, pays, accs, set] = await Promise.all([
     q(db.from('loans').select('*, accounts(name,currency)').eq('id', id).single()),
     q(db.from('loan_payments').select('*, accounts(name,currency)').eq('loan_id', id).order('id', {ascending: false})),
-    accsCache ? Promise.resolve(accsCache) : loadActiveAccounts(),
+    loadActiveAccounts(),
     q(db.from('settings').select('business_name').eq('id', 1).single()).catch(() => ({}))
   ]);
 
@@ -147,6 +209,9 @@ async function loanSheet(id, accsCache = null) {
   const isRec = loan.kind === 'recibido';
   const isAct = loan.status === 'activo';
   const showBs = S.bimoneda !== false && S.rate > 0;
+  const activePaysCount = pays.filter(p => p.status !== 'anulado').length;
+  const schedule = isAct ? buildProjectedSchedule(loan) : [];
+  const hoy = caracasDate();
 
   openSheet(`${isRec ? 'Crédito' : 'Préstamo'} #${loan.id} · ${esc(loan.lender_name)}`, `
     <div class="stack">
@@ -179,7 +244,30 @@ async function loanSheet(id, accsCache = null) {
         ${loan.status !== 'anulado' ? '<button type="button" class="btn ghost bad" id="lsAnu">Anular</button>' : ''}
       </div>
 
-      <h2 style="margin:.4rem 0 0;font-size:1rem">Historial de cuotas / abonos (${pays.filter(p => p.status !== 'anulado').length})</h2>
+      ${schedule.length ? `<details class="card" style="margin:0;padding:.75rem .9rem;background:var(--bg)" open>
+        <summary style="font-weight:800;cursor:pointer">Próximas cuotas proyectadas (${schedule.length})</summary>
+        <div class="scroll" style="margin-top:.55rem">
+          <table>
+            <thead><tr><th>#</th><th>Fecha</th><th class="n">Capital</th>${schedule.some(x => x.intr > 0.005) ? '<th class="n">Interés</th>' : ''}<th class="n">Total</th><th></th></tr></thead>
+            <tbody id="lsSched">
+              ${schedule.map((s, idx) => {
+                const late = s.date && s.date < hoy;
+                const todayHit = s.date && s.date === hoy;
+                return `<tr>
+                  <td><b>${s.num}</b></td>
+                  <td class="${late ? 'bad' : todayHit ? 'warn' : ''}">${s.date ? dmy(s.date) : '-'}</td>
+                  <td class="n">${fmtCur(s.cap)}</td>
+                  ${schedule.some(x => x.intr > 0.005) ? `<td class="n">${fmtCur(s.intr)}</td>` : ''}
+                  <td class="n"><b>${fmtCur(s.total)}</b></td>
+                  <td class="n">${idx === 0 ? `<button type="button" class="lnk" data-paysched="0" style="padding:.1rem .3rem">Pagar</button>` : ''}</td>
+                </tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>` : ''}
+
+      <h2 style="margin:.4rem 0 0;font-size:1rem">Historial de cuotas / abonos (${activePaysCount})</h2>
       <div class="list" id="lsPays">
         ${pays.map(p => {
           const anul = p.status === 'anulado';
@@ -195,8 +283,15 @@ async function loanSheet(id, accsCache = null) {
       </div>
     </div>`);
 
-  if (isAct && $('#lsPay')) $('#lsPay').onclick = () => loanPayForm(loan, accs);
-  if ($('#lsEdit')) $('#lsEdit').onclick = () => loanForm(loan, accs);
+  if (isAct && $('#lsPay')) $('#lsPay').onclick = () => run(() => loanPayForm(loan, null));
+  if ($('#lsSched')) {
+    $('#lsSched').onclick = (e) => {
+      const b = e.target.closest('[data-paysched]'); if (!b) return;
+      const item = schedule[+b.dataset.paysched];
+      if (item) run(() => loanPayForm(loan, item));
+    };
+  }
+  if ($('#lsEdit')) $('#lsEdit').onclick = () => run(() => loanForm(loan, activePaysCount === 0));
   if ($('#lsAnu')) $('#lsAnu').onclick = () => run(async () => {
     if (!confirm('¿Anular este préstamo? Se revertirán los movimientos de caja y gastos de intereses asociados.')) return;
     await q(db.rpc('anular_prestamo', {p_id: loan.id}));
@@ -225,21 +320,25 @@ async function loanSheet(id, accsCache = null) {
       await q(db.rpc('anular_cuota_prestamo', {p_id: +b.dataset.anupay}));
       toast('Cuota anulada');
       render();
-      await loanSheet(loan.id, accs);
+      await loanSheet(loan.id);
     });
   };
 }
 
-function loanForm(loan, accs) {
+async function loanForm(loan, allowCoreEdit = false) {
+  const accs = await loadActiveAccounts();
   const isEdit = !!loan;
+  const canEditCore = !isEdit || (allowCoreEdit && !loan.moved_cash_on_create);
   const hoy = caracasDate();
   const defNext = nextLoanDate(hoy, 'mensual');
+  const bi = S.bimoneda !== false;
+
   openSheet(isEdit ? `Editar préstamo #${loan.id}` : 'Registrar préstamo', `<form id="lnF" class="stack">
-    ${!isEdit ? `
+    ${canEditCore ? `
       <label>Tipo de préstamo
         <select name="kind">
-          <option value="recibido">Préstamo recibido (Banco, financiera, familiar — debo pagarlo)</option>
-          <option value="otorgado">Préstamo otorgado (Dinero que el negocio presta — me deben pagar)</option>
+          <option value="recibido" ${(loan?.kind || 'recibido') === 'recibido' ? 'selected' : ''}>Préstamo recibido (Banco, financiera, familiar — debo pagarlo)</option>
+          <option value="otorgado" ${loan?.kind === 'otorgado' ? 'selected' : ''}>Préstamo otorgado (Dinero que el negocio presta — me deben pagar)</option>
         </select>
       </label>
     ` : ''}
@@ -248,11 +347,14 @@ function loanForm(loan, accs) {
       <label>Teléfono / WhatsApp (opcional)<input name="phone" type="tel" value="${esc(loan?.phone || '')}" placeholder="Ej: 0414-0000000"></label>
     </div>
 
-    ${!isEdit ? `
+    ${canEditCore ? `
       <div class="grid">
-        <label>Monto del préstamo (${esc(curLabel())})<input name="principal" type="number" step="0.01" min="0.01" placeholder="Ej: 1000" required></label>
-        <label>Ya pagado antes de hoy (opcional)<input name="already" type="number" step="0.01" min="0" value="0"></label>
+        <label>Monto capital del préstamo (${esc(curLabel())})<input name="principal" type="number" step="0.01" min="0.01" value="${loan?.principal_usd || ''}" placeholder="Ej: 1000" required></label>
+        <label>Capital ya pagado antes de hoy<input name="already" type="number" step="0.01" min="0" value="${loan?.paid_principal_usd || 0}"></label>
       </div>
+    ` : ''}
+
+    ${!isEdit ? `
       <div class="card stack" style="margin:0;padding:.75rem .85rem;background:var(--bg)">
         <label style="margin:0">¿Este préstamo mueve dinero de una cuenta hoy?
           <select name="move_cash">
@@ -261,16 +363,22 @@ function loanForm(loan, accs) {
           </select>
         </label>
         <div id="lnAccW" class="stack hidden" style="gap:.4rem">
-          <label style="margin:0">Cuenta<select name="acc">${acctOpts(accs)}</select></label>
-          <small id="lnAccBal" class="mut"></small>
+          ${accs.length ? `
+            <label style="margin:0">Cuenta<select name="acc">${acctOpts(accs)}</select></label>
+            ${bi ? `<label style="margin:0">Tasa (${esc(secSym())}/${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${S.rate || ''}"></label>` : ''}
+            <small id="lnAccBal" class="mut"></small>
+          ` : '<small class="bad">No tienes cuentas creadas aún. Crea una en Finanzas &gt; Cuentas o selecciona "No — Ya venía en curso".</small>'}
         </div>
       </div>
     ` : ''}
 
     <div class="grid">
-      <label>Cuota estimada (${esc(curLabel())}, opcional)<input name="inst" type="number" step="0.01" min="0" value="${loan?.installment_usd || ''}"></label>
-      <label>N.° total de cuotas (opcional)<input name="tot_inst" type="number" min="0" step="1" value="${loan?.total_installments || ''}"></label>
+      <label>Cuota estimada (${esc(curLabel())}, opcional)<input name="inst" type="number" step="0.01" min="0" value="${loan?.installment_usd || ''}" placeholder="Ej: 95"></label>
+      <label>N.° total de cuotas (opcional)<input name="tot_inst" type="number" min="0" step="1" value="${loan?.total_installments || ''}" placeholder="Ej: 12"></label>
     </div>
+    ${canEditCore ? `<label>Cuotas ya pagadas antes de hoy (opcional)<input name="paid_inst" type="number" min="0" step="1" value="${loan?.paid_installments || 0}"></label>` : ''}
+    <div id="lnProjInfo" class="mut" style="font-size:.84rem"></div>
+
     <div class="grid">
       <label>Frecuencia de pago
         <select name="freq">
@@ -285,33 +393,56 @@ function loanForm(loan, accs) {
   </form>`);
 
   const f = $('#lnF'), el = f.elements;
+  const paintProj = () => {
+    const cap = canEditCore ? (num(el.principal?.value) || 0) : Number(loan?.principal_usd || 0);
+    const alr = canEditCore ? (num(el.already?.value) || 0) : Number(loan?.paid_principal_usd || 0);
+    const rem = Math.max(0, cap - alr);
+    const inst = num(el.inst?.value) || 0;
+    const totN = parseInt(el.tot_inst?.value || 0, 10) || 0;
+    const paidN = canEditCore ? (parseInt(el.paid_inst?.value || 0, 10) || 0) : Number(loan?.paid_installments || 0);
+    const leftN = totN > paidN ? (totN - paidN) : 0;
+    const parts = [];
+    if (cap > 0) parts.push(`Saldo inicial pendiente: <b>${fmtCur(rem)}</b>`);
+    if (inst > 0 && leftN > 0) {
+      const totalRest = inst * leftN;
+      const intEst = Math.max(0, totalRest - rem);
+      parts.push(`Total en ${leftN} cuotas restantes: <b>${fmtCur(totalRest)}</b>${intEst > 0.01 ? ` (≈ ${fmtCur(intEst)} de intereses)` : ''}`);
+    }
+    if ($('#lnProjInfo')) $('#lnProjInfo').innerHTML = parts.join(' · ');
+  };
+
   if (!isEdit) {
     const syncCash = () => {
       const mv = el.move_cash.value === '1';
       $('#lnAccW').classList.toggle('hidden', !mv);
-      if (mv && el.acc) {
+      if (mv && el.acc && accs.length) {
         const a = accs.find(x => String(x.id) === el.acc.value);
         const netCap = Math.max(0, (num(el.principal.value) || 0) - (num(el.already.value) || 0));
-        const amt = a?.currency === 'VES' ? netCap * (S.rate || 0) : netCap;
-        $('#lnAccBal').innerHTML = accBalanceLine(a, amt, el.kind.value === 'otorgado');
+        const rt = bi ? (num(el.rate?.value) || S.rate || 0) : 1;
+        const amt = a?.currency === 'VES' ? netCap * rt : netCap;
+        if ($('#lnAccBal')) $('#lnAccBal').innerHTML = accBalanceLine(a, amt, el.kind.value === 'otorgado');
       }
+      paintProj();
     };
     el.move_cash.onchange = syncCash;
     el.kind.onchange = syncCash;
     el.principal.oninput = syncCash;
     el.already.oninput = syncCash;
     if (el.acc) el.acc.onchange = syncCash;
-    el.freq.onchange = () => {
-      el.next_due.value = nextLoanDate(el.start_date.value || hoy, el.freq.value);
-    };
+    if (el.rate) el.rate.oninput = syncCash;
+    el.freq.onchange = () => { el.next_due.value = nextLoanDate(el.start_date.value || hoy, el.freq.value); };
     syncCash();
   }
+  ['inst', 'tot_inst', 'paid_inst', 'principal', 'already'].forEach(k => {
+    if (el[k]) el[k].addEventListener('input', paintProj);
+  });
+  paintProj();
 
   f.onsubmit = (e) => {
     e.preventDefault();
     run(async () => {
       if (isEdit) {
-        await q(db.from('loans').update({
+        const upd = {
           lender_name: el.lender.value.trim(),
           phone: el.phone.value.trim() || null,
           installment_usd: Math.max(0, num(el.inst.value) || 0),
@@ -319,9 +450,27 @@ function loanForm(loan, accs) {
           frequency: el.freq.value,
           next_due_date: el.next_due.value || null,
           notes: el.notes.value.trim() || null
-        }).eq('id', loan.id));
+        };
+        if (canEditCore) {
+          const np = Math.max(0.01, num(el.principal.value) || 0);
+          const na = Math.min(np, Math.max(0, num(el.already.value) || 0));
+          upd.kind = el.kind.value;
+          upd.principal_usd = Math.round(np * 100) / 100;
+          upd.paid_principal_usd = Math.round(na * 100) / 100;
+          upd.paid_installments = Math.max(0, parseInt(el.paid_inst?.value || 0, 10) || 0);
+          upd.status = (np - na) <= 0.01 ? 'pagado' : 'activo';
+        }
+        await q(db.from('loans').update(upd).eq('id', loan.id));
         closeSheet(); toast('Préstamo actualizado'); render();
+        await loanSheet(loan.id);
         return;
+      }
+      const mv = el.move_cash.value === '1';
+      if (mv && !accs.length) throw new Error('Crea una cuenta en Finanzas > Cuentas o elige "No — Ya venía en curso"');
+      const selAcc = mv ? accs.find(x => String(x.id) === el.acc?.value) : null;
+      const rt = bi ? (num(el.rate?.value) || S.rate || 0) : 1;
+      if (mv && selAcc?.currency === 'VES' && !(rt > 0)) {
+        throw new Error('Indica una tasa de cambio válida para mover dinero en bolívares');
       }
       const lid = await q(db.rpc('registrar_prestamo', {
         p_kind: el.kind.value,
@@ -331,27 +480,30 @@ function loanForm(loan, accs) {
         p_already_paid_usd: num(el.already.value) || 0,
         p_installment_usd: num(el.inst.value) || 0,
         p_total_installments: parseInt(el.tot_inst.value || 0, 10) || 0,
+        p_paid_installments: parseInt(el.paid_inst?.value || 0, 10) || 0,
         p_frequency: el.freq.value,
         p_start_date: el.start_date.value || hoy,
         p_next_due_date: el.next_due.value || null,
-        p_move_cash: el.move_cash.value === '1',
-        p_account_id: el.move_cash.value === '1' ? +el.acc.value : null,
-        p_rate: S.rate || 1,
+        p_move_cash: mv,
+        p_account_id: mv ? +el.acc.value : null,
+        p_rate: rt || 1,
         p_notes: el.notes.value.trim() || null
       }));
       closeSheet(); toast('Préstamo registrado'); render();
-      await loanSheet(lid, accs);
+      await loanSheet(lid);
     });
   };
 }
 
-function loanPayForm(loan, accs) {
+async function loanPayForm(loan, preSched = null) {
+  const accs = await loadActiveAccounts();
   if (!accs.length) return toast('Primero crea al menos una cuenta en Finanzas > Cuentas', true);
   const isRec = loan.kind === 'recibido';
-  const rem = Math.max(0, Number(loan.principal_usd || 0) - Number(loan.paid_principal_usd || 0));
-  const defCap = loan.installment_usd > 0 ? Math.min(rem, Number(loan.installment_usd)) : rem;
+  const rem = Math.max(0, Math.round((Number(loan.principal_usd || 0) - Number(loan.paid_principal_usd || 0)) * 100) / 100);
+  const split = preSched || estimateInstallmentSplit(loan);
   const hoy = caracasDate();
-  const sugNext = nextLoanDate(loan.next_due_date || hoy, loan.frequency || 'mensual');
+  const baseForNext = preSched?.date || loan.next_due_date || hoy;
+  const sugNext = nextLoanDate(baseForNext, loan.frequency || 'mensual', 1);
   const bi = S.bimoneda !== false;
 
   openSheet(isRec ? `Pagar cuota · ${esc(loan.lender_name)}` : `Cobrar abono · ${esc(loan.lender_name)}`, `<form id="lpF" class="stack">
@@ -361,15 +513,26 @@ function loanPayForm(loan, accs) {
       <label>Fecha<input name="pdate" type="date" value="${hoy}" required></label>
     </div>
     <small id="lpAccBal" style="display:block;margin-top:-.45rem"></small>
-    <label class="${bi ? '' : 'hidden'}">Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${bi ? (S.rate || '') : 1}"></label>
-    <div class="grid">
-      <label>Abono a capital (${esc(curLabel())})
-        <div class="row0" style="gap:.35rem">
-          <input name="cap" type="number" step="0.01" min="0" value="${defCap.toFixed(2)}" style="margin:0;flex:1" required>
-          <button type="button" class="btn ghost" id="lpFull" style="min-height:44px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Saldar</button>
-        </div>
+    <div id="lpRateW" class="${bi ? '' : 'hidden'}">
+      <label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${bi ? (S.rate || '') : 1}"></label>
+    </div>
+
+    <div id="lpVesBox" class="card stack hidden" style="margin:0;padding:.7rem .85rem;background:var(--bg)">
+      <label style="margin:0">Monto total debitado en ${esc(secSym())} (opcional — convierte solo a ${esc(curLabel())})
+        <input id="lpVesTot" type="number" step="0.01" min="0" placeholder="Ej: monto exacto en Bs que debitó el banco">
       </label>
-      <label>Intereses / comisiones (${esc(curLabel())})<input name="int" type="number" step="0.01" min="0" value="0"></label>
+      <small class="mut">Si escribes el monto en ${esc(secSym())}, se calcula automáticamente tu abono a capital/interés en ${esc(curLabel())}.</small>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label style="margin:0">Abono a capital (${esc(curLabel())})</label>
+        <div class="row0" style="gap:.35rem;margin-top:.25rem">
+          <input name="cap" type="number" step="0.01" min="0" value="${Number(split.cap || 0).toFixed(2)}" style="margin:0;flex:1" required>
+          <button type="button" class="btn ghost" id="lpFull" data-nodelay="1" style="min-height:44px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Saldar</button>
+        </div>
+      </div>
+      <label>Intereses / comisiones (${esc(curLabel())})<input name="int" type="number" step="0.01" min="0" value="${Number(split.intr || 0).toFixed(2)}"></label>
     </div>
     <small class="mut" style="margin-top:-.35rem">${isRec ? 'El abono a capital baja tu deuda sin dañar tus ganancias; el monto en Intereses se registra solo como gasto financiero.' : 'El abono a capital reduce el saldo prestado.'}</small>
     <div id="lpSum" class="card" style="margin:0;padding:.7rem .85rem;background:var(--bg)"></div>
@@ -377,48 +540,101 @@ function loanPayForm(loan, accs) {
       <label>Próxima fecha de pago (opcional)<input name="next_due" type="date" value="${esc(sugNext)}"></label>
       <label>Referencia bancaria<input name="ref" placeholder="Ej: 482910"></label>
     </div>
-    <label>Nota (opcional)<input name="note" placeholder="Ej: Cuota del mes"></label>
+    <label>Nota (opcional)<input name="note" value="${preSched?.num ? 'Cuota #' + preSched.num : ''}" placeholder="Ej: Cuota del mes"></label>
     <button class="btn" type="submit">${isRec ? 'Registrar pago de cuota' : 'Registrar cobro'}</button>
   </form>`);
 
   const f = $('#lpF'), el = f.elements;
+  const curAcc = () => accs.find(x => String(x.id) === el.acc.value);
+  const syncVesBox = () => {
+    const a = curAcc();
+    const isVes = a?.currency === 'VES';
+    $('#lpVesBox').classList.toggle('hidden', !isVes);
+    if (!isVes && $('#lpVesTot')) $('#lpVesTot').value = '';
+  };
+
   const paint = () => {
-    const a = accs.find(x => String(x.id) === el.acc.value);
-    const rt = bi ? (Number(el.rate.value) || S.rate || 0) : 1;
+    const a = curAcc();
+    const isVes = a?.currency === 'VES';
+    const rt = isVes ? (num(el.rate?.value) || S.rate || 0) : (bi ? (num(el.rate?.value) || S.rate || 1) : 1);
     const cap = Math.max(0, num(el.cap.value) || 0);
     const intr = Math.max(0, num(el.int.value) || 0);
     const tot = cap + intr;
-    const orig = a?.currency === 'VES' ? tot * rt : tot;
-    const newRem = Math.max(0, rem - cap);
+    const vesManual = isVes ? (num($('#lpVesTot')?.value) || 0) : 0;
+    const orig = isVes ? (vesManual > 0 ? vesManual : tot * rt) : tot;
+    const newRem = Math.max(0, Math.round((rem - cap) * 100) / 100);
     $('#lpAccBal').innerHTML = accBalanceLine(a, orig, isRec);
     $('#lpSum').innerHTML = `
-      <div class="rl" style="border:0;padding:.15rem 0"><span>Total que ${isRec ? 'sale' : 'entra'} de la cuenta</span><b>${fmtCur(tot)}${a?.currency === 'VES' && rt > 0 ? ' (' + fmtSec(orig) + ')' : ''}</b></div>
-      <div class="rl" style="border:0;padding:.15rem 0"><span>Nuevo saldo de capital</span><b class="${newRem <= 0.01 ? 'in' : 'warn'}">${newRem <= 0.01 ? '¡Préstamo saldado!' : fmtCur(newRem)}</b></div>`;
+      <div class="rl" style="border:0;padding:.15rem 0"><span>Total que ${isRec ? 'sale' : 'entra'} de la cuenta</span><b>${fmtCur(tot)}${isVes ? (rt > 0 ? ' (' + fmtSec(orig) + ')' : ' · <span class="bad">Falta tasa</span>') : ''}</b></div>
+      <div class="rl" style="border:0;padding:.15rem 0"><span>Nuevo saldo de capital</span><b class="${newRem <= 0.01 ? 'in' : 'warn'}">${newRem <= 0.01 ? '¡Préstamo saldado!' : fmtCur(newRem)}</b></div>
+      ${cap > rem + 0.02 ? `<small class="bad">El abono a capital supera el saldo (${fmtCur(rem)}). <button type="button" class="lnk" id="lpFixCap" style="padding:0 .2rem">Pasar exceso a intereses</button></small>` : ''}`;
+    if ($('#lpFixCap')) {
+      $('#lpFixCap').onclick = () => {
+        const excess = Math.round((cap - rem) * 100) / 100;
+        el.cap.value = rem.toFixed(2);
+        el.int.value = (intr + excess).toFixed(2);
+        paint();
+      };
+    }
   };
+
+  if ($('#lpVesTot')) {
+    $('#lpVesTot').addEventListener('input', () => {
+      const ves = num($('#lpVesTot').value) || 0;
+      const rt = num(el.rate?.value) || S.rate || 0;
+      if (ves > 0 && rt > 0) {
+        const totUsd = Math.round((ves / rt) * 100) / 100;
+        const curInt = Math.max(0, num(el.int.value) || 0);
+        const capPart = Math.min(rem, Math.max(0, Math.round((totUsd - curInt) * 100) / 100));
+        const intPart = Math.max(0, Math.round((totUsd - capPart) * 100) / 100);
+        el.cap.value = capPart.toFixed(2);
+        el.int.value = intPart.toFixed(2);
+      }
+      paint();
+    });
+  }
+
+  syncVesBox();
   paint();
-  ['acc', 'rate', 'cap', 'int'].forEach(k => {
-    el[k].addEventListener('input', paint);
-    el[k].addEventListener('change', paint);
+  el.acc.onchange = () => { syncVesBox(); paint(); };
+  ['rate', 'cap', 'int'].forEach(k => {
+    if (el[k]) {
+      el[k].addEventListener('input', paint);
+      el[k].addEventListener('change', paint);
+    }
   });
-  $('#lpFull').onclick = () => { el.cap.value = rem.toFixed(2); el.next_due.value = ''; paint(); };
+  $('#lpFull').onclick = () => {
+    el.cap.value = rem.toFixed(2);
+    el.next_due.value = '';
+    if ($('#lpVesTot')) $('#lpVesTot').value = '';
+    paint();
+  };
 
   f.onsubmit = (e) => {
     e.preventDefault();
     run(async () => {
+      const a = curAcc();
+      const isVes = a?.currency === 'VES';
+      const rt = isVes ? (num(el.rate?.value) || S.rate || 0) : (bi ? (num(el.rate?.value) || S.rate || 1) : 1);
+      if (isVes && !(rt > 0)) throw new Error('Escribe una tasa de cambio válida para pagar desde una cuenta en bolívares');
+      const cap = Math.max(0, num(el.cap.value) || 0);
+      const intr = Math.max(0, num(el.int.value) || 0);
+      const vesManual = isVes ? (num($('#lpVesTot')?.value) || 0) : 0;
       const res = await q(db.rpc('registrar_cuota_prestamo', {
         p_loan_id: loan.id,
         p_account_id: +el.acc.value,
         p_date: el.pdate.value || hoy,
-        p_rate: bi ? (+el.rate.value || S.rate || 1) : 1,
-        p_principal_usd: num(el.cap.value) || 0,
-        p_interest_usd: num(el.int.value) || 0,
+        p_rate: rt,
+        p_principal_usd: cap,
+        p_interest_usd: intr,
+        p_amount_orig: vesManual > 0 ? vesManual : null,
         p_reference: el.ref.value.trim() || null,
         p_note: el.note.value.trim() || null,
         p_next_due_date: el.next_due.value || null
       }));
       toast(res.status === 'pagado' ? '¡Préstamo saldado por completo!' : `Cuota registrada · Saldo restante: ${fmtCur(res.remaining_usd)}`);
       render();
-      await loanSheet(loan.id, accs);
+      await loanSheet(loan.id);
     });
   };
 }

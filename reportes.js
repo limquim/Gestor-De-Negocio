@@ -1,4 +1,47 @@
-// Reportes (rentabilidad en USD y Bs históricos, exposición cambiaria, cobros por método y alertas)
+// Reportes (rentabilidad en USD y Bs históricos, exposición cambiaria, cobros por método, Excel y alertas)
+// Motor reutilizable de exportación a Excel (.xlsx) aprovechando SheetJS ya cacheado por la app
+async function ensureXlsxLib() {
+  if (window.XLSX) return window.XLSX;
+  await new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    s.onload = res;
+    s.onerror = () => rej(new Error('No se pudo cargar el generador de Excel. Verifica tu conexión o usa CSV.'));
+    document.head.appendChild(s);
+  });
+  return window.XLSX;
+}
+
+async function exportExcelSheets(filename, sheets) {
+  const X = await ensureXlsxLib();
+  const wb = X.utils.book_new();
+  const usedNames = new Set();
+  for (const sh of (sheets || [])) {
+    const rows = Array.isArray(sh.rows) ? sh.rows : [];
+    const ws = X.utils.aoa_to_sheet(rows);
+    // Auto-ajustar anchos de columna
+    const colWidths = [];
+    rows.forEach(r => {
+      (r || []).forEach((cell, ci) => {
+        const len = String(cell ?? '').length;
+        colWidths[ci] = Math.min(44, Math.max(colWidths[ci] || 10, len + 3));
+      });
+    });
+    ws['!cols'] = colWidths.map(w => ({wch: w}));
+    let sname = String(sh.name || 'Hoja').replace(/[\\/?*[\]:]/g, ' ').trim().slice(0, 31) || 'Hoja';
+    let idx = 2;
+    while (usedNames.has(sname)) {
+      sname = sname.slice(0, 27) + ' ' + idx++;
+    }
+    usedNames.add(sname);
+    X.utils.book_append_sheet(wb, ws, sname);
+  }
+  const outName = filename.endsWith('.xlsx') ? filename : (filename + '.xlsx');
+  X.writeFile(wb, outName);
+  toast('Excel descargado: ' + outName);
+}
+
+
 const RP = {k: 'mes', from: '', to: ''};
 const RANGES = {hoy: 'Hoy', sem: '7 días', mes: 'Este mes', ant: 'Mes anterior', anio: 'Este año', rango: 'Elegir fechas'};
 const dstr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -184,8 +227,9 @@ async function viewReportes() {
       <button class="lnk" id="rpWa">Compartir por WhatsApp</button>
     </div>
     <div class="row" style="margin:0">
+      <button class="btn" id="rpXlsx">Exportar Excel (.xlsx)</button>
       <button class="btn ghost" id="rpCsv">Ventas (CSV)</button>
-      <button class="btn ghost" id="rpProdCsv">Productos y utilidad (CSV)</button>
+      <button class="btn ghost" id="rpProdCsv">Productos (CSV)</button>
     </div>
   </div>
 
@@ -261,6 +305,66 @@ async function viewReportes() {
     ];
     window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.filter(Boolean).join('\n'))}`, '_blank');
   };
+  $('#rpXlsx').onclick = () => run(async () => {
+    const [salesRows, expRows, cxcRows] = await Promise.all([
+      q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd,due_date').gte('sale_date', from).lte('sale_date', to).order('id')),
+      q(db.from('expenses').select('expense_date,description,amount,currency,amount_usd,status,expense_types(name),accounts(name)').gte('expense_date', from).lte('expense_date', to).neq('status', 'anulado').order('expense_date')),
+      q(db.from('ventas_resumen').select('id,sale_date,due_date,customer,total_usd,paid_usd').eq('status', 'pendiente').order('sale_date'))
+    ]);
+    const cc = curCode(), sc = secSym();
+    const resumenRows = [
+      ['ESTADO DE RESULTADOS Y POSICIÓN', set?.business_name || 'Mi negocio'],
+      ['Período', `${from} al ${to}`],
+      ['Tasa actual', S.bimoneda !== false && S.rate ? Number(S.rate) : 'Moneda única'],
+      [],
+      ['Concepto', `Monto (${cc})`],
+      ['Ingresos por ventas (sin IVA)', Number(r.ingresos || 0)],
+      ['Costo de lo vendido', Number(r.costo_ventas || 0)],
+      ['Utilidad bruta', Number(bruta || 0)],
+      ['Gastos operativos', Number(r.gastos || 0)],
+      ['Utilidad neta', Number(neta || 0)],
+      ['IVA cobrado', Number(r.iva || 0)],
+      ['Compras del período', Number(r.compras || 0)],
+      [],
+      ['POSICIÓN HOY', `Monto (${cc})`],
+      ['Dinero en cuentas', Number(caja || 0)],
+      ['Inventario (a costo)', Number(inv || 0)],
+      ['Por cobrar a clientes', Number(r.por_cobrar || 0)],
+      ...(loansRecUsd > 0.01 ? [['Préstamos otorgados (por cobrar)', Number(loansRecUsd)]] : []),
+      ['Por pagar a proveedores', -Number(r.por_pagar || 0)],
+      ...(loansPayUsd > 0.01 ? [['Préstamos bancarios / por pagar', -Number(loansPayUsd)]] : []),
+      ['Capital del negocio', Number(caja + inv + r.por_cobrar + loansRecUsd - r.por_pagar - loansPayUsd)]
+    ];
+    const ventasSheet = [
+      ['Nro', 'Fecha', 'Documento', 'Estado', 'Cliente', `Total ${cc}`, 'Tasa', `Total ${sc} Hist.`, `Pagado ${cc}`, `Pendiente ${cc}`],
+      ...salesRows.map(x => {
+        const tot = Number(x.total_usd || 0), pd = Number(x.paid_usd || 0), rt = Number(x.exchange_rate || 0);
+        return [x.id, x.sale_date, x.doc_type, x.status, x.customer || 'Cliente general', tot, rt, Math.round(tot * rt * 100) / 100, pd, Math.max(0, Math.round((tot - pd) * 100) / 100)];
+      })
+    ];
+    const prodsSheet = [
+      ['Producto', `Ingreso ${cc}`, `Utilidad ${cc}`, 'Margen %'],
+      ...(r.top_productos || []).map(x => {
+        const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0);
+        return [x.name || '', Math.round(ing * 100) / 100, Math.round(ut * 100) / 100, ing > 0 ? Math.round((ut / ing) * 1000) / 10 : 0];
+      })
+    ];
+    const gastosSheet = [
+      ['Fecha', 'Tipo', 'Descripción', 'Cuenta', 'Moneda', 'Monto original', `Monto ${cc}`],
+      ...expRows.map(e => [e.expense_date, e.expense_types?.name || 'General', e.description || '', e.accounts?.name || '', e.currency || cc, Number(e.amount || 0), Number(e.amount_usd || 0)])
+    ];
+    const cxcSheet = [
+      ['Venta #', 'Fecha', 'Vence', 'Cliente', `Total ${cc}`, `Pagado ${cc}`, `Por cobrar ${cc}`],
+      ...cxcRows.map(x => [x.id, x.sale_date, x.due_date || '', x.customer || 'Cliente general', Number(x.total_usd || 0), Number(x.paid_usd || 0), Math.max(0, Math.round((Number(x.total_usd || 0) - Number(x.paid_usd || 0)) * 100) / 100)])
+    ];
+    await exportExcelSheets(`reporte_${from}_${to}.xlsx`, [
+      {name: 'Resumen', rows: resumenRows},
+      {name: 'Ventas', rows: ventasSheet},
+      {name: 'Productos', rows: prodsSheet},
+      {name: 'Gastos', rows: gastosSheet},
+      {name: 'Por cobrar', rows: cxcSheet}
+    ]);
+  });
   $('#rpCsv').onclick = () => run(async () => {
     const rows = await q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd').gte('sale_date', from).lte('sale_date', to).order('id'));
     const csv = [`Nro,Fecha,Documento,Estado,Cliente,Total ${curCode()},Tasa,Total ${secSym()} Historico,Pagado ${curCode()}`,  ...rows.map(x => [x.id, x.sale_date, x.doc_type, x.status, '"' + (x.customer || 'Cliente general').replace(/"/g, '""') + '"', x.total_usd, x.exchange_rate, (x.total_usd * x.exchange_rate).toFixed(2), x.paid_usd].join(','))].join('\n');

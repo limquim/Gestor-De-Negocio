@@ -1,7 +1,18 @@
 // Ventas: nueva venta o corrección, historial, cobros y ticket
 const METHODS = {efectivo: 'Efectivo', pago_movil: 'Pago móvil', transferencia: 'Transferencia', zelle: 'Zelle', punto: 'Punto de venta', otro: 'Otro'};
 const DOCS = {nota_entrega: 'Nota de entrega (sin IVA)', factura: 'Factura (con IVA)'};
-const V = {cart: [], pays: [], edit: null, dup: null, prePid: null}, VH = {f: 'all', q: '', from: '', to: ''};
+const V = {cart: [], pays: [], edit: null, dup: null, prePid: null, resumeHeld: null}, VH = {f: 'all', q: '', from: '', to: ''};
+const V_HOLD_KEY = 'gdn_held_sales_v1';
+function getHeldSales() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(V_HOLD_KEY) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch (e) { return []; }
+}
+function saveHeldSales(arr) {
+  try { localStorage.setItem(V_HOLD_KEY, JSON.stringify((arr || []).slice(0, 12))); } catch (e) {}
+}
+
 const waDigits = (t) => String(t || '').replace(/\D/g, '').replace(/^0/, '58');
 const optList = (obj, sel) => Object.entries(obj).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v}</option>`).join('');
 
@@ -81,6 +92,7 @@ async function viewVenta() {
   const ford = V.fromOrd; V.fromOrd = null;
   const dup = V.dup; V.dup = null;
   const prePid = V.prePid; V.prePid = null;
+  const held = V.resumeHeld; V.resumeHeld = null;
   const D = await vData(), old = V.edit ? await saleDetail(V.edit) : null, qd = fq ? await quoteDetail(fq) : null;
   const od = (ford && typeof orderDetail === 'function') ? await orderDetail(ford) : null;
   const pm = Object.fromEntries(D.products.map(p => [p.id, p]));
@@ -118,7 +130,9 @@ async function viewVenta() {
     svc: true, untr: true, combo: false, citems: [], custom: true, expiry_date: null, pct: 0
   });
   const srcOrder = old || qd || dup;
-  if (od) {
+  if (held && Array.isArray(held.cart)) {
+    V.cart = held.cart.map(i => (i.pid && pm[i.pid]) ? line(i.pid, +i.qty, +i.price) : (i.custom ? customLine(i.name, +i.qty, +i.price) : null)).filter(Boolean);
+  } else if (od) {
     V.cart = od.items.map(i => (i.product_id && pm[i.product_id]) ? line(i.product_id, +i.quantity, +i.unit_price_usd) : customLine(i.name, +i.quantity, +i.unit_price_usd));
   } else if (srcOrder) {
     V.cart = srcOrder.items.map(i => (i.product_id && pm[i.product_id]) ? line(i.product_id, +i.quantity, dup ? null : +i.unit_price_usd) : (i.custom_name ? customLine(i.custom_name, +i.quantity, +i.unit_price_usd) : null)).filter(Boolean);
@@ -127,12 +141,34 @@ async function viewVenta() {
   }
   V.pays = old ? old.pays.map(p => ({acc: p.account_id, method: p.method, amount: +p.amount, ref: p.reference || ''})) : [];
 
-  const ordBanner = od ? `<div class="card" style="border-left:5px solid var(--pri);padding:.8rem 1rem">
-    <b>Facturando Pedido #${od.o.id} · ${esc(od.o.customer_name || od.o.parties?.name || 'Cliente')}</b>
-    <small class="mut" style="display:block">${Number(od.o.deposit_usd || 0) > 0.005 ? `Abono registrado en el pedido: <b>${fmtCur(od.o.deposit_usd)}</b> · Saldo al entregar: <b>${fmtCur(Math.max(0, Number(od.o.total_usd || 0) - Number(od.o.deposit_usd || 0)))}</b>. Registra el cobro en Pagos abajo.` : 'Al guardar, el pedido se marcará automáticamente como Entregado.'}</small>
+  const ordDep = Number(od?.o?.deposit_usd || 0);
+  const ordBal = Math.max(0, Number(od?.o?.total_usd || 0) - ordDep);
+  const ordBanner = od ? `<div class="card stack" style="border-left:5px solid var(--pri);padding:.8rem 1rem;gap:.45rem">
+    <div>
+      <b>Facturando Pedido #${od.o.id} · ${esc(od.o.customer_name || od.o.parties?.name || 'Cliente')}</b>
+      <small class="mut" style="display:block">${ordDep > 0.005 ? `Abono previo registrado: <b>${fmtCur(ordDep)}</b> · Saldo restante al entregar: <b>${fmtCur(ordBal)}</b>.` : 'Al guardar, el pedido se marcará automáticamente como Entregado.'}</small>
+    </div>
+    ${ordDep > 0.005 && D.accs.length ? `<div class="row" style="margin:0">
+      <button type="button" class="btn ghost" id="vOrdLoadBal" data-nodelay="1" style="min-height:38px;font-size:.85rem">Cargar saldo restante (${fmtCur(ordBal)})</button>
+      <button type="button" class="btn ghost" id="vOrdLoadDep" data-nodelay="1" style="min-height:38px;font-size:.85rem">Cargar abono (${fmtCur(ordDep)})</button>
+    </div>` : ''}
   </div>` : '';
 
-  $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${ordBanner}
+  const heldList = !V.edit ? getHeldSales() : [];
+  const heldBar = heldList.length ? `<div class="card stack" id="vHeldBox" style="border-left:5px solid var(--tag);padding:.75rem .9rem;gap:.45rem">
+    <small class="mut"><b>Ventas en espera (${heldList.length}) — toca para retomar:</b></small>
+    <div class="list" style="gap:.35rem">${heldList.map(h => `
+      <div class="item" style="min-height:46px;padding:.5rem .7rem;gap:.5rem">
+        <button type="button" class="lnk" data-hres="${h.id}" style="flex:1;text-align:left;padding:0;color:var(--ink)">
+          <b>${esc(h.label || 'Cliente en espera')}</b>
+          <small style="display:block;color:var(--mut)">${h.cart.length} ${h.cart.length === 1 ? 'producto' : 'productos'} · <b>${fmtCur(h.total || 0)}</b> · ${esc(h.time || '')}</small>
+        </button>
+        <button type="button" class="lnk bad" data-hdel="${h.id}" style="font-size:.8rem">Quitar</button>
+      </div>`).join('')}
+    </div>
+  </div>` : '';
+
+  $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${heldBar}${ordBanner}
   <div class="card stack">
     <div class="row0"><label style="flex:1">Cliente<select id="vCust"><option value="">Cliente general</option>${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><button class="btn ghost" type="button" id="vNewC" aria-label="Nuevo cliente">+</button></div>
     ${D.lists.length ? `<label>Lista de precios<select id="vList"><option value="">Precio normal (0%)</option>${D.lists.map(l => `<option value="${l.id}">${esc(l.name)} (${+l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)</option>`).join('')}</select></label>` : ''}
@@ -157,7 +193,7 @@ async function viewVenta() {
     <div id="vPays"></div><div class="row"><button class="btn ghost" type="button" id="vAddPay">+ Agregar pago parcial / mixto</button></div>
     <div id="vBal" style="margin:.65rem 0"></div><label id="vDueW" class="hidden">Fecha límite del saldo<input id="vDue" type="date"></label></div>
   <label>Nota<input id="vNotes"></label>
-  <div class="row"><button class="btn" id="vGo">${V.edit ? 'Guardar corrección' : 'Registrar venta'}</button></div>`;
+  <div class="row"><button class="btn" id="vGo">${V.edit ? 'Guardar corrección' : 'Registrar venta'}</button>${!V.edit ? '<button type="button" class="btn ghost" id="vHold" data-nodelay="1">Dejar en espera</button>' : ''}</div>`;
   const rules = S.rules || {};
   const lockSellerPrice = (S.role === 'vendedor') && rules.allow_seller_price_edit === false;
   $('#vRate').value = S.bimoneda === false ? 1 : (old ? old.s.exchange_rate : (S.rate || ''));
@@ -187,6 +223,13 @@ async function viewVenta() {
   if (od) {
     if (od.o.customer_id) $('#vCust').value = String(od.o.customer_id);
     $('#vNotes').value = [`Pedido #${od.o.id}`, od.o.notes].filter(Boolean).join(' · ');
+  }
+  if (held) {
+    if (held.cust) $('#vCust').value = String(held.cust);
+    if (held.disc) $('#vDisc').value = held.disc;
+    if (held.ivaOn !== undefined) $('#vIva').checked = !!held.ivaOn;
+    if (held.ivaPct) $('#vIvaPct').value = held.ivaPct;
+    if (held.notes) $('#vNotes').value = held.notes;
   }
   const syncIvaUI = () => { $('#vIvaPctW').classList.toggle('hidden', !$('#vIva').checked); };
   syncIvaUI();
@@ -367,6 +410,71 @@ async function viewVenta() {
     V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? Math.round(t.bal * (a.currency === 'USD' ? 1 : t.rate) * 100) / 100 : 0, ref: ''}); drawPays();
   };
   if ($('#vCancel')) $('#vCancel').onclick = () => { V.edit = null; render(); };
+  if ($('#vOrdLoadBal') && od && D.accs.length) {
+    const pushOrdAmt = (usdAmt, label) => {
+      const a = D.accs[0], rt = calc().rate || 1;
+      const amt = Math.round(usdAmt * (a.currency === 'USD' ? 1 : rt) * 100) / 100;
+      if (!(amt > 0)) return;
+      V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: label});
+      drawPays();
+      toast(`${label} cargado en ${a.name}`);
+    };
+    $('#vOrdLoadBal').onclick = () => pushOrdAmt(ordBal, `Saldo Pedido #${od.o.id}`);
+    if ($('#vOrdLoadDep')) $('#vOrdLoadDep').onclick = () => pushOrdAmt(ordDep, `Abono Pedido #${od.o.id}`);
+  }
+  if ($('#vHold')) {
+    $('#vHold').onclick = () => {
+      if (!V.cart.length) return toast('Agrega productos antes de pausar la venta', true);
+      const t = calc();
+      const custName = $('#vCust').selectedOptions?.[0]?.textContent || '';
+      const defLbl = ($('#vCust').value && custName) ? custName : (`Cliente #${getHeldSales().length + 1}`);
+      const lbl = prompt('Etiqueta para identificar esta venta en espera:', defLbl);
+      if (lbl === null) return;
+      const now = new Date();
+      const hhmm = now.toLocaleTimeString('es-VE', {hour: '2-digit', minute: '2-digit'});
+      const list = getHeldSales();
+      list.unshift({
+        id: Date.now(),
+        label: lbl.trim() || defLbl,
+        time: hhmm,
+        total: Math.round(t.total * 100) / 100,
+        cust: $('#vCust').value || '',
+        disc: Number($('#vDisc').value || 0),
+        ivaOn: $('#vIva').checked,
+        ivaPct: Number($('#vIvaPct').value || 0),
+        notes: $('#vNotes').value || '',
+        cart: V.cart.map(c => ({pid: c.pid, name: c.name, qty: c.qty, price: c.price, custom: !!c.custom}))
+      });
+      saveHeldSales(list);
+      toast('Venta guardada en espera');
+      render();
+    };
+  }
+  if ($('#vHeldBox')) {
+    $('#vHeldBox').onclick = (e) => {
+      const rb = e.target.closest('[data-hres]');
+      if (rb) {
+        if (V.cart.length && !confirm('Ya tienes productos en el carrito actual. ¿Reemplazarlos con la venta en espera?')) return;
+        const list = getHeldSales();
+        const idx = list.findIndex(x => String(x.id) === rb.dataset.hres);
+        if (idx >= 0) {
+          const [picked] = list.splice(idx, 1);
+          saveHeldSales(list);
+          V.resumeHeld = picked;
+          toast(`Retomando "${picked.label}"`);
+          render();
+        }
+        return;
+      }
+      const dbBtn = e.target.closest('[data-hdel]');
+      if (dbBtn) {
+        const list = getHeldSales().filter(x => String(x.id) !== dbBtn.dataset.hdel);
+        saveHeldSales(list);
+        toast('Venta en espera eliminada');
+        render();
+      }
+    };
+  }
   $('#vNewC').onclick = () => run(async () => {
     const name = prompt('Nombre del cliente'); if (!name) return;
     const c = await q(db.from('parties').insert({name: name.trim(), phone: prompt('Teléfono (opcional)') || null, is_customer: true, is_supplier: false}).select('id').single());
@@ -437,7 +545,10 @@ async function viewHistVentas() {
         <label>Desde<input id="hFrom" type="date" value="${esc(VH.from)}"></label>
         <label>Hasta<input id="hTo" type="date" value="${esc(VH.to)}"></label>
       </div>
-      ${VH.q || VH.from || VH.to || VH.f !== 'all' ? '<div class="row" style="margin:0"><button type="button" class="lnk" id="hClr" style="padding:0">Limpiar filtros</button></div>' : ''}
+      <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem">
+        ${VH.q || VH.from || VH.to || VH.f !== 'all' ? '<button type="button" class="lnk" id="hClr" style="padding:0">Limpiar filtros</button>' : '<span></span>'}
+        <button type="button" class="btn ghost" id="hXlsx" style="min-height:38px;padding:.35rem .8rem;font-size:.85rem">Exportar Excel (.xlsx)</button>
+      </div>
     </div>
     <div class="list" id="hL"></div>`;
 
@@ -489,6 +600,28 @@ async function viewHistVentas() {
   $('#hTo').onchange = (e) => { VH.to = e.target.value; render(); };
   $('#hF').onclick = (e) => { const b = e.target.closest('button'); if (b) { VH.f = b.dataset.f; render(); } };
   if ($('#hClr')) $('#hClr').onclick = () => { VH.f = 'all'; VH.q = ''; VH.from = ''; VH.to = ''; render(); };
+  if ($('#hXlsx')) $('#hXlsx').onclick = () => run(async () => {
+    const t = VH.q.trim().toLowerCase();
+    const list = rows.filter(r => {
+      if (VH.f === 'pend' && r.status !== 'pendiente') return false;
+      if (VH.f === 'pagada' && r.status !== 'pagada') return false;
+      if (VH.f === 'anulada' && r.status !== 'anulada') return false;
+      if (VH.from && r.sale_date && r.sale_date < VH.from) return false;
+      if (VH.to && r.sale_date && r.sale_date > VH.to) return false;
+      if (!t) return true;
+      return (`#${r.id} ${r.customer || 'Cliente general'} ${r.sale_date || ''}`).toLowerCase().includes(t);
+    });
+    if (!list.length) return toast('No hay ventas para exportar', true);
+    const cc = curCode(), sc = secSym();
+    const sheetRows = [
+      ['Venta #', 'Fecha', 'Documento', 'Estado', 'Cliente', `Total ${cc}`, 'Tasa', `Total ${sc} Hist.`, `Pagado ${cc}`, `Por cobrar ${cc}`, 'Vence'],
+      ...list.map(r => {
+        const tot = Number(r.total_usd || 0), pd = Number(r.paid_usd || 0), rt = Number(r.exchange_rate || 0);
+        return [r.id, r.sale_date, r.doc_type === 'factura' ? 'Factura (IVA)' : 'Nota de entrega', ST[r.status] || r.status, r.customer || 'Cliente general', tot, rt, Math.round(tot * rt * 100) / 100, pd, Math.max(0, Math.round((tot - pd) * 100) / 100), r.due_date || ''];
+      })
+    ];
+    await exportExcelSheets(`libro_ventas_${caracasDate()}.xlsx`, [{name: 'Ventas', rows: sheetRows}]);
+  });
   $('#hL').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => saleSheet(+b.dataset.id)); };
 }
 

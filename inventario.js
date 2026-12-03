@@ -97,7 +97,10 @@ async function viewInventario2() {
     <div class="stat bad"><span>Agotados</span><b>${agotados}</b></div>
     ${expAlert > 0 ? `<div class="stat bad"><span>Por vencer / vencidos</span><b>${expAlert}</b></div>` : ''}
   </div>
-  ${['admin', 'contador'].includes(S.role || 'admin') ? `<div class="row" style="margin:0 0 .8rem"><button class="btn ghost" data-go="apertura">Configurar inventario y saldos iniciales</button></div>` : ''}
+  <div class="row" style="margin:0 0 .8rem">
+    ${['admin', 'contador'].includes(S.role || 'admin') ? `<button class="btn ghost" data-go="apertura">Saldos iniciales</button>` : ''}
+    <button type="button" class="btn ghost" id="invXlsx">Exportar inventario (Excel)</button>
+  </div>
   <div class="card">
     <div class="toolbar">
       <div class="scan-row" style="flex:1;min-width:210px"><input id="invQ" type="search" placeholder="Buscar por nombre o código"><button type="button" class="icon-btn scan-btn" id="invScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
@@ -145,6 +148,19 @@ async function viewInventario2() {
         ? {ok: true, msg: `${hit.name} — Stock: ${qty(hit.stock)} ${hit.unit}`}
         : {ok: false, msg: 'Sin producto con código ' + code};
     }
+  });
+  if ($('#invXlsx')) $('#invXlsx').onclick = () => run(async () => {
+    if (!INV.rows.length) return toast('No hay productos en existencias para exportar', true);
+    const cc = curCode(), sc = secSym();
+    const sheetRows = [
+      ['Código', 'Producto', 'Categoría', 'Unidad', 'Stock', 'Mínimo', `Costo ${cc}`, `Precio venta ${cc}`, `Valor total ${cc}`, `Valor ${sc}`, 'Vencimiento', 'Estado'],
+      ...INV.rows.map(x => {
+        const st = Number(x.stock || 0), val = Number(x.valor_usd || 0);
+        const state = st <= 0 ? 'Agotado' : x.bajo_minimo ? 'Bajo mínimo' : 'Disponible';
+        return [x.sku || '', x.name, x.category || '', x.unit || '', st, Number(x.min_stock || 0), Number(x.avg_cost_usd || 0), Number(x.sale_price_usd || 0), val, S.rate ? Math.round(val * S.rate * 100) / 100 : '', x.expiry_date || '', state];
+      })
+    ];
+    await exportExcelSheets(`inventario_valorado_${caracasDate()}.xlsx`, [{name: 'Existencias', rows: sheetRows}]);
   });
   $('#invLow').onchange = (e) => { INV.low = e.target.checked; drawInvTable(); };
   if ($('#invExp')) $('#invExp').onchange = (e) => { INV.exp = e.target.checked; drawInvTable(); };
@@ -418,7 +434,7 @@ function prodForm(p, D, preSku = '') {
   const v = (k, d = '') => p ? (p[k] ?? d) : d;
   const opt = (arr, val, key, label) => arr.map(o => `<option value="${o[key]}" ${String(o[key]) === String(val) ? 'selected' : ''}>${esc(label(o))}</option>`).join('');
   openSheet(p ? 'Editar producto' : 'Nuevo producto', `<form id="pf" class="stack">
-    <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(v('sku', preSku))}" placeholder="Escanea o escribe el código"><button type="button" class="icon-btn scan-btn" id="pfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
+    <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(v('sku', preSku))}" placeholder="Escanea, escribe o genera"><button type="button" class="btn ghost" id="pfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="pfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
     <label>Nombre<input name="pname" value="${esc(v('name'))}" required></label>
     <div class="row0" style="align-items:flex-end;gap:.45rem">
       <label style="flex:1;margin:0">Categoría<select name="category_id"><option value="">Sin categoría</option>${opt(cats, v('category_id'), 'id', c => c.name)}</select></label>
@@ -457,6 +473,14 @@ function prodForm(p, D, preSku = '') {
     cancelBtn: $('#pfCatCancel'),
     selectEl: el.category_id,
     catsArr: cats
+  });
+  if ($('#pfGenSku')) $('#pfGenSku').onclick = () => run(async () => {
+    const all = await q(db.from('products').select('id,sku'));
+    const used = new Set((all || []).map(x => String(x.sku || '').trim().toLowerCase()).filter(Boolean));
+    const baseNum = p?.id || ((all || []).reduce((m, x) => Math.max(m, Number(x.id) || 0), 0) + 1);
+    const sku = typeof generateAutoSku === 'function' ? generateAutoSku(baseNum, used) : ('GE' + String(baseNum).padStart(5, '0'));
+    el.sku.value = sku;
+    toast('Código generado: ' + sku);
   });
   $('#pfScan').onclick = () => openScanner({
     title: 'Escanear código del producto',
@@ -649,7 +673,7 @@ function comboForm(combo, D, preSku = '') {
     : [{product_id: Number(allProds[0].id), quantity: 1}];
 
   openSheet(combo ? 'Editar combo' : 'Nuevo combo', `<form id="cbf" class="stack">
-    <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(v('sku', preSku))}" placeholder="Opcional: escanea o escribe código"><button type="button" class="icon-btn scan-btn" id="cbfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
+    <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(v('sku', preSku))}" placeholder="Opcional: escanea o genera"><button type="button" class="btn ghost" id="cbfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="cbfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
     <label>Nombre del combo<input name="cname" value="${esc(v('name'))}" placeholder="Ej: Combo Desayuno Familiar" required></label>
     <div class="row0" style="align-items:flex-end;gap:.45rem">
       <label style="flex:1;margin:0">Categoría<select name="category_id"><option value="">Sin categoría</option>${opt(cats, v('category_id'), 'id', c => c.name)}</select></label>
@@ -685,6 +709,14 @@ function comboForm(combo, D, preSku = '') {
     cancelBtn: $('#cbfCatCancel'),
     selectEl: el.category_id,
     catsArr: cats
+  });
+  if ($('#cbfGenSku')) $('#cbfGenSku').onclick = () => run(async () => {
+    const all = await q(db.from('products').select('id,sku'));
+    const used = new Set((all || []).map(x => String(x.sku || '').trim().toLowerCase()).filter(Boolean));
+    const baseNum = combo?.id || ((all || []).reduce((m, x) => Math.max(m, Number(x.id) || 0), 0) + 1);
+    const sku = typeof generateAutoSku === 'function' ? generateAutoSku(baseNum, used) : ('GE' + String(baseNum).padStart(5, '0'));
+    el.sku.value = sku;
+    toast('Código generado: ' + sku);
   });
   $('#cbfScan').onclick = () => openScanner({
     title: 'Escanear código del combo',
