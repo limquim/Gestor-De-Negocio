@@ -1,9 +1,11 @@
-// Service Worker — Gestor Emprendedor v18 (100% Local-First)
-const CACHE_NAME = 'gestor-emprendedor-v18';
+// Service Worker — Gestor Emprendedor v19 (100% Local-First)
+const CACHE_NAME = 'gestor-emprendedor-v19';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
+  './favicon.ico',
+  './favicon-32.png',
   './icon-192.png',
   './icon-512.png',
   './tema.css',

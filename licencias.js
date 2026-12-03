@@ -52,6 +52,21 @@ const LIC = {
     return raw.toUpperCase();
   },
 
+  // Extrae los IDs de dispositivos autorizados (acepta 1 o 2+ equipos en payload.dev o payload.devs)
+  parseAllowedDevices(payload) {
+    if (!payload) return {any: true, list: []};
+    let list = [];
+    if (Array.isArray(payload.devs)) {
+      list = payload.devs.map(x => String(x || '').trim().toUpperCase()).filter(Boolean);
+    } else if (payload.dev != null) {
+      const raw = String(payload.dev).trim().toUpperCase();
+      if (!raw || raw === '*') return {any: true, list: []};
+      list = raw.split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
+    }
+    if (!list.length || list.includes('*')) return {any: true, list: []};
+    return {any: false, list: [...new Set(list)]};
+  },
+
   nowTs() {
     const sys = Date.now();
     // Protección básica contra retroceso manual del reloj del teléfono
@@ -135,12 +150,12 @@ const LIC = {
     const payload = this.b64uToJson(parts[1]);
     if (!payload || !payload.exp) throw new Error('Licencia incompleta (sin fecha de vencimiento).');
 
-    // Validar vinculación de dispositivo si la licencia es exclusiva para un equipo
-    if (payload.dev && payload.dev !== '*') {
+    // Validar vinculación de dispositivo (soporta 1, 2 o más equipos autorizados en la misma licencia)
+    const parsedDev = this.parseAllowedDevices(payload);
+    if (!parsedDev.any) {
       const myDev = this.deviceCode();
-      const allowed = String(payload.dev).toUpperCase().split(',').map(x => x.trim());
-      if (!allowed.includes(myDev)) {
-        throw new Error(`Esta licencia pertenece a otro dispositivo (${payload.dev}). Tu ID es ${myDev}.`);
+      if (!parsedDev.list.includes(myDev)) {
+        throw new Error(`Esta licencia es válida solo para: ${parsedDev.list.join(', ')}. El ID de este dispositivo es ${myDev}.`);
       }
     }
     return {clean, payload};
@@ -277,12 +292,22 @@ const LIC = {
     if (this.state.payload && this.state.payload.exp) {
       const expMs = new Date(this.state.payload.exp + 'T23:59:59-04:00').getTime();
       const daysLeft = Math.ceil((expMs - now) / 86400000);
+      const devInfo = this.parseAllowedDevices(this.state.payload);
+      const maxDevices = devInfo.any
+        ? Math.max(1, Number(this.state.payload.maxDev || 1))
+        : Math.max(devInfo.list.length, Number(this.state.payload.maxDev || 1));
+      const devicesLabel = devInfo.any
+        ? (maxDevices > 1 ? `Hasta ${maxDevices} dispositivos` : 'Multi-dispositivo')
+        : (devInfo.list.length === 1 ? '1 dispositivo' : `${devInfo.list.length} dispositivos`);
       if (daysLeft > 0) {
         return {
           mode: 'paid', active: true, daysLeft,
           plan: this.state.payload.plan || 'Plan Emprendedor',
           holder: this.state.payload.name || '',
           expiresDate: this.state.payload.exp,
+          allowedDevices: devInfo.list,
+          maxDevices,
+          devicesLabel,
           label: `Activo (${daysLeft}d)`,
           warn: daysLeft <= 3
         };
@@ -292,6 +317,9 @@ const LIC = {
         plan: this.state.payload.plan || 'Plan Emprendedor',
         holder: this.state.payload.name || '',
         expiresDate: this.state.payload.exp,
+        allowedDevices: devInfo.list,
+        maxDevices,
+        devicesLabel,
         label: 'Vencido',
         reason: `Tu suscripción venció el ${dmy(this.state.payload.exp)}.`,
         warn: true
@@ -322,14 +350,19 @@ const LIC = {
     };
   },
 
-  renewWhatsAppUrl() {
+  renewWhatsAppUrl(secondDeviceId = '') {
     const c = this.cfg();
     const biz = (typeof LDB !== 'undefined' && LDB.mem?.settings?.[0]?.business_name) || 'Mi negocio';
     const owner = (typeof LDB !== 'undefined' && LDB.mem?.settings?.[0]?.owner_name) || '';
+    const dev2 = String(secondDeviceId || '').trim().toUpperCase();
+    const isDuo = !!dev2;
     const msg = [
-      `Hola, quiero activar/renovar mi plan mensual ($${c.priceUsd}/mes) en *${c.brand}*.`,
+      isDuo
+        ? `Hola, quiero activar/renovar una licencia para *2 dispositivos* en *${c.brand}*.`
+        : `Hola, quiero activar/renovar mi plan mensual ($${c.priceUsd}/mes) en *${c.brand}*.`,
       `• Negocio: ${biz}${owner ? ' (' + owner + ')' : ''}`,
-      `• ID de dispositivo: ${this.deviceCode()}`,
+      `• ID Dispositivo 1: ${this.deviceCode()}`,
+      isDuo ? `• ID Dispositivo 2: ${dev2}` : '',
       this.state.shortCode ? `• Clave actual: ${this.state.shortCode}` : ''
     ].filter(Boolean).join('\n');
     const digits = c.whatsapp ? c.whatsapp.replace(/\D/g, '') : '';
@@ -443,6 +476,11 @@ async function viewSuscripcion() {
         <div class="rl"><span>Plan actual</span><b>${esc(st.plan || 'Plan Emprendedor')}</b></div>
         ${st.holder ? `<div class="rl"><span>Titular</span><b>${esc(st.holder)}</b></div>` : ''}
         ${st.expiresDate ? `<div class="rl"><span>Vigente hasta</span><b>${dmy(st.expiresDate)} (${st.daysLeft} ${st.daysLeft === 1 ? 'día' : 'días'})</b></div>` : ''}
+        ${st.devicesLabel ? `<div class="rl"><span>Equipos autorizados</span><b>${esc(st.devicesLabel)}</b></div>` : ''}
+        ${Array.isArray(st.allowedDevices) && st.allowedDevices.length > 1 ? `<div class="card" style="margin:0;padding:.65rem .8rem;background:var(--bg)">
+          <small class="mut" style="display:block;margin-bottom:.25rem">IDs incluidos en tu licencia (pega el mismo código en ambos teléfonos):</small>
+          ${st.allowedDevices.map((d, idx) => `<div style="font-size:.85rem"><b>Equipo ${idx + 1}:</b> ${esc(d)}${d === LIC.deviceCode() ? ' <span class="badge ok" style="font-size:.68rem">Este equipo</span>' : ''}</div>`).join('')}
+        </div>` : ''}
         <div class="rl"><span>Precio mensual</span><b>$${c.priceUsd} USD / mes</b></div>
       `}
       <div class="rl">
@@ -457,12 +495,19 @@ async function viewSuscripcion() {
 
     <div class="card stack">
       <h2>Activar o renovar con código</h2>
-      <p class="mut" style="margin:0">Pega el código que recibiste al confirmar tu pago mensual. Una vez activado, funciona <b>100% sin internet</b> hasta la fecha de vencimiento.</p>
+      <p class="mut" style="margin:0">Pega el código que recibiste al confirmar tu pago mensual. Si tu licencia es para <b>2 dispositivos</b>, pega exactamente el mismo código en ambos teléfonos.</p>
       <form id="suForm" class="stack">
         <label>Código de licencia<textarea id="suCode" rows="2" placeholder="Pega tu código aquí (GE1... o PRO-XXXX-XXXX)" required></textarea></label>
         <button type="submit" class="btn">Activar código</button>
       </form>
     </div>
+
+    ${c.enabled && c.whatsapp ? `<div class="card stack">
+      <h2>¿Usar en 2 teléfonos con la misma licencia?</h2>
+      <p class="mut" style="margin:0">Abre la app en el segundo teléfono, copia su <b>ID de dispositivo</b> en <i>Configuración &gt; Mi Suscripción</i> y pégalo aquí para solicitar tu código válido para ambos equipos.</p>
+      <label>ID del 2.º dispositivo (opcional)<input id="suDev2" placeholder="Ej: DEV-9F2C41A8" style="text-transform:uppercase"></label>
+      <button type="button" class="btn ghost" id="suWaDuo">Solicitar licencia para 2 dispositivos por WhatsApp</button>
+    </div>` : ''}
 
     <div class="card stack">
       <h2>Privacidad y respaldo</h2>
@@ -473,6 +518,14 @@ async function viewSuscripcion() {
     </div>`;
 
   $('#suCopyDev').onclick = () => copyText(LIC.deviceCode(), 'ID de dispositivo copiado');
+  if ($('#suWaDuo')) {
+    $('#suWaDuo').onclick = () => {
+      const d2 = ($('#suDev2')?.value || '').trim().toUpperCase();
+      if (!d2) return toast('Pega primero el ID del 2.º dispositivo (ej: DEV-XXXXXXXX)', true);
+      if (d2 === LIC.deviceCode()) return toast('Ese ID es el mismo de este teléfono. Pega el ID del segundo equipo.', true);
+      window.open(LIC.renewWhatsAppUrl(d2), '_blank', 'noopener');
+    };
+  }
   if ($('#suCheck')) $('#suCheck').onclick = () => run(async () => { await LIC.checkOnline(true); render(); });
   $('#suForm').onsubmit = (e) => {
     e.preventDefault();
