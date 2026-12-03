@@ -12,7 +12,8 @@ const DEFAULT_MODS = {
   catalog: true,
   labels: false,
   rawbt: false,
-  loans: false
+  loans: false,
+  packs: false
 };
 
 const MOD_CATALOG = [
@@ -26,6 +27,7 @@ const MOD_CATALOG = [
   {k: 'labels', name: 'Etiquetas y códigos de barras', desc: 'Opcional: genera etiquetas de precio y códigos Code 128 para hoja A4 o rollo térmico'},
   {k: 'rawbt', name: 'Impresión térmica Bluetooth (RawBT)', desc: 'Opcional: botón de impresión directa en 1 toque para impresoras térmicas de 58mm/80mm en Android'},
   {k: 'marketing', name: 'Marketing y seguimiento', desc: 'Clientes VIP, reactivación de inactivos y campañas por WhatsApp'},
+  {k: 'packs', name: 'Bultos, cajas y empaques', desc: 'Opcional: define unidades por bulto/caja para ver existencias en bultos y comprar o vender por bulto o unidad'},
   {k: 'loans', name: 'Préstamos bancarios y de caja', desc: 'Opcional: lleva cuotas de créditos bancarios/familiares o dinero prestado separando capital e intereses'},
   {k: 'payroll', name: 'Nómina y empleados', desc: 'Sueldos, adelantos y recibos de pago de tu personal'}
 ];
@@ -34,22 +36,22 @@ const BIZ_PROFILES = {
   tienda: {
     name: 'Tienda, Comercio o Bodega',
     desc: 'Compras y vendes productos terminados. Incluye inventario, catálogo, compras, escáner y caja.',
-    mods: {inventory: true, purchases: true, production: false, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false}
+    mods: {inventory: true, purchases: true, production: false, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false, packs: false}
   },
   fabricante: {
     name: 'Fabricante, Repostería o Taller',
     desc: 'Elaboras tus propios productos con recetas o fórmulas y gestionas pedidos por encargo.',
-    mods: {inventory: true, purchases: true, production: true, planning: true, quotes: true, orders: true, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false}
+    mods: {inventory: true, purchases: true, production: true, planning: true, quotes: true, orders: true, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false, packs: false}
   },
   servicios: {
     name: 'Servicios o Independiente',
     desc: 'Barbería, técnico, delivery, diseño, asesorías. Enfocado en cobros, cotizaciones, gastos y clientes.',
-    mods: {inventory: false, purchases: false, production: false, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: false, labels: false, rawbt: false, loans: false}
+    mods: {inventory: false, purchases: false, production: false, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: false, labels: false, rawbt: false, loans: false, packs: false}
   },
   personalizado: {
     name: 'Personalizado',
     desc: 'Tú eliges exactamente qué módulos activar desde el primer momento.',
-    mods: {inventory: true, purchases: true, production: true, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false}
+    mods: {inventory: true, purchases: true, production: true, planning: false, quotes: true, orders: false, marketing: true, payroll: false, catalog: true, labels: false, rawbt: false, loans: false, packs: false}
   }
 };
 
@@ -176,7 +178,7 @@ async function viewModulos() {
         <h2>Herramientas opcionales avanzadas</h2>
         <p class="mut" style="margin:0">Desactivadas por defecto para no recargar tu pantalla. Enciéndelas solo si tu negocio las utiliza.</p>
         <div class="list" style="margin-top:.3rem">
-          ${MOD_CATALOG.filter(m => ['orders', 'labels', 'rawbt', 'loans'].includes(m.k)).map(m => `<label class="item chk" style="cursor:pointer;gap:.75rem">
+          ${MOD_CATALOG.filter(m => ['packs', 'orders', 'labels', 'rawbt', 'loans'].includes(m.k)).map(m => `<label class="item chk" style="cursor:pointer;gap:.75rem">
             <input type="checkbox" name="mod_${m.k}" ${curMods[m.k] ? 'checked' : ''}>
             <span style="flex:1"><b>${esc(m.name)}</b><small>${esc(m.desc)}</small></span>
           </label>`).join('')}

@@ -19,6 +19,26 @@ function expiryBadge(isoDate, compact = false) {
   return {cls: 'mut', state: 'ok', days: diff, text: `Vence: ${lblDate}`};
 }
 
+
+// Formatea stock en bultos/cajas + unidades sueltas (solo si el módulo Bultos está activo y el producto define empaque)
+function packPlural(name, n) {
+  const s = String(name || 'bulto').trim() || 'bulto';
+  if (Math.abs(n) === 1) return s;
+  return /s$/i.test(s) ? s : (s + 's');
+}
+function packBreakdown(stockUnits, unitsPerPack, packName, unitSym = 'und') {
+  if (typeof hasMod === 'function' && !hasMod('packs')) return '';
+  const upk = Number(unitsPerPack || 0);
+  if (!(upk > 1)) return '';
+  const st = Number(stockUnits || 0);
+  if (st <= 0) return `0 ${packPlural(packName, 0)} (×${qty(upk)})`;
+  const full = Math.floor((st + 1e-9) / upk);
+  const rem = Math.round((st - full * upk) * 1000) / 1000;
+  if (full > 0 && rem > 0.0005) return `${qty(full)} ${packPlural(packName, full)} + ${qty(rem)} ${unitSym}`;
+  if (full > 0) return `${qty(full)} ${packPlural(packName, full)} (×${qty(upk)})`;
+  return `${qty(rem)} ${unitSym} (<1 ${packName || 'bulto'})`;
+}
+
 // Calcula cuántos combos se pueden armar con el stock actual de sus componentes
 function comboAvail(combo, stMap, prodMap) {
   if (!combo || !combo.is_combo || !Array.isArray(combo.combo_items) || !combo.combo_items.length) return 0;
@@ -120,7 +140,8 @@ async function viewInventario2() {
         <option value="merma">Merma o pérdida</option>
         <option value="count">Conteo físico (cantidad real)</option>
       </select></label>
-      <label>Cantidad<input name="qty" type="number" step="0.001" min="0" required></label>
+      <label id="mModeW" class="hidden">Ingresar en<select name="qty_mode" id="mMode"><option value="unit">Unidades</option><option value="pack">Bultos / Cajas</option></select></label>
+      <label id="mQtyLbl">Cantidad<input name="qty" type="number" step="0.001" min="0" required></label>
       <label id="mCostLbl">Costo unitario de entrada (${esc(curLabel())})<input name="unit_cost" id="mCost" type="number" step="0.0001" min="0" required></label>
       <label>Nota<input name="notes" placeholder="Ej: derrame en bodega"></label></div>
       <p class="mut" id="mValInfo" style="margin-top:.5rem"></p>
@@ -152,12 +173,14 @@ async function viewInventario2() {
   if ($('#invXlsx')) $('#invXlsx').onclick = () => run(async () => {
     if (!INV.rows.length) return toast('No hay productos en existencias para exportar', true);
     const cc = curCode(), sc = secSym();
+    const packsOn = typeof hasMod === 'function' && hasMod('packs');
     const sheetRows = [
-      ['Código', 'Producto', 'Categoría', 'Unidad', 'Stock', 'Mínimo', `Costo ${cc}`, `Precio venta ${cc}`, `Valor total ${cc}`, `Valor ${sc}`, 'Vencimiento', 'Estado'],
+      ['Código', 'Producto', 'Categoría', 'Unidad', 'Stock', ...(packsOn ? ['Equiv. Bultos/Cajas'] : []), 'Mínimo', `Costo ${cc}`, `Precio venta ${cc}`, `Valor total ${cc}`, `Valor ${sc}`, 'Vencimiento', 'Estado'],
       ...INV.rows.map(x => {
         const st = Number(x.stock || 0), val = Number(x.valor_usd || 0);
         const state = st <= 0 ? 'Agotado' : x.bajo_minimo ? 'Bajo mínimo' : 'Disponible';
-        return [x.sku || '', x.name, x.category || '', x.unit || '', st, Number(x.min_stock || 0), Number(x.avg_cost_usd || 0), Number(x.sale_price_usd || 0), val, S.rate ? Math.round(val * S.rate * 100) / 100 : '', x.expiry_date || '', state];
+        const pkTxt = packsOn ? packBreakdown(st, x.units_per_pack, x.pack_name, x.unit) : '';
+        return [x.sku || '', x.name, x.category || '', x.unit || '', st, ...(packsOn ? [pkTxt] : []), Number(x.min_stock || 0), Number(x.avg_cost_usd || 0), Number(x.sale_price_usd || 0), val, S.rate ? Math.round(val * S.rate * 100) / 100 : '', x.expiry_date || '', state];
       })
     ];
     await exportExcelSheets(`inventario_valorado_${caracasDate()}.xlsx`, [{name: 'Existencias', rows: sheetRows}]);
@@ -182,12 +205,29 @@ async function viewInventario2() {
     const curStock = Number(p.stock || 0);
     const costInp = $('#mCost');
     const costLbl = $('#mCostLbl');
+    const modeW = $('#mModeW'), modeSel = $('#mMode'), qtyLbl = $('#mQtyLbl');
+    const upk = (typeof hasMod === 'function' && hasMod('packs') && Number(p.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
+    const pName = p.pack_name || 'bulto';
+
+    if (modeW && modeSel) {
+      if (upk > 1) {
+        modeW.classList.remove('hidden');
+        modeSel.options[0].textContent = `Unidades (${p.unit})`;
+        modeSel.options[1].textContent = `${packPlural(pName, 2)} (×${qty(upk)} ${p.unit})`;
+      } else {
+        modeW.classList.add('hidden');
+        modeSel.value = 'unit';
+      }
+    }
+    const usePack = upk > 1 && modeSel && modeSel.value === 'pack';
+    const mult = usePack ? upk : 1;
+    if (qtyLbl) qtyLbl.firstChild.textContent = usePack ? `Cantidad (${packPlural(pName, 2)})` : `Cantidad (${p.unit})`;
 
     if (kind === 'in') {
-      costLbl.firstChild.textContent = `Costo unitario de ingreso (${curLabel()})`;
+      costLbl.firstChild.textContent = usePack ? `Costo por ${pName} (${curLabel()})` : `Costo unitario de entrada (${curLabel()})`;
       costInp.readOnly = false;
       costInp.disabled = false;
-      if (resetCost || costInp.value === '') costInp.value = curCost > 0 ? curCost : 0;
+      if (resetCost || costInp.value === '') costInp.value = curCost > 0 ? Math.round(curCost * mult * 10000) / 10000 : 0;
     } else {
       costLbl.firstChild.textContent = kind === 'count' ? `Costo actual del producto (${curLabel()})` : `Costo de salida (fijo actual ${curLabel()})`;
       costInp.value = curCost;
@@ -195,51 +235,60 @@ async function viewInventario2() {
       costInp.disabled = true;
     }
 
-    const qv = +form.elements.qty.value || 0;
-    const uc = kind === 'in' ? (+costInp.value || 0) : curCost;
+    const rawQ = +form.elements.qty.value || 0;
+    const qv = Math.round(rawQ * mult * 1000) / 1000;
+    const uc = kind === 'in' ? ((+costInp.value || 0) / mult) : curCost;
+    const pkNote = usePack && rawQ > 0 ? ` (${qty(rawQ)} ${packPlural(pName, rawQ)} = <b>${qty(qv)} ${esc(p.unit)}</b>)` : '';
     if (kind === 'in') {
       const tot = qv * uc;
       const newAvg = (Math.max(curStock, 0) + qv) > 0
         ? ((Math.max(curStock, 0) * curCost) + (qv * uc)) / (Math.max(curStock, 0) + qv)
         : uc;
       $('#mValInfo').innerHTML = qv > 0
-        ? `Valor de entrada: <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Nuevo costo promedio estimado: <b>${fmtCur(newAvg, 4)}</b>`
-        : `Costo actual: ${fmtCur(curCost, 4)} | Stock actual: ${qty(curStock)} ${esc(p.unit)}`;
+        ? `Valor de entrada${pkNote}: <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Costo unit: <b>${fmtCur(uc, 4)}</b> | Nuevo prom: <b>${fmtCur(newAvg, 4)}</b>`
+        : `Costo actual: ${fmtCur(curCost, 4)} | Stock actual: ${qty(curStock)} ${esc(p.unit)}${upk > 1 ? ' (' + esc(packBreakdown(curStock, upk, pName, p.unit)) + ')' : ''}`;
     } else if (kind === 'count') {
       const diff = Math.round((qv - curStock) * 1000) / 1000;
-      $('#mValInfo').innerHTML = `Stock en sistema: <b>${qty(curStock)} ${esc(p.unit)}</b> | Diferencia: <b>${diff >= 0 ? '+' : ''}${qty(diff)}</b> (${fmtCur(Math.abs(diff) * curCost)})`;
+      $('#mValInfo').innerHTML = `Stock en sistema: <b>${qty(curStock)} ${esc(p.unit)}</b>${pkNote} | Diferencia: <b>${diff >= 0 ? '+' : ''}${qty(diff)}</b> (${fmtCur(Math.abs(diff) * curCost)})`;
     } else {
       const tot = qv * curCost;
       $('#mValInfo').innerHTML = qv > 0
-        ? `Salida valorada al costo actual (${fmtCur(curCost, 4)}): <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Stock restante: <b>${qty(curStock - qv)} ${esc(p.unit)}</b>`
+        ? `Salida${pkNote} al costo actual (${fmtCur(curCost, 4)}): <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Stock restante: <b>${qty(curStock - qv)} ${esc(p.unit)}</b>`
         : `Sale al costo actual: <b>${fmtCur(curCost, 4)}</b> | Disponible: ${qty(curStock)} ${esc(p.unit)}`;
     }
   };
 
   if (form) {
     syncMovUI(true);
-    form.elements.product_id.onchange = () => syncMovUI(true);
+    form.elements.product_id.onchange = () => { if ($('#mMode')) $('#mMode').value = 'unit'; syncMovUI(true); };
     form.elements.kind.onchange = () => syncMovUI(true);
+    if ($('#mMode')) $('#mMode').onchange = () => syncMovUI(true);
     form.elements.qty.oninput = () => syncMovUI(false);
     $('#mCost').oninput = () => syncMovUI(false);
 
     form.onsubmit = (e) => {
       e.preventDefault();
-      const f = new FormData(form), kind = f.get('kind'), n = +f.get('qty'), pid = +f.get('product_id');
+      const f = new FormData(form), kind = f.get('kind'), rawN = +f.get('qty'), pid = +f.get('product_id');
       const p = INV.rows.find(x => x.product_id === pid);
+      const upk = (typeof hasMod === 'function' && hasMod('packs') && Number(p?.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
+      const usePack = upk > 1 && f.get('qty_mode') === 'pack';
+      const mult = usePack ? upk : 1;
+      const n = Math.round(rawN * mult * 1000) / 1000;
       run(async () => {
         if (kind !== 'count' && !(n > 0)) throw new Error('La cantidad debe ser mayor que cero');
         const delta = Math.round((kind === 'in' ? n : kind === 'count' ? n - Number(p.stock) : -n) * 1000) / 1000;
         if (!delta) throw new Error('El conteo coincide con el sistema: no hay nada que ajustar');
         const unitCost = kind === 'in'
-          ? Math.max(0, Number($('#mCost').value || 0))
+          ? Math.max(0, Number($('#mCost').value || 0) / mult)
           : (Number(p.avg_cost_usd) || 0);
+        const packTag = usePack ? `${qty(rawN)} ${packPlural(p.pack_name || 'bulto', rawN)} × ${qty(upk)}` : '';
+        const userNote = f.get('notes').trim();
         await q(db.from('inventory_movements').insert({
           product_id: pid,
           movement_type: kind === 'merma' ? 'merma' : 'ajuste',
           quantity: delta,
-          unit_cost_usd: unitCost,
-          notes: f.get('notes').trim() || (kind === 'count' ? 'Conteo físico' : null)
+          unit_cost_usd: Math.round(unitCost * 10000) / 10000,
+          notes: [userNote || (kind === 'count' ? 'Conteo físico' : ''), packTag].filter(Boolean).join(' · ') || null
         }));
         toast(kind === 'count' ? 'Conteo aplicado: ajuste de ' + qty(delta) : 'Movimiento registrado'); render();
       });
@@ -276,7 +325,7 @@ function drawInvTable() {
     const lbl = {out: 'Agotado', low: 'Bajo mínimo', ok: 'Disponible'}[state];
     const eb = expiryBadge(x.expiry_date, true);
     return `<tr><td>${esc(x.name)}<small>${esc(x.sku)}</small>${eb ? `<small class="${eb.cls}">${esc(eb.text)}</small>` : ''}</td><td>${esc(x.category || '-')}</td>
-      <td class="n">${qty(st)} ${esc(x.unit)}<div class="bar"><i class="${state}" style="width:${pct}%"></i></div></td>
+      <td class="n">${qty(st)} ${esc(x.unit)}${packBreakdown(st, x.units_per_pack, x.pack_name, x.unit) ? `<small>${esc(packBreakdown(st, x.units_per_pack, x.pack_name, x.unit))}</small>` : ''}<div class="bar"><i class="${state}" style="width:${pct}%"></i></div></td>
       <td class="n">${qty(mn)}</td><td class="n">${fmt(x.avg_cost_usd)}</td><td class="n">${fmt(x.valor_usd)}</td>
       <td class="n">${S.rate ? fmt(x.valor_usd * S.rate) : '-'}</td><td><span class="badge ${state === 'ok' ? 'ok' : state}">${lbl}</span></td>
       <td><button class="lnk" data-kx="${x.product_id}">Kardex</button><button class="lnk" data-adj="${x.product_id}">Ajustar</button></td></tr>`;
@@ -344,7 +393,8 @@ async function viewProductos2() {
     $('#prList').innerHTML = regProds.filter(p => !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).map(p => {
       const c = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0), pr = Number(p.sale_price_usd || 0);
       const mg = pr > 0 && c > 0 ? Math.round((pr - c) / pr * 100) : null;
-      const stTxt = p.is_service ? 'Servicio' : p.track_inventory === false ? 'Sin inv.' : `Stock: ${qty(stMap[p.id] || 0)} ${esc(p.unit)}`;
+      const pkBr = (!p.is_service && p.track_inventory !== false) ? packBreakdown(stMap[p.id] || 0, p.units_per_pack, p.pack_name, p.unit) : '';
+      const stTxt = p.is_service ? 'Servicio' : p.track_inventory === false ? 'Sin inv.' : `Stock: ${qty(stMap[p.id] || 0)} ${esc(p.unit)}${pkBr ? ' (' + pkBr + ')' : ''}`;
       const eb = expiryBadge(p.expiry_date, true);
       return `<button class="item" data-id="${p.id}">
       <span class="row0">${D.photos && p.image_url ? `<img class="thumb" src="${esc(p.image_url)}" alt="">` : ''}<span><b>${esc(p.name)}</b>
@@ -457,6 +507,19 @@ function prodForm(p, D, preSku = '') {
     <label class="chk"><input type="checkbox" name="no_track" ${p && p.track_inventory === false && !p.is_service ? 'checked' : ''}> Insumo sin inventario (consumo libre en fórmulas, ej: agua, gas, hielo). Puede tener costo 0 y nunca genera stock negativo.</label>
     <label class="chk"><input type="checkbox" name="is_service" ${p?.is_service ? 'checked' : ''}> Es un servicio facturable (ej: delivery). Tu costo es lo que pagas por él.</label>
     <label>Stock mínimo<input name="min" type="number" step="0.001" min="0" value="${v('min_stock', 0)}"></label>
+    ${typeof hasMod === 'function' && hasMod('packs') ? `
+    <label class="chk" id="pfPkChkW"><input type="checkbox" name="has_pack" ${Number(p?.units_per_pack) > 1 ? 'checked' : ''}> Maneja bulto / caja / empaque (opcional)</label>
+    <div id="pfPkW" class="cat-inline stack ${Number(p?.units_per_pack) > 1 ? '' : 'hidden'}">
+      <div class="grid">
+        <label style="margin:0">Tipo de empaque
+          <select name="pack_name">
+            ${['bulto', 'caja', 'paquete', 'paca', 'docena', 'fardo'].map(n => `<option value="${n}" ${(p?.pack_name || 'bulto') === n ? 'selected' : ''}>${n.charAt(0).toUpperCase() + n.slice(1)}</option>`).join('')}
+          </select>
+        </label>
+        <label style="margin:0">Unidades por empaque<input name="units_per_pack" type="number" step="0.001" min="2" value="${Number(p?.units_per_pack) > 1 ? p.units_per_pack : 12}" placeholder="Ej: 12 ó 24"></label>
+      </div>
+      <label style="margin:0">Precio de venta por empaque (${esc(curLabel())}, opcional)<input name="pack_price" type="number" step="0.01" min="0" value="${Number(p?.pack_price_usd) > 0 ? p.pack_price_usd : ''}" placeholder="Déjalo vacío para multiplicar precio unitario × unidades"></label>
+    </div>` : ''}
     <label class="chk" id="pfExpChkW"><input type="checkbox" name="has_expiry" ${p?.expiry_date ? 'checked' : ''}> Maneja fecha de vencimiento (opcional)</label>
     <label id="pfExpW" class="${p?.expiry_date ? '' : 'hidden'}">Fecha de vencimiento<input name="expiry_date" type="date" value="${esc(v('expiry_date'))}"></label>
     <label>Impuesto<select name="tax_id">${opt(taxes, v('tax_id', defTax), 'id', t => `${t.name} (${qty(t.percent)}%)`)}</select></label>
@@ -504,6 +567,23 @@ function prodForm(p, D, preSku = '') {
     $('#pMargin').innerHTML = parts.join('<br>');
     if ($('#pApplySug')) $('#pApplySug').onclick = () => { el.price.value = sug.toFixed(2); mg(); };
   };
+  const syncPackUI = () => {
+    if (!el.has_pack) return;
+    const isSvc = el.is_service.checked;
+    if (isSvc) {
+      el.has_pack.checked = false;
+      el.has_pack.disabled = true;
+      $('#pfPkChkW')?.classList.add('hidden');
+    } else {
+      el.has_pack.disabled = false;
+      $('#pfPkChkW')?.classList.remove('hidden');
+    }
+    const show = !isSvc && el.has_pack.checked;
+    $('#pfPkW')?.classList.toggle('hidden', !show);
+    if (el.units_per_pack) el.units_per_pack.disabled = !show;
+    if (el.pack_name) el.pack_name.disabled = !show;
+    if (el.pack_price) el.pack_price.disabled = !show;
+  };
   const syncExpUI = () => {
     const isSvc = el.is_service.checked;
     if (isSvc) {
@@ -516,7 +596,9 @@ function prodForm(p, D, preSku = '') {
     }
     const show = !isSvc && el.has_expiry.checked;
     $('#pfExpW')?.classList.toggle('hidden', !show);
+    el.expiry_date.disabled = !show;
     if (!show) el.expiry_date.value = '';
+    syncPackUI();
   };
   const syncInvFlags = (src) => {
     if (src === 'svc' && el.is_service.checked) el.no_track.checked = false;
@@ -529,6 +611,7 @@ function prodForm(p, D, preSku = '') {
   el.is_service.onchange = () => syncInvFlags('svc');
   el.no_track.onchange = () => syncInvFlags('nt');
   el.has_expiry.onchange = syncExpUI;
+  if (el.has_pack) el.has_pack.onchange = syncPackUI;
   syncInvFlags();
   f.addEventListener('input', mg); mg();
   f.onsubmit = (e) => {
@@ -557,9 +640,16 @@ function prodForm(p, D, preSku = '') {
       const hasExp = !isSvc && el.has_expiry.checked;
       const expVal = hasExp ? (el.expiry_date.value || '') : '';
       if (hasExp && !expVal) throw new Error('Indica la fecha de vencimiento o desmarca la opción');
+      const hasPack = !isSvc && !!el.has_pack?.checked;
+      const upkVal = hasPack ? Number(el.units_per_pack?.value || 0) : (el.has_pack ? 0 : Number(p?.units_per_pack || 0));
+      if (hasPack && !(upkVal > 1)) throw new Error('Las unidades por empaque deben ser mayores a 1');
+      const packNameVal = hasPack ? (el.pack_name?.value || 'bulto') : (el.has_pack ? null : (p?.pack_name || null));
+      const packPriceVal = hasPack ? Math.max(0, Number(el.pack_price?.value || 0)) : (el.has_pack ? 0 : Number(p?.pack_price_usd || 0));
       const row = {sku: el.sku.value.trim() || null, name: el.pname.value.trim(), category_id: +el.category_id.value || null, unit: el.unit.value,
         manual_cost_usd: +el.cost.value || 0, sale_price_usd: +el.price.value || 0, min_stock: trackInv ? (+el.min.value || 0) : 0,
-        is_service: isSvc, track_inventory: trackInv, expiry_date: expVal || null, tax_id: +el.tax_id.value || null, image_url};
+        is_service: isSvc, track_inventory: trackInv, expiry_date: expVal || null,
+        units_per_pack: upkVal, pack_name: packNameVal, pack_price_usd: packPriceVal,
+        tax_id: +el.tax_id.value || null, image_url};
       try {
         await q(p ? db.from('products').update(row).eq('id', p.id) : db.from('products').insert(row));
       } catch (err) {

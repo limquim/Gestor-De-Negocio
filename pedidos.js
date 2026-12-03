@@ -420,14 +420,14 @@ async function orderForm(id) {
   };
 
   const drawCart = () => {
-    $('#oC').innerHTML = cart.map((c, i) => `<div class="pl" data-i="${i}">
-      <div style="flex:1;min-width:140px">
-        ${c.pid ? `<b>${esc(c.name)}</b>` : `<input data-f="name" value="${esc(c.name)}" placeholder="Nombre del encargo..." style="margin:0;min-height:38px">`}
-        <button type="button" class="lnk bad" data-rm="${i}">Quitar</button>
+    $('#oC').innerHTML = cart.map((c, i) => `<div class="pl pl-card" data-i="${i}">
+      <div class="pl-top">
+        <div class="pl-top-info">${c.pid ? `<b>${esc(c.name)}</b>` : `<input data-f="name" value="${esc(c.name)}" placeholder="Nombre del encargo..." style="margin:0;min-height:40px">`}</div>
+        <div class="pl-top-acts"><button type="button" class="lnk bad" data-rm="${i}" style="font-size:.82rem">Quitar</button></div>
       </div>
-      <div class="stack" style="gap:.3rem">
-        <label>Cant.<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}" style="width:5.2rem"></label>
-        <label>Precio (${esc(curLabel())})<input data-f="price" type="number" step="0.01" min="0" value="${c.price}" style="width:5.8rem"></label>
+      <div class="pl-fields">
+        <label>Cant.<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"></label>
+        <label>Precio (${esc(curLabel())})<input data-f="price" type="number" step="0.01" min="0" value="${c.price}"></label>
       </div>
     </div>`).join('') || '<p class="mut" style="margin:.2rem 0">Agrega productos del catálogo o toca <b>+ Artículo personalizado</b>.</p>';
     paintTot();

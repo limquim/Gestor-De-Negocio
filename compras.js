@@ -4,7 +4,7 @@ const r2 = (n) => Math.round(n * 100) / 100;
 
 async function cData() {
   const [products, sups, accs, taxes] = await Promise.all([
-    q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo,is_service,expiry_date').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
+    q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo,is_service,expiry_date,units_per_pack,pack_name').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
     q(db.from('parties').select('id,name,phone').eq('is_supplier', true).eq('active', true).order('name')),
     loadActiveAccounts(),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || []))
@@ -50,7 +50,8 @@ async function viewCompra() {
           unit: i.products?.unit || p?.unit || 'und',
           qty: +i.quantity,
           cost: cVal,
-          pack: 1,
+          pack: Number(p?.units_per_pack) > 1 ? Number(p.units_per_pack) : 1,
+          packName: p?.pack_name || 'bulto',
           usePack: false,
           expiry: p?.expiry_date || '',
           showExp: !!p?.expiry_date
@@ -109,7 +110,9 @@ async function viewCompra() {
     const p = pm[pid], u = +p.last_cost_usd || +p.avg_cost_usd || 0;
     return {
       pid, name: p.name, unit: p.unit, qty: 1, cost: r2(cur() === 'USD' ? u : u * rate()),
-      pack: 1, usePack: false,
+      pack: Number(p.units_per_pack) > 1 ? Number(p.units_per_pack) : 1,
+      packName: p.pack_name || 'bulto',
+      usePack: false,
       expiry: p.expiry_date || '',
       showExp: !!p.expiry_date
     };
@@ -145,24 +148,27 @@ async function viewCompra() {
     });
     return {sub: cartSub, tax, ivaOn, ivaPct, tot, paid, bal};
   };
+  const packsOn = typeof hasMod === 'function' && hasMod('packs');
   const drawCart = () => {
     const cSym = cur() === 'USD' ? esc(curLabel()) : esc(secSym());
     $('#cCart').innerHTML = CV.cart.map((c, i) => {
       const pr = pm[c.pid];
       const canExp = pr && !pr.is_service;
-      return `<div class="pl" data-i="${i}" style="flex-direction:column;align-items:stretch;gap:.45rem">
-        <div class="title-row">
-          <div><b>${esc(c.name)}</b><small class="lt" style="display:block"></small></div>
-          <div class="row0" style="gap:.35rem">
-            <button type="button" class="lnk" data-pack="${i}" style="font-size:.8rem">${c.usePack ? 'Por unidad' : 'Por bulto/caja'}</button>
+      const pName = c.packName || pr?.pack_name || 'bulto';
+      const pkCap = Number(pr?.units_per_pack) > 1 ? Number(pr.units_per_pack) : 0;
+      return `<div class="pl pl-card" data-i="${i}">
+        <div class="pl-top">
+          <div class="pl-top-info"><b>${esc(c.name)}</b><small class="lt"></small></div>
+          <div class="pl-top-acts">
+            ${packsOn && canExp ? `<button type="button" class="lnk" data-pack="${i}" style="font-size:.8rem">${c.usePack ? 'Por ' + esc(c.unit) : 'Por ' + esc(pName) + (pkCap > 1 ? ' (×' + qty(pkCap) + ')' : '')}</button>` : ''}
             ${canExp && !c.showExp ? `<button type="button" class="lnk" data-exp="${i}" style="font-size:.8rem">+ Venc.</button>` : ''}
             <button type="button" class="lnk bad" data-rm="${i}" style="font-size:.8rem">Quitar</button>
           </div>
         </div>
-        <div class="grid" style="gap:.45rem">
-          <label>${c.usePack ? 'Cant. bultos/cajas' : `Cant. (${esc(c.unit)})`}<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"></label>
-          ${c.usePack ? `<label>${esc(c.unit)} por bulto/caja<input data-f="pack" type="number" step="0.001" min="1" value="${c.pack}"></label>` : ''}
-          <label>${c.usePack ? `Costo del bulto (${cSym})` : `Costo unit. (${cSym})`}<input data-f="cost" type="number" step="0.01" min="0" value="${c.cost}"></label>
+        <div class="pl-fields">
+          <label>${c.usePack ? `Cant. (${esc(pName)}s)` : `Cant. (${esc(c.unit)})`}<input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"></label>
+          <label>${c.usePack ? `Costo del ${esc(pName)} (${cSym})` : `Costo unit. (${cSym})`}<input data-f="cost" type="number" step="0.01" min="0" value="${c.cost}"></label>
+          ${c.usePack ? `<label>${esc(c.unit)} por ${esc(pName)}<input data-f="pack" type="number" step="0.001" min="1" value="${c.pack}"></label>` : ''}
           ${c.showExp && canExp ? `<label>Vencimiento lote<input data-f="expiry" type="date" value="${esc(c.expiry || '')}"></label>` : ''}
         </div>
       </div>`;
@@ -225,9 +231,18 @@ async function viewCompra() {
     if (e.target.dataset.rm !== undefined) { CV.cart.splice(+e.target.dataset.rm, 1); drawCart(); return; }
     if (e.target.dataset.pack !== undefined) {
       const c = CV.cart[+e.target.dataset.pack];
-      c.usePack = !c.usePack;
-      if (c.usePack && !(Number(c.pack) > 1)) c.pack = 12;
-      if (!c.usePack) c.pack = 1;
+      const pr = pm[c.pid];
+      const defPk = Number(pr?.units_per_pack) > 1 ? Number(pr.units_per_pack) : 12;
+      if (!c.usePack) {
+        c.usePack = true;
+        const pk = Number(c.pack) > 1 ? Number(c.pack) : defPk;
+        c.pack = pk;
+        c.cost = r2(Number(c.cost || 0) * pk);
+      } else {
+        const pk = Math.max(1, Number(c.pack) || 1);
+        c.usePack = false;
+        c.cost = r2(Number(c.cost || 0) / pk);
+      }
       drawCart();
       return;
     }

@@ -25,7 +25,7 @@ function priceWithList(basePrice, listObj) {
 
 async function vData() {
   const [products, stock, custs, accs, lists, taxes, recentItems] = await Promise.all([
-    db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,track_inventory,is_combo,combo_items,expiry_date,taxes(percent)').eq('active', true).order('name')
+    db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,track_inventory,is_combo,combo_items,expiry_date,units_per_pack,pack_name,pack_price_usd,taxes(percent)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,taxes(percent)').eq('active', true).order('name')) : r.data),
     q(db.from('stock_actual').select('product_id,stock')),
     db.from('parties').select('id,name,phone,price_list_id').eq('is_customer', true).eq('active', true).order('name')
@@ -115,16 +115,21 @@ async function viewVenta() {
     return ` · <span class="${eb.cls}">${esc(eb.text)}</span>`;
   };
   const curPriceList = () => D.lists.find(l => String(l.id) === String($('#vList')?.value || '')) || null;
+  const packsOn = typeof hasMod === 'function' && hasMod('packs');
   const line = (pid, qv, pr) => {
     const p = pm[pid], base = +p?.sale_price_usd || 0, adj = priceWithList(base, curPriceList());
+    const upk = (!p?.is_service && !p?.is_combo && Number(p?.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
     return {
       pid, name: p?.name, unit: p?.unit, qty: qv, price: pr ?? adj, price0: base,
       svc: !!p?.is_service, untr: p?.track_inventory === false,
       combo: !!p?.is_combo, citems: Array.isArray(p?.combo_items) ? p.combo_items : [],
       expiry_date: p?.expiry_date || null,
+      upk, packName: p?.pack_name || 'bulto', packPrice0: Number(p?.pack_price_usd || 0), usePack: false,
       pct: Number(p?.taxes?.percent || 0)
     };
   };
+  const vEffUnits = (c) => (c.usePack && c.upk > 1) ? Math.round(Number(c.qty || 0) * c.upk * 1000) / 1000 : Number(c.qty || 0);
+  const vEffUnitPrice = (c) => (c.usePack && c.upk > 1) ? Math.round((Number(c.price || 0) / c.upk) * 10000) / 10000 : Number(c.price || 0);
   const customLine = (name, qv, pr) => ({
     pid: null, name: name || 'Artículo personalizado', unit: 'und', qty: qv, price: pr, price0: pr,
     svc: true, untr: true, combo: false, citems: [], custom: true, expiry_date: null, pct: 0
@@ -255,7 +260,11 @@ async function viewVenta() {
       $('#vDue').value = addDaysISO(caracasDate(), rules.default_credit_days);
     }
     document.querySelectorAll('#vPays .payl').forEach(l => { const u = payUsd(V.pays[+l.dataset.i], t.rate); l.querySelector('.eq').textContent = '≈ ' + fmtCur(u) + (showBs ? ' | ' + fmt(u * t.rate) + ' Bs' : ''); });
-    document.querySelectorAll('#vCart .pl').forEach(l => { const c = V.cart[+l.dataset.i]; l.querySelector('.lt').textContent = 'Total: ' + fmtCur(c.qty * c.price); });
+    document.querySelectorAll('#vCart .pl').forEach(l => {
+      const c = V.cart[+l.dataset.i];
+      const pkInfo = (c.usePack && c.upk > 1) ? ` · Salen ${qty(vEffUnits(c))} ${c.unit} (${fmtCur(vEffUnitPrice(c))}/${c.unit})` : '';
+      l.querySelector('.lt').textContent = 'Total: ' + fmtCur(c.qty * c.price) + pkInfo;
+    });
     if ($('#vGo') && !V.edit) {
       $('#vGo').textContent = (V.cart.length && bal > 0.01) ? (paid > 0.01 ? 'Registrar venta (con saldo a crédito)' : 'Registrar venta a crédito') : 'Registrar venta';
     }
@@ -276,10 +285,26 @@ async function viewVenta() {
       } else if (c.untr) {
         subTxt = 'Insumo sin inventario';
       } else {
-        subTxt = 'Disponible: ' + qty(D.st[c.pid] || 0) + ' ' + esc(c.unit) + expWarnLocal(pr);
+        const pkDisp = (packsOn && c.upk > 1 && typeof packBreakdown === 'function') ? ' (' + esc(packBreakdown(D.st[c.pid] || 0, c.upk, c.packName, c.unit)) + ')' : '';
+        subTxt = 'Disponible: ' + qty(D.st[c.pid] || 0) + ' ' + esc(c.unit) + pkDisp + expWarnLocal(pr);
       }
-      return `<div class="pl" data-i="${i}"><div><b>${esc(c.name)}</b><small>${subTxt}</small><small class="lt"></small>${c.svc ? `<button class="lnk" data-free="${i}">${c.price > 0 ? 'Asumirlo yo (no cobrar)' : 'Cobrarlo al cliente'}</button>` : ''}<button class="lnk bad" data-rm="${i}">Quitar</button></div>
-      <div class="stack" style="gap:.3rem"><label>Cant.<div class="aj-step"><button type="button" class="aj-sb" data-qdec="${i}" aria-label="Restar 1">&minus;</button><input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}" style="width:4rem"><button type="button" class="aj-sb" data-qinc="${i}" aria-label="Sumar 1">+</button></div></label><label>Precio (${esc(curLabel())})<input data-f="price" type="number" step="0.01" min="0" value="${c.price}" ${lockSellerPrice ? 'disabled' : ''}></label></div></div>`;
+      const canSellPack = packsOn && !c.combo && !c.svc && !c.custom && c.upk > 1;
+      const qtyLbl = (c.usePack && c.upk > 1) ? `Cant. (${esc(c.packName)}s ×${qty(c.upk)})` : `Cant. (${esc(c.unit || 'und')})`;
+      const prLbl = (c.usePack && c.upk > 1) ? `Precio ${esc(c.packName)} (${esc(curLabel())})` : `Precio (${esc(curLabel())})`;
+      return `<div class="pl pl-card" data-i="${i}">
+        <div class="pl-top">
+          <div class="pl-top-info"><b>${esc(c.name)}</b><small>${subTxt}</small><small class="lt"></small></div>
+          <div class="pl-top-acts">
+            ${canSellPack ? `<button type="button" class="lnk" data-vpack="${i}" style="font-size:.8rem">${c.usePack ? 'Por ' + esc(c.unit) : 'Por ' + esc(c.packName) + ' (×' + qty(c.upk) + ')'}</button>` : ''}
+            ${c.svc && !c.custom ? `<button type="button" class="lnk" data-free="${i}" style="font-size:.8rem">${c.price > 0 ? 'Asumirlo yo' : 'Cobrarlo'}</button>` : ''}
+            <button type="button" class="lnk bad" data-rm="${i}" style="font-size:.8rem">Quitar</button>
+          </div>
+        </div>
+        <div class="pl-fields">
+          <label>${qtyLbl}<div class="aj-step"><button type="button" class="aj-sb" data-qdec="${i}" aria-label="Restar 1">&minus;</button><input data-f="qty" type="number" step="0.001" min="0.001" value="${c.qty}"><button type="button" class="aj-sb" data-qinc="${i}" aria-label="Sumar 1">+</button></div></label>
+          <label>${prLbl}<input data-f="price" type="number" step="0.01" min="0" value="${c.price}" ${lockSellerPrice ? 'disabled' : ''}></label>
+        </div>
+      </div>`;
     }).join('') || '<p class="mut">Busca y agrega productos.</p>';
     totals();
   };
@@ -297,7 +322,12 @@ async function viewVenta() {
     const pl = curPriceList();
     V.cart.forEach(c => {
       if (c.svc && c.price === 0) return;
-      c.price = priceWithList(c.price0, pl);
+      if (c.usePack && c.upk > 1) {
+        const basePk = c.packPrice0 > 0 ? c.packPrice0 : Math.round(c.price0 * c.upk * 100) / 100;
+        c.price = priceWithList(basePk, pl);
+      } else {
+        c.price = priceWithList(c.price0, pl);
+      }
     });
     drawCart();
   };
@@ -378,6 +408,21 @@ async function viewVenta() {
     const inc = e.target.closest('[data-qinc]'), dec = e.target.closest('[data-qdec]');
     if (inc) { const i = +inc.dataset.qinc; V.cart[i].qty = Math.round((V.cart[i].qty + 1) * 1000) / 1000; drawCart(); return; }
     if (dec) { const i = +dec.dataset.qdec; if (V.cart[i].qty > 1) { V.cart[i].qty = Math.round((V.cart[i].qty - 1) * 1000) / 1000; drawCart(); } return; }
+    if (e.target.dataset.vpack !== undefined) {
+      const c = V.cart[+e.target.dataset.vpack];
+      if (c && c.upk > 1) {
+        const pl = curPriceList();
+        c.usePack = !c.usePack;
+        if (c.usePack) {
+          const basePk = c.packPrice0 > 0 ? c.packPrice0 : Math.round(c.price0 * c.upk * 100) / 100;
+          c.price = priceWithList(basePk, pl);
+        } else {
+          c.price = priceWithList(c.price0, pl);
+        }
+        drawCart();
+      }
+      return;
+    }
     if (e.target.dataset.rm !== undefined) { V.cart.splice(+e.target.dataset.rm, 1); drawCart(); }
     if (e.target.dataset.free !== undefined) { const c = V.cart[+e.target.dataset.free]; c.price = c.price > 0 ? 0 : (c.price0 || 0); drawCart(); }
   });
@@ -503,7 +548,7 @@ async function viewVenta() {
           reqMap[ci.product_id] = (reqMap[ci.product_id] || 0) + (Number(c.qty || 0) * Number(ci.quantity || 0));
         });
       } else if (!c.svc && !c.untr) {
-        reqMap[c.pid] = (reqMap[c.pid] || 0) + Number(c.qty || 0);
+        reqMap[c.pid] = (reqMap[c.pid] || 0) + vEffUnits(c);
       }
     });
     const lacking = Object.entries(reqMap)
@@ -517,7 +562,7 @@ async function viewVenta() {
     }
     const id = await q(db.rpc('registrar_venta', {p_id: V.edit, p_sale_date: $('#vDate').value || caracasDate(), p_customer_id: +$('#vCust').value || null, p_doc_type: t.ivaOn ? 'factura' : 'nota_entrega', p_iva_percent: t.ivaOn ? t.ivaPct : 0, p_rate: t.rate, p_discount_usd: t.disc,
       p_due_date: $('#vDue').value || null, p_notes: $('#vNotes').value.trim() || null,
-      p_items: V.cart.map(c => ({product_id: c.pid || null, custom_name: c.custom ? c.name : null, quantity: c.qty, unit_price_usd: c.price})),
+      p_items: V.cart.map(c => ({product_id: c.pid || null, custom_name: c.custom ? c.name : null, quantity: vEffUnits(c), unit_price_usd: vEffUnitPrice(c)})),
       p_payments: pays.map(p => ({account_id: +p.acc, method: p.method, amount: p.amount, reference: p.ref}))}));
     if (fq) await q(db.from('quotes').update({status: 'convertida', sale_id: id}).eq('id', fq));
     if (ford) await q(db.from('orders').update({status: 'entregado', sale_id: id}).eq('id', ford));

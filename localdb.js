@@ -405,7 +405,10 @@ const LDB = {
             sale_price_usd: Number(p.sale_price_usd || 0),
             valor_usd: this.r2(Math.max(st, 0) * cost),
             bajo_minimo: minSt > 0 && st <= minSt,
-            expiry_date: p.expiry_date || null
+            expiry_date: p.expiry_date || null,
+            units_per_pack: Number(p.units_per_pack || 0),
+            pack_name: p.pack_name || 'bulto',
+            pack_price_usd: Number(p.pack_price_usd || 0)
           };
         });
     }
@@ -801,6 +804,10 @@ const LDB = {
             : [];
           rec.track_inventory = (rec.is_service || rec.is_combo) ? false : (rec.track_inventory !== false);
           rec.expiry_date = (!rec.is_service && !rec.is_combo && rec.expiry_date) ? String(rec.expiry_date) : null;
+          const upk = (!rec.is_service && !rec.is_combo && Number(rec.units_per_pack) > 1) ? this.r3(Number(rec.units_per_pack)) : 0;
+          rec.units_per_pack = upk;
+          rec.pack_name = upk > 1 ? (String(rec.pack_name || 'bulto').trim() || 'bulto') : null;
+          rec.pack_price_usd = upk > 1 ? this.r4(Math.max(0, Number(rec.pack_price_usd || 0))) : 0;
           if (rec.is_combo) {
             const cc = this.getComboCost(rec);
             rec.manual_cost_usd = cc;
@@ -845,7 +852,13 @@ const LDB = {
               r.avg_cost_usd = cc;
               r.auto_cost_usd = null;
             } else {
-              if (r.is_service) r.expiry_date = null;
+              if (r.is_service) { r.expiry_date = null; r.units_per_pack = 0; r.pack_name = null; r.pack_price_usd = 0; }
+              else if (spec.payload.units_per_pack !== undefined) {
+                const upk = Number(r.units_per_pack) > 1 ? this.r3(Number(r.units_per_pack)) : 0;
+                r.units_per_pack = upk;
+                r.pack_name = upk > 1 ? (String(r.pack_name || 'bulto').trim() || 'bulto') : null;
+                r.pack_price_usd = upk > 1 ? this.r4(Math.max(0, Number(r.pack_price_usd || 0))) : 0;
+              }
               if (r.auto_cost_usd == null && spec.payload.manual_cost_usd !== undefined) {
                 r.avg_cost_usd = Number(r.manual_cost_usd || 0);
               }
@@ -1913,6 +1926,20 @@ const LDB = {
       loan.next_due_date = null;
       await this.saveTable('loans', this.mem.loans);
       await this.addAudit('UPDATE', 'loans', lid, {status: 'activo'}, {status: 'anulado'});
+      return {data: true, error: null};
+    }
+
+    if (fnName === 'eliminar_prestamo') {
+      const lid = Number(P.p_id);
+      const loan = (this.mem.loans || []).find(x => Number(x.id) === lid);
+      if (!loan) return {data: true, error: null};
+      if (loan.status !== 'anulado') {
+        await this.execRpc('anular_prestamo', {p_id: lid});
+      }
+      this.mem.loan_payments = (this.mem.loan_payments || []).filter(p => Number(p.loan_id) !== lid);
+      this.mem.loans = (this.mem.loans || []).filter(x => Number(x.id) !== lid);
+      await this.saveTable('loan_payments', this.mem.loan_payments, false);
+      await this.saveTable('loans', this.mem.loans);
       return {data: true, error: null};
     }
 

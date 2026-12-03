@@ -196,3 +196,26 @@ input[type=color]{padding:.2rem;cursor:pointer}
 /* Préstamos bancarios y de caja */
 .loan-bar{width:100%;height:7px;border-radius:99px;background:var(--line);overflow:hidden;margin:.35rem 0}
 .loan-bar i{display:block;height:100%;background:var(--ok);border-radius:99px;transition:width .3s ease}
+
+/* Corrección de dimensiones y desbordamiento en móvil (Ventas, Compras, Pedidos y formularios) */
+html,body{max-width:100%;overflow-x:hidden}
+.card,.stack,.grid,.ln2,.row0,.pl,.payl{min-width:0}
+.grid>*,.ln2>*,.row0>*,.stack>*,.pl>*,.payl>*{min-width:0}
+input,select,textarea{max-width:100%}
+.ln2{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+@media(max-width:430px){.ln2{grid-template-columns:1fr}}
+
+/* Tarjeta apilada limpia para líneas de carrito (Ventas, Compras, Pedidos) */
+.pl.pl-card{display:flex;flex-direction:column;align-items:stretch;gap:.55rem;padding:.75rem 0;grid-template-columns:none}
+.pl-top{display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem;flex-wrap:wrap}
+.pl-top-info{flex:1;min-width:140px;word-break:break-word}
+.pl-top-acts{display:flex;align-items:center;gap:.3rem;flex-wrap:wrap;flex:none}
+.pl-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;align-items:end}
+@media(max-width:350px){.pl-fields{grid-template-columns:1fr}}
+.pl-fields label{margin:0;min-width:0}
+.pl-fields .aj-step{width:100%;margin-top:.25rem}
+.pl-fields .aj-step input{flex:1;min-width:0;width:auto}
+.pl-fields .aj-sb{width:38px;min-width:38px;height:44px}
+.loan-item{display:flex;flex-direction:column;gap:.55rem;width:100%;text-align:left;padding:.85rem .9rem;background:var(--card);border:1px solid var(--line);border-radius:12px;color:var(--ink);box-shadow:var(--shadow)}
+.loan-item-main{display:flex;justify-content:space-between;align-items:flex-start;gap:.6rem;width:100%;background:none;border:0;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.loan-item-foot{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding-top:.45rem;border-top:1px solid var(--line);flex-wrap:wrap}
