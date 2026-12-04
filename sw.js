@@ -1,5 +1,5 @@
-// Service Worker — Gestor Emprendedor v25 (100% Local-First)
-const CACHE_NAME = 'gestor-emprendedor-v25';
+// Service Worker — Gestor Emprendedor v26 (100% Local-First)
+const CACHE_NAME = 'gestor-emprendedor-v26';
 const CORE_ASSETS = [
   './',
   './index.html',

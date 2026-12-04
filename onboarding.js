@@ -249,6 +249,49 @@ async function viewModulos() {
   };
 }
 
+
+// Pinta la opción de instalar/descargar la app (PWA) en la pantalla de registro inicial sin perder lo escrito
+function paintOnboardingInstall() {
+  const box = document.querySelector('#obInstallBox');
+  if (!box) return;
+  const isStandalone = (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || (typeof navigator !== 'undefined' && navigator.standalone === true);
+  if (isStandalone) {
+    box.className = 'hidden';
+    box.innerHTML = '';
+    return;
+  }
+  const hasPrompt = typeof LDB !== 'undefined' && !!LDB.installPrompt;
+  const isIOS = /iPad|iPhone|iPod/i.test(navigator.userAgent || '');
+  box.className = 'cat-inline stack';
+  box.style.gap = '.45rem';
+  box.innerHTML = `
+    <div class="title-row" style="gap:.5rem">
+      <div style="flex:1;min-width:160px">
+        <b style="font-size:.9rem">Instala la app en tu teléfono</b>
+        <small class="mut" style="display:block;line-height:1.3">Ábrela en 1 toque desde tu pantalla de inicio y úsala sin internet.</small>
+      </div>
+      <button type="button" class="btn ${hasPrompt ? '' : 'ghost'}" id="obInstBtn" data-nodelay="1" style="min-height:40px;padding:.35rem .8rem;font-size:.86rem;white-space:nowrap">${hasPrompt ? 'Descargar app' : 'Cómo instalar'}</button>
+    </div>
+    <div id="obInstHelp" class="mut hidden" style="font-size:.82rem;line-height:1.45;padding-top:.35rem;border-top:1px solid var(--line)">
+      ${isIOS
+        ? '<b>En iPhone / iPad (Safari):</b> toca el botón <b>Compartir</b> (cuadro con flecha hacia arriba) y selecciona <i>Agregar a pantalla de inicio</i>.'
+        : '<b>En Android (Chrome):</b> toca el menú <b>(⋮)</b> arriba a la derecha &rarr; <i>Instalar aplicación</i> o <i>Agregar a pantalla principal</i>.<br><b>En iPhone (Safari):</b> toca <b>Compartir</b> &rarr; <i>Agregar a pantalla de inicio</i>.'}
+    </div>`;
+
+  const btn = document.querySelector('#obInstBtn');
+  if (btn) {
+    btn.onclick = () => {
+      if (typeof LDB !== 'undefined' && LDB.installPrompt) {
+        LDB.triggerInstall();
+      } else {
+        const help = document.querySelector('#obInstHelp');
+        if (help) help.classList.toggle('hidden');
+      }
+    };
+  }
+}
+
 // ---------- Asistente de bienvenida (primera vez) ----------
 function showOnboarding() {
   const ob = $('#onboarding');
@@ -281,6 +324,7 @@ function showOnboarding() {
       body = `
         <h1>Bienvenido a ${esc(brand)}</h1>
         <p class="mut" style="margin:0">Organiza tus ventas, caja, clientes y ganancias directo desde tu teléfono, incluso sin internet. Configúralo en menos de 1 minuto.</p>
+        <div id="obInstallBox" class="hidden"></div>
         <label>Nombre de tu negocio o emprendimiento<input id="obBiz" value="${esc(ST.businessName)}" placeholder="Ej: Limpieza Express, Repostería Ana..." required></label>
         <label>Tu nombre<input id="obOwner" value="${esc(ST.ownerName)}" placeholder="Ej: Carlos Pérez"></label>
         <label>WhatsApp del negocio (opcional)<input id="obPh" type="tel" value="${esc(ST.phone)}" placeholder="Ej: 0414-0000000"></label>
@@ -344,6 +388,7 @@ function showOnboarding() {
     ob.innerHTML = `<div class="ob-card card stack">${progress}${body}</div>`;
 
     if (ST.step === 1) {
+      paintOnboardingInstall();
       $('#obBiz').oninput = (e) => { ST.businessName = e.target.value; };
       $('#obOwner').oninput = (e) => { ST.ownerName = e.target.value; };
       $('#obPh').oninput = (e) => { ST.phone = e.target.value; };

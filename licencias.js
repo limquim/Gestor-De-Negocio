@@ -138,9 +138,83 @@ const LIC = {
     }
   },
 
+
+  // Extrae automáticamente el código de licencia aunque el cliente copie y pegue todo el mensaje de WhatsApp
+  extractActivationCode(rawInput) {
+    const text = String(rawInput || '').trim();
+    if (!text) return {code: '', extracted: false, kind: 'empty'};
+
+    // 1. Buscar código firmado offline GE1.<payload>.<firma> en cualquier parte del mensaje
+    const geDirect = text.match(/GE1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+    if (geDirect) {
+      return {code: geDirect[0], extracted: geDirect[0] !== text, kind: 'offline'};
+    }
+
+    // 1b. Respaldo si alguna app partió el código GE1 con saltos de línea internos
+    const geIdx = text.indexOf('GE1.');
+    if (geIdx >= 0) {
+      const lines = text.slice(geIdx).split(/\r?\n/);
+      let joined = '';
+      for (const ln of lines) {
+        const cleanLn = ln.trim().replace(/^[*_`]+|[*_`]+$/g, '');
+        if (!cleanLn) break;
+        if (/^[A-Za-z0-9_.-]+$/.test(cleanLn)) {
+          const prevParts = joined.split('.');
+          // Si ya tenemos GE1.<payload>.<firma> completa y la línea siguiente parece una palabra suelta, detener
+          if (prevParts.length === 3 && prevParts[2].length >= 86) break;
+          joined += cleanLn;
+          const nowParts = joined.split('.');
+          if (nowParts.length === 3 && nowParts[2].length >= 86) break;
+        } else {
+          break;
+        }
+      }
+      const geJoined = joined.match(/GE1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+      if (geJoined) {
+        return {code: geJoined[0], extracted: true, kind: 'offline'};
+      }
+    }
+
+    // 2. Buscar clave corta tipo PRO-XXXX-XXXX dentro de un mensaje de WhatsApp
+    const shortM = text.match(/\b[A-Z]{2,6}-[A-Z0-9]{3,6}-[A-Z0-9]{3,6}\b/i);
+    if (shortM) {
+      const code = shortM[0].toUpperCase();
+      return {code, extracted: code !== text.toUpperCase(), kind: 'cloud'};
+    }
+
+    // 2b. Buscar código luego de "clave de acceso es:" o "clave:"
+    const lblM = text.match(/(?:clave(?:\s+de\s+acceso)?(?:\s+es)?|c[oó]digo)\s*:\s*[*_`]*([A-Za-z0-9_-]{5,})[*_`]*/i);
+    if (lblM) {
+      const code = lblM[1].toUpperCase();
+      return {code, extracted: true, kind: 'cloud'};
+    }
+
+    // 3. Limpiar formato de negrita/cursiva de WhatsApp si pegó solo el código envuelto en *...*
+    const stripped = text.replace(/^[*_`"'«\s]+|[*_`"'»\s]+$/g, '');
+    return {code: stripped, extracted: stripped !== text, kind: 'raw'};
+  },
+
+  wireCodeInputAutoClean(textareaEl) {
+    if (!textareaEl) return;
+    const cleanNow = (showNotice = false) => {
+      const raw = textareaEl.value || '';
+      if (!raw.trim()) return;
+      const res = this.extractActivationCode(raw);
+      if (res.code && res.extracted && (res.kind === 'offline' || res.kind === 'cloud')) {
+        textareaEl.value = res.code;
+        if (showNotice && typeof toast === 'function') {
+          toast('Código extraído automáticamente del mensaje');
+        }
+      }
+    };
+    textareaEl.addEventListener('paste', () => setTimeout(() => cleanNow(true), 25));
+    textareaEl.addEventListener('blur', () => cleanNow(false));
+  },
+
   // Verifica criptográficamente un código firmado GE1.<payload>.<firma> usando la llave pública ECDSA P-256
   async verifySignedToken(tokenStr) {
-    const clean = String(tokenStr || '').trim().replace(/\s+/g, '');
+    const extracted = this.extractActivationCode(tokenStr);
+    const clean = (extracted.kind === 'offline' ? extracted.code : String(tokenStr || '').trim().replace(/\s+/g, ''));
     const parts = clean.split('.');
     if (parts.length !== 3 || parts[0] !== 'GE1') {
       throw new Error('Formato de código inválido. Debe comenzar con GE1.');
@@ -175,14 +249,15 @@ const LIC = {
     return {clean, payload};
   },
 
-  // Activa un código (acepta código firmado offline GE1... O clave corta vía Cloudflare Worker)
+  // Activa un código (acepta código firmado offline GE1..., clave corta o el mensaje completo de WhatsApp)
   async activate(inputCode) {
-    const code = String(inputCode || '').trim();
+    const parsed = this.extractActivationCode(inputCode);
+    const code = parsed.code;
     if (!code) throw new Error('Escribe o pega tu código de licencia');
     const c = this.cfg();
 
     // Caso 1: Código firmado offline directo (GE1.xxx.yyy)
-    if (code.replace(/\s+/g, '').startsWith('GE1.')) {
+    if (parsed.kind === 'offline' || code.replace(/\s+/g, '').startsWith('GE1.')) {
       const {clean, payload} = await this.verifySignedToken(code);
       const expMs = new Date(payload.exp + 'T23:59:59-04:00').getTime();
       if (expMs < this.nowTs()) {
@@ -415,7 +490,7 @@ const LIC = {
 
         <form id="lgActForm" class="stack">
           <label>¿Ya tienes tu código de activación?
-            <textarea id="lgCode" rows="2" placeholder="Pega aquí tu código (ej: GE1... o PRO-XXXX-XXXX)" required></textarea>
+            <textarea id="lgCode" rows="2" placeholder="Pega tu código aquí (puedes pegar incluso el mensaje completo de WhatsApp)" required></textarea>
           </label>
           <button type="submit" class="btn">Activar licencia</button>
         </form>
@@ -435,6 +510,7 @@ const LIC = {
       </div>`;
 
     $('#lgCopyDev').onclick = () => copyText(this.deviceShareText(), 'ID y nombre del negocio copiados');
+    this.wireCodeInputAutoClean($('#lgCode'));
     $('#lgActForm').onsubmit = (e) => {
       e.preventDefault();
       run(async () => {
@@ -509,9 +585,9 @@ async function viewSuscripcion() {
 
     <div class="card stack">
       <h2>Activar o renovar con código</h2>
-      <p class="mut" style="margin:0">Pega el código que recibiste al confirmar tu pago mensual. Si tu licencia es para <b>2 dispositivos</b>, pega exactamente el mismo código en ambos teléfonos.</p>
+      <p class="mut" style="margin:0">Pega el código que recibiste por WhatsApp (incluso si copias el mensaje completo, la app extrae el código automáticamente). Si tu licencia es para <b>2 dispositivos</b>, pega el mismo código en ambos teléfonos.</p>
       <form id="suForm" class="stack">
-        <label>Código de licencia<textarea id="suCode" rows="2" placeholder="Pega tu código aquí (GE1... o PRO-XXXX-XXXX)" required></textarea></label>
+        <label>Código de licencia<textarea id="suCode" rows="2" placeholder="Pega tu código aquí (o el mensaje completo de WhatsApp)" required></textarea></label>
         <button type="submit" class="btn">Activar código</button>
       </form>
     </div>
@@ -548,6 +624,7 @@ async function viewSuscripcion() {
     };
   }
   if ($('#suCheck')) $('#suCheck').onclick = () => run(async () => { await LIC.checkOnline(true); render(); });
+  LIC.wireCodeInputAutoClean($('#suCode'));
   $('#suForm').onsubmit = (e) => {
     e.preventDefault();
     run(async () => {

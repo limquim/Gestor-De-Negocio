@@ -2667,6 +2667,7 @@ const LDB = {
       }
     } catch (e) {}
     this.paintBar();
+    if (typeof paintOnboardingInstall === 'function') paintOnboardingInstall();
     return true;
   },
 
@@ -2747,10 +2748,12 @@ const LDB = {
       e.preventDefault();
       this.installPrompt = e;
       this.paintBar();
+      if (typeof paintOnboardingInstall === 'function') paintOnboardingInstall();
     });
     window.addEventListener('appinstalled', () => {
       this.installPrompt = null;
       this.paintBar();
+      if (typeof paintOnboardingInstall === 'function') paintOnboardingInstall();
       if (typeof toast === 'function') toast('¡Aplicación instalada en tu dispositivo!');
     });
     window.addEventListener('online', () => this.paintBar());
