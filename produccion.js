@@ -3,7 +3,7 @@ const isUntracked = (p) => !!(p && (p.track_inventory === false || p.is_service)
 
 async function prData() {
   const [products, recipes, stock, units] = await Promise.all([
-    db.from('products').select('id,name,unit,avg_cost_usd,sale_price_usd,is_service,is_combo,track_inventory').eq('active', true).order('name')
+    db.from('products').select('id,name,unit,category_id,manual_cost_usd,auto_cost_usd,avg_cost_usd,sale_price_usd,min_stock,tax_id,is_service,is_combo,track_inventory,units_per_pack,pack_name,pack_price_usd,expiry_date,image_url').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,name,unit,avg_cost_usd,sale_price_usd,is_service').eq('active', true).order('name')) : r.data)
       .then(list => list.filter(p => !p.is_combo)),
     q(db.from('recipes').select('*, recipe_items(product_id, quantity)').eq('active', true).order('name')),
@@ -45,32 +45,95 @@ const costLine = (tot, unitCost, fp, pm) => {
   return `Costo total: <b>${fmtCur(tot)}</b><br>Costo por ${esc(fp?.unit || 'unidad')}: <b>${fmtCur(unitCost)}</b>${S.rate ? ' (' + fmt(unitCost * S.rate) + ' Bs)' : ''}${pr ? ` | Margen: <b>${fmt((pr - unitCost) / pr * 100, 0)}%</b>` : ''}`;
 };
 
-// ---------- Fórmulas (con conversión de unidades ej: g -> kg, ml -> L) ----------
+// ---------- Fórmulas (con conversión de unidades, duplicación rápida y clonación de variante) ----------
+const FM = {q: ''};
+
 async function viewFormulas() {
   const D = await prData(), {recipes, pm} = D;
-  $('#view').innerHTML = `<div class="list" id="fList">${recipes.map(r => {
-    const tot = r.recipe_items.reduce((a, i) => a + i.quantity * costOf(pm, i.product_id), 0), u = tot / r.yield_qty, fp = pm[r.product_id], pr = Number(fp?.sale_price_usd || 0);
-    return `<button class="item" data-id="${r.id}"><span><b>${esc(r.name)}</b><small>Rinde ${qty(r.yield_qty)} ${esc(fp?.unit)} de ${esc(fp?.name)} · ${r.recipe_items.length} materiales</small>
-      <small>Costo: ${fmtCur(u)}${S.rate ? ' (' + fmt(u * S.rate) + ' Bs)' : ''} por ${esc(fp?.unit)}${pr ? ' | Margen ' + fmt((pr - u) / pr * 100, 0) + '%' : ''}</small></span><span class="mut">&rsaquo;</span></button>`;
-  }).join('') || '<p class="mut">Aún no hay fórmulas. Pulsa el botón + para crear la primera.</p>'}</div>
-  <button class="fab" id="fAdd" aria-label="Nueva fórmula">+</button>`;
+  $('#view').innerHTML = `
+    <div class="stack" style="gap:.6rem;margin-bottom:.8rem">
+      <button type="button" class="btn" id="fAddTop">+ Nueva fórmula</button>
+      ${recipes.length > 3 ? `<input id="fQ" type="search" placeholder="Buscar fórmula o producto..." value="${esc(FM.q)}">` : ''}
+    </div>
+    <div class="list" id="fList"></div>
+    <button class="fab" id="fAdd" aria-label="Nueva fórmula">+</button>`;
+
+  const draw = () => {
+    const t = FM.q.trim().toLowerCase();
+    const list = recipes.filter(r => {
+      if (!t) return true;
+      const fp = pm[r.product_id];
+      return `${r.name || ''} ${fp?.name || ''} ${r.notes || ''}`.toLowerCase().includes(t);
+    });
+    $('#fList').innerHTML = list.map(r => {
+      const tot = r.recipe_items.reduce((a, i) => a + i.quantity * costOf(pm, i.product_id), 0), u = tot / r.yield_qty, fp = pm[r.product_id], pr = Number(fp?.sale_price_usd || 0);
+      return `<div class="loan-item">
+        <button type="button" class="loan-item-main" data-id="${r.id}">
+          <span style="flex:1;min-width:140px">
+            <b>${esc(r.name)}</b>
+            <small style="display:block;color:var(--mut)">Rinde ${qty(r.yield_qty)} ${esc(fp?.unit)} de ${esc(fp?.name)} · ${r.recipe_items.length} materiales</small>
+            <small style="display:block;color:var(--mut)">Costo: <b>${fmtCur(u)}</b>${S.rate ? ' (' + fmt(u * S.rate) + ' Bs)' : ''} por ${esc(fp?.unit)}${pr ? ' | Margen <span class="' + ((pr - u) < 0 ? 'bad' : 'in') + '">' + fmt((pr - u) / pr * 100, 0) + '%</span>' : ''}</small>
+          </span>
+          <span class="mut">&rsaquo;</span>
+        </button>
+        <div class="loan-item-foot">
+          <button type="button" class="lnk" data-id="${r.id}" style="font-size:.82rem;padding:0">Editar</button>
+          <button type="button" class="btn ghost" data-fdup="${r.id}" data-nodelay="1" style="min-height:34px;padding:.2rem .7rem;font-size:.82rem">Duplicar fórmula</button>
+        </div>
+      </div>`;
+    }).join('') || `<p class="mut">${t ? 'No hay fórmulas que coincidan con esa búsqueda.' : 'Aún no hay fórmulas. Pulsa el botón + para crear la primera.'}</p>`;
+  };
+  draw();
+
+  if ($('#fQ')) $('#fQ').oninput = (e) => { FM.q = e.target.value; draw(); };
   $('#fAdd').onclick = () => formulaForm(null, D);
-  $('#fList').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) formulaForm(recipes.find(r => String(r.id) === b.dataset.id), D); };
+  if ($('#fAddTop')) $('#fAddTop').onclick = () => formulaForm(null, D);
+  $('#fList').onclick = (e) => {
+    const dupB = e.target.closest('[data-fdup]');
+    if (dupB) {
+      const rec = recipes.find(r => String(r.id) === dupB.dataset.fdup);
+      if (rec) { formulaForm(null, D, rec); toast('Fórmula duplicada: ajusta nombre, producto e insumos'); }
+      return;
+    }
+    const b = e.target.closest('[data-id]');
+    if (b) formulaForm(recipes.find(r => String(r.id) === b.dataset.id), D);
+  };
 }
 
-function formulaForm(r, D) {
+function formulaForm(r, D, copyFrom = null) {
   const {products, units, pm, um} = D;
-  openSheet(r ? 'Editar fórmula' : 'Nueva fórmula', `<form id="fForm" class="stack">
-    <label>Nombre de la fórmula<input name="fname" required placeholder="Ej: Cloro 1L estándar"></label>
-    <label>Producto que se fabrica<select name="product_id">${pOptions(products)}</select></label>
+  const src = r || copyFrom;
+  const isCopy = !r && !!copyFrom;
+  openSheet(r ? 'Editar fórmula' : (isCopy ? 'Duplicar fórmula' : 'Nueva fórmula'), `<form id="fForm" class="stack">
+    ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando desde <b>${esc(copyFrom.name)}</b>. Cambia el nombre, crea o elige el nuevo producto (ej: otra fragancia/color) y ajusta solo los materiales que cambian.</div>` : ''}
+    <label>Nombre de la fórmula<input name="fname" required placeholder="Ej: Desinfectante Pino 1L"></label>
+    <div class="row0" style="align-items:flex-end;gap:.45rem">
+      <label style="flex:1;margin:0">Producto que se fabrica<select name="product_id">${pOptions(products)}</select></label>
+      <button type="button" class="btn ghost" id="fDupProdBtn" data-nodelay="1" title="Crear variante duplicando el producto seleccionado" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">+ Duplicar prod.</button>
+    </div>
+    <div id="fDupProdBox" class="cat-inline stack hidden">
+      <b style="font-size:.88rem">Crear variante del producto seleccionado</b>
+      <small class="mut" id="fDupProdHint" style="margin:-.25rem 0 0">Copia categoría, unidad, costo, precio e impuestos del producto actual (sin código SKU repetido).</small>
+      <input id="fDupProdName" type="text" placeholder="Ej: Desinfectante Pino 1L" autocomplete="off">
+      <div class="grid">
+        <label style="margin:0">Precio de venta (${esc(curLabel())})<input id="fDupProdPrice" type="number" step="0.01" min="0"></label>
+      </div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="fDupProdSave" data-nodelay="1" style="min-height:40px;font-size:.88rem">Crear y seleccionar</button>
+        <button type="button" class="btn ghost" id="fDupProdCancel" data-nodelay="1" style="min-height:40px;font-size:.88rem">Cancelar</button>
+      </div>
+    </div>
     <label>Cantidad que rinde esta fórmula<input name="rend" type="number" step="0.001" min="0.001" value="1" required></label>
     <h2>Materiales</h2>
     <p class="mut" style="margin:-.3rem 0 .2rem">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</p>
     <div id="fLines" class="stack"></div>
-    <button type="button" class="btn ghost" id="fAddLine">Agregar material</button>
+    <button type="button" class="btn ghost" id="fAddLine" data-nodelay="1">Agregar material</button>
     <p id="fCost" class="mut"></p>
     <label>Notas<input name="notes"></label>
-    <div class="row"><button class="btn" type="submit">Guardar fórmula</button>${r ? '<button type="button" class="btn ghost" id="fDel">Desactivar</button>' : ''}</div></form>`);
+    <div class="row">
+      <button class="btn" type="submit">${isCopy ? 'Guardar copia como nueva' : 'Guardar fórmula'}</button>
+      ${r ? '<button type="button" class="btn ghost" id="fDupBtn" data-nodelay="1">Duplicar</button><button type="button" class="btn ghost" id="fDel">Desactivar</button>' : ''}
+    </div></form>`);
   const f = $('#fForm').elements;
 
   const lines = () => [...document.querySelectorAll('#fLines .fln')].map(l => {
@@ -111,23 +174,101 @@ function formulaForm(r, D) {
 
   const addLine = (pid, qv) => {
     const d = document.createElement('div'); d.className = 'fln stack'; d.style.gap = '.25rem';
-    d.innerHTML = `<div class="ln" style="grid-template-columns:1fr 5.5rem 4.3rem auto">
+    d.innerHTML = `<div class="ln" style="grid-template-columns:minmax(0,1fr) 5.2rem 4.1rem auto">
       <label>Material<select name="mp">${pOptions(products, pid)}</select></label>
       <label>Cant.<input name="mq" type="number" step="0.0001" min="0.0001" value="${qv ?? ''}" required></label>
       <label>Und.<select name="mu"></select></label>
-      <button type="button" class="btn ghost" data-rm="1">&times;</button>
+      <button type="button" class="btn ghost" data-rm="1" data-nodelay="1">&times;</button>
     </div><small class="mut fconv"></small>`;
     $('#fLines').appendChild(d);
     fillUnitSel(d);
   };
 
-  if (r) {
-    f.fname.value = r.name; f.product_id.value = r.product_id; f.rend.value = r.yield_qty; f.notes.value = r.notes || '';
-    r.recipe_items.forEach(i => addLine(i.product_id, i.quantity));
+  if (src) {
+    f.fname.value = isCopy ? (src.name + ' (copia)') : src.name;
+    f.product_id.value = src.product_id;
+    f.rend.value = src.yield_qty;
+    f.notes.value = src.notes || '';
+    (src.recipe_items || []).forEach(i => addLine(i.product_id, i.quantity));
+    if (!(src.recipe_items || []).length) addLine();
   } else {
     addLine();
   }
   upd();
+
+  if (isCopy) {
+    setTimeout(() => { f.fname.focus(); f.fname.select(); }, 60);
+  }
+
+  // Clonar producto terminado al vuelo (ej: Lavanda -> Pino) sin salir de la fórmula
+  const dupBox = $('#fDupProdBox'), dupName = $('#fDupProdName'), dupPrice = $('#fDupProdPrice');
+  const closeDupProd = () => { dupBox?.classList.add('hidden'); };
+  if ($('#fDupProdBtn')) {
+    $('#fDupProdBtn').onclick = () => {
+      if (!dupBox.classList.contains('hidden')) { closeDupProd(); return; }
+      const baseP = pm[+f.product_id.value];
+      if (!baseP) return toast('Primero selecciona un producto base', true);
+      dupBox.classList.remove('hidden');
+      $('#fDupProdHint').innerHTML = `Clonando ajustes de <b>${esc(baseP.name)}</b> (categoría, unidad, precio e impuestos).`;
+      dupName.value = baseP.name + ' ';
+      dupPrice.value = Number(baseP.sale_price_usd || 0);
+      setTimeout(() => { dupName.focus(); dupName.setSelectionRange(dupName.value.length, dupName.value.length); }, 40);
+    };
+  }
+  if ($('#fDupProdCancel')) $('#fDupProdCancel').onclick = closeDupProd;
+  const doCloneProd = () => run(async () => {
+    const baseP = pm[+f.product_id.value];
+    if (!baseP) throw new Error('Selecciona un producto base');
+    const newName = (dupName.value || '').trim();
+    if (!newName) throw new Error('Escribe el nombre del nuevo producto');
+    if (products.some(x => String(x.name || '').trim().toLowerCase() === newName.toLowerCase())) {
+      throw new Error('Ya existe un producto con ese nombre');
+    }
+    const newPrice = Math.max(0, Number(dupPrice.value || 0));
+    const initCost = Number(baseP.manual_cost_usd || baseP.auto_cost_usd || baseP.avg_cost_usd || 0);
+    const row = {
+      sku: null,
+      name: newName,
+      category_id: baseP.category_id ?? null,
+      unit: baseP.unit || 'und',
+      manual_cost_usd: initCost,
+      sale_price_usd: newPrice,
+      min_stock: Number(baseP.min_stock || 0),
+      is_service: !!baseP.is_service,
+      track_inventory: baseP.track_inventory !== false,
+      tax_id: baseP.tax_id ?? null,
+      units_per_pack: Number(baseP.units_per_pack || 0),
+      pack_name: baseP.pack_name || null,
+      pack_price_usd: Number(baseP.pack_price_usd || 0),
+      expiry_date: baseP.expiry_date || null,
+      image_url: baseP.image_url || null
+    };
+    const created = await q(db.from('products').insert(row).select('*').single());
+    products.push(created);
+    products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
+    pm[created.id] = created;
+    f.product_id.innerHTML = pOptions(products, created.id);
+    f.product_id.value = String(created.id);
+    // También actualizar los selectores de materiales si hiciera falta
+    document.querySelectorAll('#fLines select[name=mp]').forEach(sel => {
+      const curVal = +sel.value;
+      sel.innerHTML = pOptions(products, curVal);
+    });
+    // Si el nombre de fórmula aún era una copia automática o estaba vacío, proponer el nuevo nombre
+    if (!f.fname.value.trim() || /\(copia\)$/i.test(f.fname.value.trim())) {
+      f.fname.value = created.name;
+    }
+    closeDupProd();
+    upd();
+    toast(`Producto "${created.name}" creado y seleccionado`);
+  });
+  if ($('#fDupProdSave')) $('#fDupProdSave').onclick = doCloneProd;
+  if (dupName) {
+    dupName.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); doCloneProd(); }
+      if (e.key === 'Escape') { e.preventDefault(); closeDupProd(); }
+    });
+  }
 
   $('#fAddLine').onclick = () => { addLine(); upd(); };
   $('#fLines').addEventListener('change', (e) => {
@@ -148,10 +289,14 @@ function formulaForm(r, D) {
       const clean = lines().filter(i => i.quantity > 0).map(i => ({product_id: i.product_id, quantity: i.quantity}));
       if (!clean.length) throw new Error('Agrega al menos un material con cantidad');
       await q(db.rpc('guardar_formula', {p_id: r ? r.id : null, p_product_id: +f.product_id.value, p_name: f.fname.value.trim(), p_yield: +f.rend.value, p_notes: f.notes.value.trim() || null, p_items: clean}));
-      closeSheet(); toast('Fórmula guardada'); render();
+      closeSheet(); toast(isCopy ? 'Fórmula duplicada y guardada' : 'Fórmula guardada'); render();
     });
   };
-  if (r) $('#fDel').onclick = () => run(async () => {
+  if (r && $('#fDupBtn')) $('#fDupBtn').onclick = () => {
+    formulaForm(null, D, r);
+    toast('Copia de fórmula cargada: cambia nombre, producto y fragancia/color');
+  };
+  if (r && $('#fDel')) $('#fDel').onclick = () => run(async () => {
     if (!confirm('¿Desactivar esta fórmula?')) return;
     await q(db.from('recipes').update({active: false}).eq('id', r.id)); closeSheet(); toast('Fórmula desactivada'); render();
   });
