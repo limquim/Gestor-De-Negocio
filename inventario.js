@@ -4,6 +4,38 @@ const REF = {purchase: 'Compra', sale: 'Venta', production: 'Producción', apert
 const refLabel = (m) => m.ref_type ? (REF[m.ref_type] ? `${REF[m.ref_type]}${m.ref_id ? ' #' + m.ref_id : ''}` : `${m.ref_type}${m.ref_id ? ' #' + m.ref_id : ''}`) : '-';
 const fdate = (d) => new Date(d).toLocaleString('es-VE', {dateStyle: 'short', timeStyle: 'short'});
 
+
+// Identifica categorías de insumos / producción (no venta regular al público)
+function isNonSaleCatObj(cat) {
+  if (!cat) return false;
+  if (cat.sells_regularly === false) return true;
+  const n = String(cat.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  return /^(materias?\s*primas?|sub[\s-]*productos?|insumos?|envases?|empaques?)/.test(n);
+}
+
+function isRawMaterialProd(p) {
+  if (!p || p.is_combo || p.is_service) return false;
+  if (p.product_categories && isNonSaleCatObj(p.product_categories)) return true;
+  if (p.sells_regularly === false) return true;
+  return false;
+}
+
+// Orden predeterminado de categorías: Producto terminado, Materia prima, Sub producto, luego personalizadas A-Z
+function sortProductCategories(cats) {
+  const rank = (name) => {
+    const n = String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    if (/^productos?\s*terminados?$/.test(n)) return 1;
+    if (/^materias?\s*primas?$/.test(n)) return 2;
+    if (/^sub[\s-]*productos?$/.test(n)) return 3;
+    return 10;
+  };
+  return [...(cats || [])].sort((a, b) => {
+    const ra = rank(a?.name), rb = rank(b?.name);
+    if (ra !== rb) return ra - rb;
+    return String(a?.name || '').localeCompare(String(b?.name || ''), 'es');
+  });
+}
+
 // Evalúa fecha de vencimiento opcional (devuelve null si el producto no maneja vencimiento)
 function expiryBadge(isoDate, compact = false) {
   if (!isoDate) return null;
@@ -374,14 +406,15 @@ function compressImage(file, max = 800) {
 }
 
 async function viewProductos2() {
-  const [prods, stockRows, cats, units, taxes, set] = await Promise.all([
-    q(db.from('products').select('*, product_categories(name), taxes(name)').eq('active', true).order('name')),
+  const [prods, stockRows, catsRaw, units, taxes, set] = await Promise.all([
+    q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
-    q(db.from('product_categories').select('id,name').eq('active', true).order('name')),
+    q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('units').select('symbol,name').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
     q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
   ]);
+  const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const regProds = prods.filter(p => !p.is_combo);
   const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap};
@@ -396,14 +429,18 @@ async function viewProductos2() {
     const t = PR2.q.toLowerCase();
     $('#prList').innerHTML = regProds.filter(p => !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).map(p => {
       const c = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0), pr = Number(p.sale_price_usd || 0);
+      const isRaw = isRawMaterialProd(p);
       const mg = pr > 0 && c > 0 ? Math.round((pr - c) / pr * 100) : null;
       const pkBr = (!p.is_service && p.track_inventory !== false) ? packBreakdown(stMap[p.id] || 0, p.units_per_pack, p.pack_name, p.unit) : '';
       const stTxt = p.is_service ? 'Servicio' : p.track_inventory === false ? 'Sin inv.' : `Stock: ${qty(stMap[p.id] || 0)} ${esc(p.unit)}${pkBr ? ' (' + pkBr + ')' : ''}`;
       const eb = expiryBadge(p.expiry_date, true);
+      const priceLine = (isRaw && pr <= 0)
+        ? `Costo: <b>${fmtCur(c, 4)}</b>${S.bimoneda !== false && S.rate && c > 0 ? ' (' + fmt(c * S.rate) + ' Bs)' : ''} | <span class="mut">Insumo / uso en producción</span>`
+        : `Precio: <b>${fmtCur(pr)}</b>${S.bimoneda !== false && S.rate ? ' (' + fmt(pr * S.rate) + ' Bs)' : ''}${c > 0 ? ' | Costo ' + fmt(c) : ''}${mg !== null ? ` | <span class="${mg < 0 ? 'bad' : 'in'}">${mg}% margen</span>` : ''}`;
       return `<button class="item" data-id="${p.id}">
       <span class="row0">${D.photos && p.image_url ? `<img class="thumb" src="${esc(p.image_url)}" alt="">` : ''}<span><b>${esc(p.name)}</b>
       <small>${esc(p.sku || 'Sin código')} | ${esc(p.product_categories?.name || 'Sin categoría')} | ${stTxt}${eb ? ` | <span class="${eb.cls}">${esc(eb.text)}</span>` : ''}</small>
-      <small>Precio: <b>${fmtCur(pr)}</b>${S.bimoneda !== false && S.rate ? ' (' + fmt(pr * S.rate) + ' Bs)' : ''}${c > 0 ? ' | Costo ' + fmt(c) : ''}${mg !== null ? ` | <span class="${mg < 0 ? 'bad' : 'in'}">${mg}% margen</span>` : ''}</small></span></span>
+      <small>${priceLine}</small></span></span>
       <span class="mut">&rsaquo;</span></button>`;
     }).join('') || '<p class="mut">No hay productos. Pulsa + para crear el primero.</p>';
   };
@@ -464,19 +501,27 @@ function wireInlineCategoryCreator({btn, box, nameInp, regChk, saveBtn, cancelBt
     const created = await q(
       db.from('product_categories')
         .insert({name: raw, sells_regularly: regChk ? !!regChk.checked : true, active: true})
-        .select('id,name')
+        .select('id,name,sells_regularly')
         .single()
     );
     catsArr.push(created);
-    catsArr.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
-    selectEl.innerHTML = `<option value="">Sin categoría</option>` + catsArr.map(c =>
+    const sorted = sortProductCategories(catsArr);
+    catsArr.length = 0;
+    sorted.forEach(x => catsArr.push(x));
+    selectEl.innerHTML = catsArr.map(c =>
       `<option value="${c.id}" ${String(c.id) === String(created.id) ? 'selected' : ''}>${esc(c.name)}</option>`
-    ).join('');
+    ).join('') + `<option value="">Sin categoría</option>`;
     selectEl.value = String(created.id);
+    selectEl.dispatchEvent(new Event('change', {bubbles: true}));
     close();
     toast(`Categoría "${created.name}" creada`);
   });
   saveBtn.onclick = doSave;
+  if (regChk) {
+    nameInp.addEventListener('input', () => {
+      if (isNonSaleCatObj({name: nameInp.value})) regChk.checked = false;
+    });
+  }
   nameInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); doSave(); }
     if (e.key === 'Escape') { e.preventDefault(); close(); }
@@ -488,6 +533,10 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
   const src = p || copyFrom;
   const isCopy = !p && !!copyFrom;
   const v = (k, d = '') => src ? (src[k] ?? d) : d;
+  const sortedCats = sortProductCategories(cats);
+  const defCatId = !src
+    ? (sortedCats.find(c => /^productos?\s*terminados?$/i.test(String(c.name || '').trim()))?.id ?? '')
+    : (v('category_id') ?? '');
   const initSku = isCopy ? '' : v('sku', preSku);
   const initName = isCopy ? (copyFrom.name + ' (copia)') : v('name');
   const initCost = isCopy ? (Number(copyFrom.manual_cost_usd) || Number(copyFrom.auto_cost_usd) || Number(copyFrom.avg_cost_usd) || 0) : v('manual_cost_usd', 0);
@@ -497,13 +546,13 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
     <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(initSku)}" placeholder="Escanea, escribe o genera"><button type="button" class="btn ghost" id="pfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="pfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
     <label>Nombre<input name="pname" value="${esc(initName)}" required></label>
     <div class="row0" style="align-items:flex-end;gap:.45rem">
-      <label style="flex:1;margin:0">Categoría<select name="category_id"><option value="">Sin categoría</option>${opt(cats, v('category_id'), 'id', c => c.name)}</select></label>
+      <label style="flex:1;margin:0">Categoría<select name="category_id">${opt(sortedCats, defCatId, 'id', c => c.name)}<option value="" ${String(defCatId) === '' ? 'selected' : ''}>Sin categoría</option></select></label>
       <button type="button" class="btn ghost" id="pfNewCat" title="Crear nueva categoría" aria-label="Crear nueva categoría" style="min-width:46px;padding:.55rem .75rem">+</button>
     </div>
     <div id="pfCatBox" class="cat-inline stack hidden">
       <b style="font-size:.88rem">Nueva categoría de producto</b>
       <input id="pfCatName" type="text" placeholder="Ej: Bebidas, Limpieza, Postres..." autocomplete="off">
-      <label class="chk" style="margin:0"><input type="checkbox" id="pfCatReg" checked> Se vende con frecuencia</label>
+      <label class="chk" style="margin:0"><input type="checkbox" id="pfCatReg" checked> Se vende al público (desmarca si es materia prima / insumo)</label>
       <div class="row" style="margin:0">
         <button type="button" class="btn" id="pfCatSave" style="min-height:40px;font-size:.9rem">Crear categoría</button>
         <button type="button" class="btn ghost" id="pfCatCancel" style="min-height:40px;font-size:.9rem">Cancelar</button>
@@ -563,16 +612,22 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
   const mg = () => {
     const c = p && p.auto_cost_usd != null ? +p.auto_cost_usd : (+el.cost.value || 0);
     const pr = +el.price.value || 0;
+    const selCat = cats.find(x => String(x.id) === String(el.category_id.value));
+    const nonSale = isNonSaleCatObj(selCat);
     const minM = Number(S.rules?.min_margin_percent || 0);
     const sug = (minM > 0 && minM < 95 && c > 0) ? Math.ceil((c / (1 - minM / 100)) * 100) / 100 : 0;
     const curM = pr > 0 ? ((pr - c) / pr * 100) : 0;
     const parts = [];
-    if (pr > 0) {
-      const low = minM > 0 && curM < minM - 0.1;
-      parts.push(`<span class="${low ? 'warn' : ''}">Margen: <b>${fmt(curM, 0)}%</b> (ganancia de ${fmtCur(pr - c)}/u)${low ? ` · por debajo del objetivo (${qty(minM)}%)` : ''}</span>`);
-    }
-    if (sug > 0) {
-      parts.push(`Precio sugerido para ${qty(minM)}%: <b>${fmtCur(sug)}</b> <button type="button" class="lnk" id="pApplySug" style="padding:0 .3rem">Aplicar</button>`);
+    if (nonSale && pr <= 0) {
+      parts.push('<span class="mut">Categoría de insumo / producción: puedes dejar el precio de venta en 0 y no generará alertas de "precio menor al costo".</span>');
+    } else {
+      if (pr > 0) {
+        const low = !nonSale && minM > 0 && curM < minM - 0.1;
+        parts.push(`<span class="${low ? 'warn' : ''}">Margen: <b>${fmt(curM, 0)}%</b> (ganancia de ${fmtCur(pr - c)}/u)${low ? ` · por debajo del objetivo (${qty(minM)}%)` : ''}</span>`);
+      }
+      if (!nonSale && sug > 0) {
+        parts.push(`Precio sugerido para ${qty(minM)}%: <b>${fmtCur(sug)}</b> <button type="button" class="lnk" id="pApplySug" style="padding:0 .3rem">Aplicar</button>`);
+      }
     }
     $('#pMargin').innerHTML = parts.join('<br>');
     if ($('#pApplySug')) $('#pApplySug').onclick = () => { el.price.value = sug.toFixed(2); mg(); };
@@ -623,7 +678,7 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
   el.has_expiry.onchange = syncExpUI;
   if (el.has_pack) el.has_pack.onchange = syncPackUI;
   syncInvFlags();
-  f.addEventListener('input', mg); mg();
+  f.addEventListener('input', mg); f.addEventListener('change', mg); mg();
   f.onsubmit = (e) => {
     e.preventDefault();
     run(async () => {
@@ -695,13 +750,14 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
 const CMB = {q: ''};
 
 async function viewCombos() {
-  const [prods, stockRows, cats, taxes, set] = await Promise.all([
-    q(db.from('products').select('*, product_categories(name), taxes(name)').eq('active', true).order('name')),
+  const [prods, stockRows, catsRaw, taxes, set] = await Promise.all([
+    q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
-    q(db.from('product_categories').select('id,name').eq('active', true).order('name')),
+    q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
     q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
   ]);
+  const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const allProds = prods.filter(p => !p.is_combo);
   const prodMap = Object.fromEntries(allProds.map(p => [p.id, p]));
@@ -786,7 +842,7 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
     <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(isCopy ? '' : v('sku', preSku))}" placeholder="Opcional: escanea o genera"><button type="button" class="btn ghost" id="cbfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="cbfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
     <label>Nombre del combo<input name="cname" value="${esc(isCopy ? (copyFrom.name + ' (copia)') : v('name'))}" placeholder="Ej: Combo Desayuno Familiar" required></label>
     <div class="row0" style="align-items:flex-end;gap:.45rem">
-      <label style="flex:1;margin:0">Categoría<select name="category_id"><option value="">Sin categoría</option>${opt(cats, v('category_id'), 'id', c => c.name)}</select></label>
+      <label style="flex:1;margin:0">Categoría<select name="category_id">${opt(sortProductCategories(cats), v('category_id'), 'id', c => c.name)}<option value="" ${!v('category_id') ? 'selected' : ''}>Sin categoría</option></select></label>
       <button type="button" class="btn ghost" id="cbfNewCat" title="Crear nueva categoría" aria-label="Crear nueva categoría" style="min-width:46px;padding:.55rem .75rem">+</button>
     </div>
     <div id="cbfCatBox" class="cat-inline stack hidden">
@@ -981,18 +1037,24 @@ function roundPriceRule(val, mode) {
 }
 
 async function viewPreciosMasivo() {
-  const [prods, cats] = await Promise.all([
-    db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,is_combo,combo_items,track_inventory,product_categories(name)').eq('active', true).order('name')
+  const [prods, catsRaw] = await Promise.all([
+    db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,is_combo,combo_items,track_inventory,product_categories(name,sells_regularly)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,product_categories(name)').eq('active', true).order('name')) : r.data),
-    q(db.from('product_categories').select('id,name').eq('active', true).order('name'))
+    q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name'))
   ]);
+  const cats = sortProductCategories(catsRaw);
 
   const targetMin = Number(S.rules?.min_margin_percent || 0) || 30;
   if (PM.margin === '') PM.margin = String(targetMin);
 
-  // Excluir insumos sin inventario con precio 0 a menos que ya tengan precio de venta (combos siempre incluidos)
+  // Excluir insumos/materia prima/subproductos sin precio de venta (combos siempre incluidos)
   const pmAll = Object.fromEntries(prods.map(p => [p.id, p]));
-  const listAll = prods.filter(p => p.is_combo || !(p.track_inventory === false && !(Number(p.sale_price_usd) > 0)));
+  const listAll = prods.filter(p => {
+    if (p.is_combo) return true;
+    const hasPrice = Number(p.sale_price_usd) > 0;
+    if (!hasPrice && (p.track_inventory === false || isRawMaterialProd(p))) return false;
+    return true;
+  });
   const costOfP = (p) => p.is_combo ? comboCost(p, pmAll) : Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
   const curMarginOf = (p) => {
     const pr = Number(p.sale_price_usd || 0), c = costOfP(p);

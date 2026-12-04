@@ -390,7 +390,7 @@ async function alertasHtml() {
   const loansOn = typeof hasMod === 'function' && hasMod('loans');
   const [venc, prods, stockRaw, rate, accs, enp, recs, ords, actLoans] = await Promise.all([
     q(db.from('ventas_resumen').select('id').eq('status', 'pendiente').lt('due_date', hoy)),
-    db.from('products').select('id,sale_price_usd,avg_cost_usd,track_inventory,is_combo,expiry_date').eq('active', true).eq('is_service', false).then(r => r.error ? q(db.from('products').select('id,sale_price_usd,avg_cost_usd').eq('active', true).eq('is_service', false)) : r.data),
+    db.from('products').select('id,category_id,sale_price_usd,avg_cost_usd,track_inventory,is_combo,expiry_date,product_categories(name,sells_regularly)').eq('active', true).eq('is_service', false).then(r => r.error ? q(db.from('products').select('id,sale_price_usd,avg_cost_usd').eq('active', true).eq('is_service', false)) : r.data),
     q(db.from('stock_actual').select('product_id,bajo_minimo')),
     q(db.from('exchange_rates').select('rate_date').eq('currency', 'USD').order('rate_date', {ascending: false}).limit(1)),
     q(db.from('cuentas_saldo').select('name,balance').eq('active', true)),
@@ -402,8 +402,11 @@ async function alertasHtml() {
   const untrSet = new Set(prods.filter(p => p.track_inventory === false || p.is_combo).map(p => Number(p.id)));
   const stock = stockRaw.filter(x => !untrSet.has(Number(x.product_id)));
   const trackedProds = prods.filter(p => p.track_inventory !== false && !p.is_combo);
+  const isNonSale = (p) => (typeof isRawMaterialProd === 'function')
+    ? isRawMaterialProd(p)
+    : (p.product_categories?.sells_regularly === false || /^(materias?\s*primas?|sub[\s-]*productos?|insumos?|envases?|empaques?)/i.test(String(p.product_categories?.name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')));
   const A = [], bajos = stock.filter(x => x.bajo_minimo).length, sc = trackedProds.filter(p => !+p.avg_cost_usd).length;
-  const ng = trackedProds.filter(p => +p.avg_cost_usd > 0 && +p.sale_price_usd < +p.avg_cost_usd).length, neg = accs.filter(a => +a.balance < 0);
+  const ng = trackedProds.filter(p => !isNonSale(p) && +p.avg_cost_usd > 0 && +p.sale_price_usd < +p.avg_cost_usd).length, neg = accs.filter(a => +a.balance < 0);
   const expProds = trackedProds.filter(p => !!p.expiry_date);
   let expiredCnt = 0, soonExpCnt = 0;
   if (expProds.length && typeof expiryBadge === 'function') {
@@ -427,8 +430,8 @@ async function alertasHtml() {
   if (expiredCnt) A.push(['inventario', `${expiredCnt} ${expiredCnt === 1 ? 'producto vencido' : 'productos vencidos'} en inventario`, '', "SUB.inv='stock';INV.exp=true"]);
   if (soonExpCnt) A.push(['inventario', `${soonExpCnt} ${soonExpCnt === 1 ? 'producto próximo' : 'productos próximos'} a vencer (≤15 días)`, '', "SUB.inv='stock';INV.exp=true"]);
   if (bajos) A.push(['inventario', `${bajos} ${bajos === 1 ? 'producto' : 'productos'} por reponer`, '', "SUB.inv='stock';INV.low=true"]);
-  if (sc) A.push(['inventario', `${sc} ${sc === 1 ? 'producto sin costo' : 'productos sin costo'}: la utilidad saldrá incompleta`]);
-  if (ng) A.push(['inventario', `${ng} ${ng === 1 ? 'producto' : 'productos'} con precio menor al costo`]);
+  if (sc) A.push(['inventario', `${sc} ${sc === 1 ? 'producto sin costo' : 'productos sin costo'}: la utilidad saldrá incompleta`, '', "SUB.inv='productos'"]);
+  if (ng) A.push(['inventario', `${ng} ${ng === 1 ? 'producto' : 'productos'} con precio menor al costo`, '', "SUB.inv='precios';PM.flt='loss'"]);
   if (S.bimoneda !== false && (!rate[0] || rate[0].rate_date < hoy)) A.push(['configuracion', 'La tasa de cambio no se ha actualizado hoy', 'tasa']);
   if (neg.length) A.push(['finanzas', 'Saldo negativo en: ' + neg.map(a => a.name).join(', ')]);
   if (enp.length) A.push(['produccion', `${enp.length} ${enp.length === 1 ? 'orden de producción en proceso' : 'órdenes de producción en proceso'}`]);

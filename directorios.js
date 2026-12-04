@@ -15,7 +15,7 @@ const DIRS = {
     {k: 'full_name', l: 'Nombre', req: 1}, {k: 'role', l: 'Rol', type: 'select', opts: ROLES}, {k: 'active', l: 'Usuario activo', type: 'check'}],
     title: r => r.full_name || 'Sin nombre', sub: r => ROLES[r.role] + (r.active ? '' : ' | inactivo')},
   categorias: {label: 'Categorías de producto', desc: 'Clasificación del inventario y control de rotación', table: 'product_categories', order: 'name', fields: [
-    {k: 'name', l: 'Nombre', req: 1}, {k: 'sells_regularly', l: 'Se vende con frecuencia (si no, no cuenta en "sin vender en 30 días")', type: 'check', def: true}],
+    {k: 'name', l: 'Nombre', req: 1}, {k: 'sells_regularly', l: 'Se vende al público (si lo desmarcas, es insumo/materia prima y no genera alertas de "precio menor al costo" ni "sin vender en 30 días")', type: 'check', def: true}],
     title: r => r.name, sub: r => r.sells_regularly === false ? 'Insumo / no venta regular' : 'Venta regular'},
   unidades: {label: 'Unidades de medida', desc: 'Unidades, peso y volumen (und, kg, L, g, ml)', table: 'units', order: 'name', fields: [
     {k: 'name', l: 'Nombre', req: 1}, {k: 'symbol', l: 'Símbolo (kg, L, und)', req: 1},

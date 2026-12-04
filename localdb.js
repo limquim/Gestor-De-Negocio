@@ -136,6 +136,32 @@ const LDB = {
         const maxId = (this.mem[t] || []).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
         if (maxId > (this.seqs[t] || 0)) this.seqs[t] = maxId;
       }
+      // Migración única y no destructiva: asegurar categorías predeterminadas (Producto terminado, Materia prima, Sub producto)
+      if ((this.mem.settings || []).length > 0 && !this.meta.defaultCatsV48) {
+        const cats = this.mem.product_categories || (this.mem.product_categories = []);
+        const normC = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        let changedCats = false;
+        const defaults = [
+          {name: 'Producto terminado', rx: /^productos?\s*terminados?$/, sells: true},
+          {name: 'Materia prima', rx: /^materias?\s*primas?$/, sells: false},
+          {name: 'Sub producto', rx: /^sub[\s-]*productos?$/, sells: false}
+        ];
+        defaults.forEach(def => {
+          const hit = cats.find(c => c.active !== false && def.rx.test(normC(c.name)));
+          if (!hit) {
+            cats.push({id: this.nextId('product_categories'), name: def.name, sells_regularly: def.sells, active: true});
+            changedCats = true;
+          } else if (!def.sells && hit.sells_regularly !== false) {
+            hit.sells_regularly = false;
+            changedCats = true;
+          }
+        });
+        this.meta.defaultCatsV48 = true;
+        if (changedCats) {
+          await this.idbPut('tables', cats, 'product_categories');
+          await this.idbPut('kv', this.seqs, 'seqs');
+        }
+      }
       await this.idbPut('kv', this.meta, 'meta');
     })();
     return this.readyPromise;
@@ -312,19 +338,17 @@ const LDB = {
 
     this.mem.product_categories = opts.profile === 'servicios'
       ? [
-          {id: 1, name: 'Servicios principales', sells_regularly: true, active: true},
-          {id: 2, name: 'Adicionales', sells_regularly: true, active: true}
+          {id: 1, name: 'Producto terminado', sells_regularly: true, active: true},
+          {id: 2, name: 'Materia prima', sells_regularly: false, active: true},
+          {id: 3, name: 'Sub producto', sells_regularly: false, active: true},
+          {id: 4, name: 'Servicios', sells_regularly: true, active: true}
         ]
-      : opts.profile === 'fabricante'
-        ? [
-            {id: 1, name: 'Productos terminados', sells_regularly: true, active: true},
-            {id: 2, name: 'Materia prima', sells_regularly: false, active: true},
-            {id: 3, name: 'Envases y empaques', sells_regularly: false, active: true}
-          ]
-        : [
-            {id: 1, name: 'General', sells_regularly: true, active: true},
-            {id: 2, name: 'Destacados', sells_regularly: true, active: true}
-          ];
+      : [
+          {id: 1, name: 'Producto terminado', sells_regularly: true, active: true},
+          {id: 2, name: 'Materia prima', sells_regularly: false, active: true},
+          {id: 3, name: 'Sub producto', sells_regularly: false, active: true}
+        ];
+    this.meta.defaultCatsV48 = true;
 
     this.mem.price_lists = [
       {id: 1, name: 'Mayorista', adjust_percent: -10, active: true}
