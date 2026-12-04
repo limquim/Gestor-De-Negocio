@@ -283,6 +283,7 @@ async function viewInventario2() {
           : (Number(p.avg_cost_usd) || 0);
         const packTag = usePack ? `${qty(rawN)} ${packPlural(p.pack_name || 'bulto', rawN)} × ${qty(upk)}` : '';
         const userNote = f.get('notes').trim();
+        const beforeCosts = (kind === 'in' && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
         await q(db.from('inventory_movements').insert({
           product_id: pid,
           movement_type: kind === 'merma' ? 'merma' : 'ajuste',
@@ -291,6 +292,9 @@ async function viewInventario2() {
           notes: [userNote || (kind === 'count' ? 'Conteo físico' : ''), packTag].filter(Boolean).join(' · ') || null
         }));
         toast(kind === 'count' ? 'Conteo aplicado: ajuste de ' + qty(delta) : 'Movimiento registrado'); render();
+        if (beforeCosts && typeof checkPurchaseCostImpact === 'function') {
+          await checkPurchaseCostImpact(beforeCosts, [pid], {title: 'Ingreso en inventario'});
+        }
       });
     };
   }

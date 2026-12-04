@@ -282,6 +282,8 @@ async function viewCompra() {
     const t = totals();
     if (t.paid > t.tot + 0.01) throw new Error('El pago supera el total de la compra. Ajusta los montos en la sección Pagos.');
     const cleanPays = CV.pays.filter(x => +x.amount > 0).map(p => ({account_id: +p.acc, method: p.method, amount: +p.amount, reference: p.ref || null}));
+    const touchedIds = CV.cart.map(c => Number(c.pid)).filter(Boolean);
+    const beforeCosts = touchedIds.length ? await snapshotProductCosts() : null;
 
     if (editing) {
       const paysChanged = JSON.stringify(CV.pays) !== origPaysSnap;
@@ -311,6 +313,7 @@ async function viewCompra() {
       toast('Compra #' + editedId + ' modificada. Stock, costos y saldos actualizados.');
       SUB.com = 'historial';
       render();
+      if (beforeCosts) await checkPurchaseCostImpact(beforeCosts, touchedIds, {title: 'Compra #' + editedId});
       return;
     }
 
@@ -322,6 +325,341 @@ async function viewCompra() {
     if ($('#cDue').value) await q(db.from('purchases').update({due_date: $('#cDue').value}).eq('id', id));
     if (perr) toast('Compra #' + id + ' registrada, pero un pago falló: ' + perr + '. Revísalo en el historial.', true);
     else toast('Compra #' + id + ' registrada' + (t.bal > 0.01 ? ' (queda por pagar)' : ' y pagada') + '. Stock y costos actualizados.');
+    render();
+    if (beforeCosts) await checkPurchaseCostImpact(beforeCosts, touchedIds, {title: 'Compra #' + id});
+  });
+}
+
+
+// ---------- Aviso automático de impacto de costos (Reventa, Fórmulas y Combos) ----------
+async function snapshotProductCosts() {
+  try {
+    const prods = await q(db.from('products').select('id,avg_cost_usd,auto_cost_usd,manual_cost_usd').eq('active', true));
+    const map = {};
+    (prods || []).forEach(p => {
+      map[Number(p.id)] = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
+    });
+    return map;
+  } catch (e) {
+    return {};
+  }
+}
+
+function roundImpactPrice(val, mode) {
+  if (typeof roundPriceRule === 'function') return roundPriceRule(val, mode);
+  const n = Math.max(0, Number(val) || 0);
+  if (mode === '0.5') return Math.ceil(n * 2 - 1e-9) / 2;
+  if (mode === '1') return Math.ceil(n - 1e-9);
+  return Math.round(n * 100) / 100;
+}
+
+async function checkPurchaseCostImpact(beforeCostMap, touchedPids, opts = {}) {
+  try {
+    // Respetar permisos en Modo Empleado (no mostrar costos/márgenes si no tiene inventario completo)
+    if (S.role === 'vendedor' && typeof staffCan === 'function' && !staffCan('inventario_full')) return false;
+    const pidSet = new Set((touchedPids || []).map(Number).filter(Boolean));
+    if (!pidSet.size || !beforeCostMap) return false;
+
+    const [prods, recipes] = await Promise.all([
+      q(db.from('products').select('id,name,sku,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,is_combo,combo_items,units_per_pack,pack_name,pack_price_usd').eq('active', true)),
+      db.from('recipes').select('id,product_id,name,yield_qty,recipe_items(product_id,quantity)').eq('active', true).then(r => r.error ? [] : (r.data || []))
+    ]);
+
+    const effCost = (p) => Number(p?.auto_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
+    const prodMap = Object.fromEntries((prods || []).map(p => [Number(p.id), p]));
+    const afterCostMap = {};
+    (prods || []).forEach(p => { afterCostMap[Number(p.id)] = effCost(p); });
+
+    // Detectar qué productos/insumos comprados realmente subieron de costo
+    const risenInputs = new Map(); // pid -> {name, oldC, newC, pct}
+    for (const pid of pidSet) {
+      const p = prodMap[pid];
+      if (!p || p.is_service || p.is_combo) continue;
+      const oldC = Number(beforeCostMap[pid] ?? 0);
+      const newC = Number(afterCostMap[pid] ?? 0);
+      if (newC > oldC + 0.0005) {
+        const pct = oldC > 0.0001 ? ((newC - oldC) / oldC) * 100 : 100;
+        risenInputs.set(pid, {id: pid, name: p.name, oldC, newC, pct});
+      }
+    }
+    if (!risenInputs.size) return false;
+
+    const targetRule = Number(S.rules?.min_margin_percent || 0);
+    const impactedMap = new Map(); // product_id -> entry
+    const formulaCostOverride = new Map(); // product_id -> {oldC, newC}
+
+    const pushImpact = (p, oldC, newC, kind, reason) => {
+      if (!p || p.is_service) return;
+      const curPrice = Number(p.sale_price_usd || 0);
+      if (!(curPrice > 0)) return;
+      if (!(newC > oldC + 0.0005)) return;
+
+      const oldM = (oldC > 0 && curPrice > 0) ? ((curPrice - oldC) / curPrice * 100) : null;
+      const newM = (curPrice - newC) / curPrice * 100;
+      const costPct = oldC > 0.0001 ? ((newC - oldC) / oldC * 100) : 100;
+      const loss = newC >= curPrice - 0.001;
+      const belowTarget = targetRule > 0 && newM < targetRule - 0.1;
+      const marginDrop = oldM != null ? (oldM - newM) : 0;
+      const alertLevel = loss ? 'loss' : (belowTarget || (targetRule === 0 && marginDrop >= 3)) ? 'low' : 'info';
+
+      const prev = impactedMap.get(Number(p.id));
+      if (!prev || newC > prev.newC) {
+        impactedMap.set(Number(p.id), {
+          id: Number(p.id),
+          name: p.name,
+          unit: p.unit || 'und',
+          curPrice,
+          oldC,
+          newC,
+          costPct,
+          oldM,
+          newM,
+          kind,
+          reason,
+          alertLevel,
+          hasPackPrice: typeof hasMod === 'function' && hasMod('packs') && Number(p.units_per_pack) > 1 && Number(p.pack_price_usd) > 0,
+          packName: p.pack_name || 'bulto'
+        });
+      }
+    };
+
+    // 1. Productos de reventa comprados directamente
+    for (const [pid, info] of risenInputs.entries()) {
+      const p = prodMap[pid];
+      pushImpact(p, info.oldC, info.newC, 'reventa', 'Subió su costo en esta compra');
+    }
+
+    // 2. Productos terminados fabricados con fórmulas que usan algún insumo que subió
+    for (const r of (recipes || [])) {
+      const items = Array.isArray(r.recipe_items) ? r.recipe_items : [];
+      const drivers = items.filter(ri => risenInputs.has(Number(ri.product_id)));
+      if (!drivers.length) continue;
+      const yld = Number(r.yield_qty || 1) > 0 ? Number(r.yield_qty) : 1;
+      let oldTot = 0, newTot = 0;
+      items.forEach(ri => {
+        const mid = Number(ri.product_id);
+        const qn = Number(ri.quantity || 0);
+        const cOld = beforeCostMap[mid] !== undefined ? Number(beforeCostMap[mid]) : Number(afterCostMap[mid] || 0);
+        const cNew = Number(afterCostMap[mid] || 0);
+        oldTot += qn * cOld;
+        newTot += qn * cNew;
+      });
+      const oldU = oldTot / yld;
+      const newU = newTot / yld;
+      if (newU > oldU + 0.0005) {
+        const fp = prodMap[Number(r.product_id)];
+        const dNames = [...new Set(drivers.map(ri => risenInputs.get(Number(ri.product_id))?.name).filter(Boolean))];
+        const reason = `Fórmula "${r.name}" · subió: ${dNames.slice(0, 3).join(', ')}${dNames.length > 3 ? '…' : ''}`;
+        formulaCostOverride.set(Number(r.product_id), {oldC: oldU, newC: newU, name: fp?.name || r.name});
+        pushImpact(fp, oldU, newU, 'formula', reason);
+      }
+    }
+
+    // 3. Combos que incluyen algún producto/producto terminado afectado
+    for (const p of (prods || [])) {
+      if (!p.is_combo || !Array.isArray(p.combo_items) || !p.combo_items.length) continue;
+      const hitComps = p.combo_items.filter(ci => risenInputs.has(Number(ci.product_id)) || formulaCostOverride.has(Number(ci.product_id)));
+      if (!hitComps.length) continue;
+      let oldTot = 0, newTot = 0;
+      p.combo_items.forEach(ci => {
+        const cid = Number(ci.product_id);
+        const qn = Number(ci.quantity || 0);
+        const fOv = formulaCostOverride.get(cid);
+        const cOld = fOv ? fOv.oldC : (beforeCostMap[cid] !== undefined ? Number(beforeCostMap[cid]) : Number(afterCostMap[cid] || 0));
+        const cNew = fOv ? fOv.newC : Number(afterCostMap[cid] || 0);
+        oldTot += qn * cOld;
+        newTot += qn * cNew;
+      });
+      if (newTot > oldTot + 0.0005) {
+        const dNames = [...new Set(hitComps.map(ci => prodMap[Number(ci.product_id)]?.name).filter(Boolean))];
+        pushImpact(p, oldTot, newTot, 'combo', `Combo · subió: ${dNames.slice(0, 3).join(', ')}${dNames.length > 3 ? '…' : ''}`);
+      }
+    }
+
+    const impacted = [...impactedMap.values()].sort((a, b) => {
+      const rank = {loss: 0, low: 1, info: 2};
+      return (rank[a.alertLevel] - rank[b.alertLevel]) || (a.newM - b.newM);
+    });
+    if (!impacted.length) return false;
+
+    // Mostrar automáticamente solo si hay impacto real (pérdida, bajo margen, o alza >= 2% y >= $0.005)
+    const relevant = impacted.some(x => x.alertLevel !== 'info' || ((x.newC - x.oldC) >= 0.005 && x.costPct >= 2));
+    if (!relevant) return false;
+
+    showCostImpactSheet({
+      title: opts.title || 'Compra registrada',
+      risenInputs: [...risenInputs.values()],
+      impacted,
+      targetRule
+    });
+    return true;
+  } catch (e) {
+    console.error('Cost impact check error:', e);
+    return false;
+  }
+}
+
+function showCostImpactSheet({title, risenInputs, impacted, targetRule}) {
+  const defaultGoal = targetRule > 0 ? targetRule : 30;
+  let mode = targetRule > 0 ? 'target' : 'keep'; // 'target' | 'keep'
+  let roundMode = 'none';                        // 'none' | '0.5' | '1'
+  const state = {}; // id -> {checked, price, manual}
+
+  const calcSugPrice = (it) => {
+    let mg = defaultGoal;
+    if (mode === 'keep') {
+      mg = (it.oldM != null && it.oldM > 5 && it.oldM < 92) ? it.oldM : defaultGoal;
+    } else {
+      mg = Math.min(92, Math.max(1, defaultGoal));
+    }
+    const raw = it.newC / (1 - mg / 100);
+    const rounded = roundImpactPrice(raw, roundMode);
+    // Nunca sugerir bajar el precio cuando el costo subió
+    return Math.max(it.curPrice, rounded);
+  };
+
+  const resetSuggestions = () => {
+    impacted.forEach(it => {
+      const sug = calcSugPrice(it);
+      const shouldCheck = (it.alertLevel === 'loss' || it.alertLevel === 'low') && sug > it.curPrice + 0.004;
+      state[it.id] = {checked: shouldCheck, price: sug, manual: false};
+    });
+  };
+  resetSuggestions();
+
+  const lossCnt = impacted.filter(x => x.alertLevel === 'loss').length;
+  const lowCnt = impacted.filter(x => x.alertLevel === 'low').length;
+  const risenNames = risenInputs.slice(0, 4).map(x => `${x.name} (+${fmt(x.pct, 0)}%)`).join(', ') + (risenInputs.length > 4 ? ` y ${risenInputs.length - 4} más` : '');
+
+  openSheet('Impacto de costos en tus precios', `
+    <div class="stack">
+      <div class="card" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid ${lossCnt ? 'var(--bad)' : 'var(--tag)'}">
+        <b>${esc(title)} · Subieron costos de compra</b>
+        <small class="mut" style="display:block;margin-top:.15rem">Alzas detectadas: ${esc(risenNames)}</small>
+        <small style="display:block;margin-top:.25rem">
+          ${lossCnt ? `<span class="bad"><b>${lossCnt}</b> con precio menor al costo</span>` : ''}
+          ${lossCnt && lowCnt ? ' · ' : ''}
+          ${lowCnt ? `<span class="warn"><b>${lowCnt}</b> por debajo del margen objetivo</span>` : ''}
+          ${!lossCnt && !lowCnt ? `<span><b>${impacted.length}</b> ${impacted.length === 1 ? 'producto afectado' : 'productos afectados'} por el aumento</span>` : ''}
+        </small>
+      </div>
+
+      <div class="grid">
+        <label style="margin:0">Criterio de precio sugerido
+          <select id="ciMode">
+            <option value="target" ${mode === 'target' ? 'selected' : ''}>Margen objetivo (${qty(defaultGoal)}%)</option>
+            <option value="keep" ${mode === 'keep' ? 'selected' : ''}>Conservar el margen que tenía cada uno</option>
+          </select>
+        </label>
+        <label style="margin:0">Redondeo (${esc(curLabel())})
+          <select id="ciRound">
+            <option value="none">Exacto (2 decimales)</option>
+            <option value="0.5">Al 0,50 arriba</option>
+            <option value="1">Al entero arriba</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="title-row">
+        <small class="mut">Marca los precios que deseas actualizar ahora:</small>
+        <div class="row0" style="gap:.5rem">
+          <button type="button" class="lnk" id="ciAll" style="font-size:.82rem;padding:0">Marcar todos</button>
+          <button type="button" class="lnk" id="ciNone" style="font-size:.82rem;padding:0">Ninguno</button>
+        </div>
+      </div>
+
+      <div class="list" id="ciList"></div>
+
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="ciApply" data-nodelay="1">Actualizar precios</button>
+        <button type="button" class="btn ghost" id="ciSkip" data-nodelay="1">Mantener precios actuales</button>
+      </div>
+    </div>`);
+
+  const kindLabel = {reventa: 'Reventa', formula: 'Fórmula', combo: 'Combo'};
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+
+  const paintBtn = () => {
+    const selCount = impacted.filter(it => state[it.id]?.checked && Math.abs(Number(state[it.id].price || 0) - it.curPrice) >= 0.005).length;
+    $('#ciApply').textContent = selCount ? `Actualizar ${selCount} ${selCount === 1 ? 'precio' : 'precios'}` : 'Actualizar seleccionados (0)';
+  };
+
+  const drawList = () => {
+    $('#ciList').innerHTML = impacted.map(it => {
+      const st = state[it.id];
+      const newP = Number(st.price || 0);
+      const nextM = newP > 0 ? ((newP - it.newC) / newP * 100) : 0;
+      const badgeCls = it.alertLevel === 'loss' ? 'out' : it.alertLevel === 'low' ? 'low' : 'prep';
+      const badgeTxt = it.alertLevel === 'loss' ? 'Pierde dinero' : it.alertLevel === 'low' ? 'Bajo margen' : `Costo +${fmt(it.costPct, 0)}%`;
+      const oldMStr = it.oldM != null ? `${fmt(it.oldM, 0)}% → ` : '';
+      return `<div class="loan-item ${it.alertLevel === 'loss' ? 'ord-late' : it.alertLevel === 'low' ? 'ord-today' : ''}" data-ci="${it.id}">
+        <div class="title-row" style="align-items:flex-start;gap:.5rem">
+          <label class="chk" style="flex:1;min-width:160px;align-items:flex-start">
+            <input type="checkbox" data-cichk="${it.id}" ${st.checked ? 'checked' : ''} style="margin-top:.2rem">
+            <span>
+              <b>${esc(it.name)}</b>
+              <small style="display:block;color:var(--mut)">${esc(kindLabel[it.kind] || '')} · ${esc(it.reason)}</small>
+              <small style="display:block">Costo: ${fmtCur(it.oldC, 4)} → <b>${fmtCur(it.newC, 4)}</b> (+${fmt(it.costPct, 0)}%)</small>
+              <small style="display:block">Actual: <b>${fmtCur(it.curPrice)}</b> · Margen: <span class="${it.newM < 0 ? 'bad' : it.alertLevel === 'low' ? 'warn' : 'mut'}">${oldMStr}<b>${fmt(it.newM, 0)}%</b></span></small>
+              ${it.hasPackPrice ? `<small class="mut" style="display:block">Nota: este producto tiene precio propio por ${esc(it.packName)}; revísalo si aplica.</small>` : ''}
+            </span>
+          </label>
+          <span class="badge ${badgeCls}" style="font-size:.7rem;flex:none">${badgeTxt}</span>
+        </div>
+        <div class="loan-item-foot">
+          <small class="ci-preview ${nextM < 0 ? 'bad' : 'in'}" style="flex:1">Nuevo margen: <b>${fmt(nextM, 0)}%</b>${showBs ? ` · ${fmtSec(newP * S.rate)}` : ''}</small>
+          <label style="width:7.6rem;margin:0">Nuevo ${esc(curLabel())}<input data-cipr="${it.id}" type="number" step="0.01" min="0" value="${newP.toFixed(2)}" style="min-height:40px"></label>
+        </div>
+      </div>`;
+    }).join('');
+    paintBtn();
+  };
+  drawList();
+
+  $('#ciMode').onchange = (e) => { mode = e.target.value; resetSuggestions(); drawList(); };
+  $('#ciRound').onchange = (e) => { roundMode = e.target.value; resetSuggestions(); drawList(); };
+  $('#ciAll').onclick = () => { impacted.forEach(it => { state[it.id].checked = true; }); drawList(); };
+  $('#ciNone').onclick = () => { impacted.forEach(it => { state[it.id].checked = false; }); drawList(); };
+  $('#ciSkip').onclick = () => closeSheet();
+
+  $('#ciList').addEventListener('change', (e) => {
+    if (e.target.dataset.cichk) {
+      const id = +e.target.dataset.cichk;
+      state[id].checked = e.target.checked;
+      paintBtn();
+    }
+  });
+  $('#ciList').addEventListener('input', (e) => {
+    if (e.target.dataset.cipr) {
+      const id = +e.target.dataset.cipr;
+      const val = Math.max(0, num(e.target.value) || 0);
+      state[id].price = val;
+      state[id].manual = true;
+      const it = impacted.find(x => x.id === id);
+      if (it && Math.abs(val - it.curPrice) >= 0.005) {
+        state[id].checked = true;
+        const chk = document.querySelector(`[data-cichk="${id}"]`);
+        if (chk) chk.checked = true;
+      }
+      const prevEl = e.target.closest('[data-ci]')?.querySelector('.ci-preview');
+      if (prevEl && it) {
+        const nextM = val > 0 ? ((val - it.newC) / val * 100) : 0;
+        prevEl.className = 'ci-preview ' + (nextM < 0 ? 'bad' : 'in');
+        prevEl.innerHTML = `Nuevo margen: <b>${fmt(nextM, 0)}%</b>${showBs ? ` · ${fmtSec(val * S.rate)}` : ''}`;
+      }
+      paintBtn();
+    }
+  });
+
+  $('#ciApply').onclick = () => run(async () => {
+    const toUpdate = impacted.filter(it => state[it.id]?.checked && Math.abs(Number(state[it.id].price || 0) - it.curPrice) >= 0.005);
+    if (!toUpdate.length) { closeSheet(); toast('Precios mantenidos sin cambios'); return; }
+    for (const it of toUpdate) {
+      const np = Math.round(Math.max(0, Number(state[it.id].price || 0)) * 100) / 100;
+      await q(db.from('products').update({sale_price_usd: np}).eq('id', it.id));
+    }
+    closeSheet();
+    toast(`${toUpdate.length} ${toUpdate.length === 1 ? 'precio actualizado' : 'precios actualizados'} correctamente`);
     render();
   });
 }
