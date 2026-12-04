@@ -98,6 +98,22 @@ async function viewInicio() {
       </div>
     </div>
   </div>` : '';
+  const demoSt = (typeof LDB !== 'undefined' && typeof LDB.getDemoStats === 'function') ? LDB.getDemoStats() : {total: 0};
+  const demoParts = [];
+  if (demoSt.productos) demoParts.push(`${demoSt.productos} prod.`);
+  if (demoSt.formulas) demoParts.push(`${demoSt.formulas} fórmula`);
+  if (demoSt.ventas) demoParts.push(`${demoSt.ventas} ventas`);
+  if (demoSt.compras) demoParts.push(`${demoSt.compras} compra`);
+  if (demoSt.contactos) demoParts.push(`${demoSt.contactos} contactos`);
+  const demoCard = (demoSt.total > 0 && (S.role || 'admin') === 'admin') ? `<div class="card" style="border-left:5px solid var(--tag)">
+    <div class="title-row" style="margin-bottom:.3rem">
+      <b style="font-size:.98rem">Estás probando con datos de ejemplo</b>
+      <span class="badge low">Demo</span>
+    </div>
+    <p class="mut" style="margin:0 0 .7rem;font-size:.86rem">Incluye ${esc(demoParts.join(', ') || 'registros de prueba')}. Cuando quieras empezar con los números reales de tu negocio, borra todos los ejemplos en 1 toque (tus datos reales no se pierden).</p>
+    <button type="button" class="btn ghost" id="pClearDemo" data-nodelay="1" style="min-height:40px;font-size:.9rem">Borrar datos de ejemplo y empezar en limpio</button>
+  </div>` : '';
+
   const showWelcome = set.apertura_completada === false;
   const welcomeCard = showWelcome ? `<div class="card" style="border-left:5px solid var(--pri)">
     <h2>¿Tu negocio ya estaba en marcha?</h2>
@@ -133,6 +149,7 @@ async function viewInicio() {
     <p class="mut" style="margin:0">${esc(set.business_name || 'Mi negocio')} | ${dmy(hoy)}${set.fecha_apertura ? ' | Inicio: ' + dmy(set.fecha_apertura) : ''}</p>
     <button class="lnk" id="pWaSum" style="font-size:.85rem">Enviar resumen</button>
   </div>
+  ${demoCard}
   ${tutCard}
   ${welcomeCard}
   <div class="hero"><span>Ganancia neta del mes</span><b class="${U1 < 0 ? 'neg2' : ''}">${U(U1)}</b>
@@ -197,6 +214,13 @@ async function viewInicio() {
       $('#pDayInfo').innerHTML = `<b>${dmy(b.dataset.day)}</b>: <b>${U(v)}</b>${S.bimoneda !== false && S.rate ? ' (' + fmtSec(v * S.rate) + ')' : ''} · Total 14 días: ${U(quin.ingresos)}`;
     };
   }
+  if ($('#pClearDemo')) $('#pClearDemo').onclick = () => run(async () => {
+    if (!confirm('¿Borrar todos los datos de ejemplo (productos, fórmulas, ventas, compras, gastos y contactos de prueba)?\n\nCualquier dato real que hayas creado se conservará intacto.')) return;
+    const r = await q(db.rpc('borrar_ejemplos'));
+    const extra = r.ocultos_con_historial ? ` (${r.ocultos_con_historial} ocultado(s) por tener movimientos reales)` : '';
+    toast('Datos de ejemplo borrados. ¡Listo para cargar tu negocio!' + extra);
+    render();
+  });
   if ($('#pOpenTut')) $('#pOpenTut').onclick = () => { if (typeof openTutorial === 'function') openTutorial(0); };
   if ($('#pHideTut')) $('#pHideTut').onclick = () => { if (typeof markTutorialSeen === 'function') markTutorialSeen(); render(); };
   $('#pPend').onclick = () => { SUB.ven = 'cobrar'; go('ventas'); };

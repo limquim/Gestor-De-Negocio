@@ -579,9 +579,23 @@ async function viewRespaldo() {
 
 // ---------- Comenzar desde 0 (100% local con confirmaciones de seguridad) ----------
 async function viewReinicio() {
-  const demoProds = (LDB.mem.products || []).filter(p => /\(ejemplo\)/i.test(String(p.name || ''))).length;
-  const demoParties = (LDB.mem.parties || []).filter(p => /\(ejemplo\)/i.test(String(p.name || ''))).length;
-  const hasDemo = (demoProds + demoParties) > 0;
+  const ds = (typeof LDB !== 'undefined' && typeof LDB.getDemoStats === 'function')
+    ? LDB.getDemoStats()
+    : {productos: 0, contactos: 0, total: 0};
+  const hasDemo = ds.total > 0;
+  const demoList = [
+    ds.productos ? `${ds.productos} productos` : '',
+    ds.formulas ? `${ds.formulas} fórmulas` : '',
+    ds.contactos ? `${ds.contactos} contactos` : '',
+    ds.ventas ? `${ds.ventas} ventas` : '',
+    ds.compras ? `${ds.compras} compras` : '',
+    ds.gastos ? `${ds.gastos} gastos` : '',
+    ds.cotizaciones ? `${ds.cotizaciones} cotizaciones` : '',
+    ds.pedidos ? `${ds.pedidos} pedidos` : '',
+    ds.producciones ? `${ds.producciones} producciones` : '',
+    ds.prestamos ? `${ds.prestamos} préstamos` : '',
+    ds.empleados ? `${ds.empleados} empleados` : ''
+  ].filter(Boolean);
 
   const DESC = {
     movimientos: '<b>Borra:</b> ventas, cotizaciones, devoluciones, compras, producciones, gastos, nómina, adelantos, movimientos de inventario/cuentas y cualquier dato de ejemplo. Los saldos quedan en 0.<br><b>Conserva:</b> tus productos reales, fórmulas, clientes, proveedores, empleados, cuentas y configuración.',
@@ -589,8 +603,8 @@ async function viewReinicio() {
   };
   $('#view').innerHTML = `${hasDemo ? `<div class="card stack" style="border-left:5px solid var(--pri)">
       <h2>Eliminar solo datos de ejemplo</h2>
-      <p class="mut" style="margin:0">Detectamos <b>${demoProds} productos</b> y <b>${demoParties} contactos</b> de ejemplo. Puedes borrarlos en 1 toque sin afectar el resto de tu negocio.</p>
-      <button type="button" class="btn ghost" id="rsDemoBtn">Borrar productos y contactos de ejemplo</button>
+      <p class="mut" style="margin:0">Detectamos datos de ejemplo activos: <b>${esc(demoList.join(', ') || 'movimientos de prueba')}</b>. Puedes borrarlos en 1 toque sin afectar tus datos reales.</p>
+      <button type="button" class="btn ghost" id="rsDemoBtn" data-nodelay="1">Borrar todos los datos de ejemplo</button>
     </div>` : ''}
     <div class="card stack" id="rsBox"><h2 class="warn">Comenzar desde 0</h2><p>Esta opción borra datos locales para empezar de nuevo. <b>No se puede deshacer.</b></p>
     <label>¿Qué quieres borrar?<select id="rsN"><option value="movimientos">Solo los movimientos (y datos de ejemplo)</option><option value="todo">Todo de fábrica (volver al asistente inicial)</option></select></label><p class="mut" id="rsD">${DESC.movimientos}</p>
@@ -602,9 +616,17 @@ async function viewReinicio() {
 
   if (hasDemo && $('#rsDemoBtn')) {
     $('#rsDemoBtn').onclick = () => run(async () => {
-      if (!confirm('¿Eliminar todos los productos y contactos marcados como "(Ejemplo)"?')) return;
+      if (!confirm('¿Eliminar todos los datos de ejemplo (productos, fórmulas, ventas, compras, gastos, cotizaciones, pedidos, préstamos y contactos de prueba)?\n\nTus datos reales se conservan intactos.')) return;
       const r = await q(db.rpc('borrar_ejemplos'));
-      toast(`Ejemplos borrados (${r.productos} productos, ${r.contactos} contactos)`);
+      const summary = [
+        r.productos ? `${r.productos} prod.` : '',
+        r.formulas ? `${r.formulas} fórm.` : '',
+        r.ventas ? `${r.ventas} ventas` : '',
+        r.compras ? `${r.compras} compras` : '',
+        r.contactos ? `${r.contactos} contactos` : '',
+        r.gastos ? `${r.gastos} gastos` : ''
+      ].filter(Boolean).join(', ');
+      toast(`Ejemplos borrados${summary ? ' (' + summary + ')' : ''}${r.ocultos_con_historial ? ` · ${r.ocultos_con_historial} ocultado(s) por uso real` : ''}`);
       render();
     });
   }

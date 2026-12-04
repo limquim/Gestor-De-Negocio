@@ -203,6 +203,27 @@ const LDB = {
     await this.saveTable('audit_log', logs, false);
   },
 
+
+  // Cuenta todos los registros de ejemplo activos (marca is_demo o nombre con "(Ejemplo)")
+  getDemoStats() {
+    const isDemoNm = (n) => /\(ejemplo\)/i.test(String(n || ''));
+    const isDemo = (r, nmField = 'name') => !!(r && (r.is_demo === true || (nmField && isDemoNm(r[nmField]))));
+    const productos = (this.mem.products || []).filter(r => r.active !== false && isDemo(r, 'name')).length;
+    const contactos = (this.mem.parties || []).filter(r => r.active !== false && isDemo(r, 'name')).length;
+    const formulas = (this.mem.recipes || []).filter(r => r.active !== false && isDemo(r, 'name')).length;
+    const producciones = (this.mem.production_orders || []).filter(r => isDemo(r, 'notes')).length;
+    const ventas = (this.mem.sales || []).filter(r => isDemo(r, 'notes')).length;
+    const compras = (this.mem.purchases || []).filter(r => isDemo(r, 'notes')).length;
+    const gastos = (this.mem.expenses || []).filter(r => isDemo(r, 'description')).length + (this.mem.recurring_expenses || []).filter(r => r.active !== false && isDemo(r, 'name')).length;
+    const cotizaciones = (this.mem.quotes || []).filter(r => isDemo(r, 'notes')).length;
+    const pedidos = (this.mem.orders || []).filter(r => isDemo(r, 'notes')).length;
+    const empleados = (this.mem.employees || []).filter(r => r.active !== false && isDemo(r, 'name')).length;
+    const prestamos = (this.mem.loans || []).filter(r => r.status !== 'anulado' && isDemo(r, 'lender_name')).length;
+    const movs = (this.mem.account_movements || []).filter(r => r.is_demo === true).length + (this.mem.inventory_movements || []).filter(r => r.is_demo === true).length;
+    const total = productos + contactos + formulas + producciones + ventas + compras + gastos + cotizaciones + pedidos + empleados + prestamos + (movs > 0 ? 1 : 0);
+    return {productos, contactos, formulas, producciones, ventas, compras, gastos, cotizaciones, pedidos, empleados, prestamos, total};
+  },
+
   isInitialized() {
     return !!(this.mem.settings && this.mem.settings[0] && this.mem.settings[0].onboarding_done);
   },
@@ -360,28 +381,314 @@ const LDB = {
       {id: 3, name: 'Promoción clientes VIP', body: '¡Hola {nombre}! Gracias por tu preferencia en {negocio}. Por ser cliente frecuente tienes atención especial esta semana en {producto}.', active: true}
     ];
 
-    // Datos de ejemplo opcionales para probar la app en 10 segundos
+    // Paquete completo de datos de ejemplo (adaptado al perfil y módulos activos; todos marcados con is_demo: true para borrado limpio)
     if (opts.loadDemo) {
+      const shiftDate = (days) => {
+        const d = new Date(today + 'T12:00:00');
+        d.setDate(d.getDate() + days);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      };
+      const shiftIso = (days, hh = '10:30:00') => {
+        const d = shiftDate(days);
+        return new Date(`${d}T${hh}-04:00`).toISOString();
+      };
+      const isSrv = opts.profile === 'servicios';
+      const hasProdMod = !isSrv && (opts.profile === 'fabricante' || !!mods.production);
+      const hasPurMod = !isSrv && mods.purchases !== false;
+      const packsEnabled = !!mods.packs;
+      const secAccId = 2;
+      const secAccCur = bimoneda ? 'VES' : 'USD';
+      const secAccMet = bimoneda ? 'pago_movil' : 'transferencia';
+
+      // 1. Clientes y Proveedor de ejemplo
       this.mem.parties = [
-        {id: 1, name: 'María González (Ejemplo)', rif: 'V-18500123', phone: '04140000000', email: null, address: 'Centro', is_customer: true, is_supplier: false, price_list_id: null, active: true},
-        {id: 2, name: 'Distribuidora Central (Ejemplo)', rif: 'J-40123456-0', phone: '04120000000', email: null, address: null, is_customer: false, is_supplier: true, price_list_id: null, active: true}
+        {id: 1, name: 'María González (Ejemplo)', rif: 'V-18500123', phone: '04141234567', email: 'maria.ejemplo@correo.com', address: 'Centro', is_customer: true, is_supplier: false, price_list_id: null, active: true, is_demo: true},
+        {id: 2, name: 'Carlos Pérez (Ejemplo)', rif: 'V-20456789', phone: '04127654321', email: null, address: 'Av. Principal', is_customer: true, is_supplier: false, price_list_id: null, active: true, is_demo: true},
+        {id: 3, name: 'Distribuidora Central (Ejemplo)', rif: 'J-40123456-0', phone: '04149876543', email: null, address: 'Zona Industrial', is_customer: false, is_supplier: true, price_list_id: null, active: true, is_demo: true}
       ];
-      if (opts.profile === 'servicios') {
+
+      // 2. Base de caja inicial de ejemplo (aporte demo para mantener saldos positivos sin tocar opening_balance)
+      let amId = 1, imId = 1, payId = 1;
+      this.mem.account_movements = [
+        {id: amId++, account_id: 1, amount: 220, kind: 'aporte', note: 'Capital inicial (Ejemplo)', created_at: shiftIso(-5, '08:30:00'), is_demo: true},
+        ...(bimoneda
+          ? [{id: amId++, account_id: 2, amount: this.r2(25 * rate), kind: 'aporte', note: 'Fondo inicial Bs (Ejemplo)', created_at: shiftIso(-5, '08:35:00'), is_demo: true}]
+          : [{id: amId++, account_id: 2, amount: 50, kind: 'aporte', note: 'Fondo inicial banco (Ejemplo)', created_at: shiftIso(-5, '08:35:00'), is_demo: true}])
+      ];
+
+      // 3. Productos, materias primas, combos, fórmulas y compras según perfil
+      if (isSrv) {
         this.mem.products = [
-          {id: 1, sku: 'SRV-01', name: 'Servicio estándar (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 2, avg_cost_usd: 2, auto_cost_usd: null, sale_price_usd: 10, min_stock: 0, is_service: true, track_inventory: false, tax_id: 1, image_url: null, active: true},
-          {id: 2, sku: 'SRV-02', name: 'Servicio premium (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 5, avg_cost_usd: 5, auto_cost_usd: null, sale_price_usd: 20, min_stock: 0, is_service: true, track_inventory: false, tax_id: 1, image_url: null, active: true}
+          {id: 1, sku: 'SRV-01', name: 'Servicio estándar (Ejemplo)', category_id: 4, unit: 'und', manual_cost_usd: 2, avg_cost_usd: 2, auto_cost_usd: null, sale_price_usd: 12, min_stock: 0, is_service: true, track_inventory: false, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 2, sku: 'SRV-02', name: 'Servicio premium (Ejemplo)', category_id: 4, unit: 'und', manual_cost_usd: 5, avg_cost_usd: 5, auto_cost_usd: null, sale_price_usd: 25, min_stock: 0, is_service: true, track_inventory: false, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 3, sku: 'SRV-03', name: 'Asesoría express (Ejemplo)', category_id: 4, unit: 'und', manual_cost_usd: 0, avg_cost_usd: 0, auto_cost_usd: null, sale_price_usd: 8, min_stock: 0, is_service: true, track_inventory: false, tax_id: 1, image_url: null, active: true, is_demo: true}
         ];
+      } else if (hasProdMod) {
+        this.mem.products = [
+          {id: 1, sku: 'PRD-01', name: 'Desinfectante Lavanda 1L (Ejemplo)', category_id: 1, unit: 'L', manual_cost_usd: 1.01, avg_cost_usd: 1.01, auto_cost_usd: 1.01, last_cost_usd: 1.01, sale_price_usd: 2.5, min_stock: 5, is_service: false, track_inventory: true, units_per_pack: packsEnabled ? 12 : 0, pack_name: packsEnabled ? 'caja' : null, pack_price_usd: packsEnabled ? 27 : 0, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 2, sku: 'PRD-02', name: 'Desinfectante Pino 1L (Ejemplo)', category_id: 1, unit: 'L', manual_cost_usd: 1.05, avg_cost_usd: 1.05, auto_cost_usd: 1.05, last_cost_usd: 1.05, sale_price_usd: 2.5, min_stock: 5, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 3, sku: 'PRD-03', name: 'Cloro Concentrado 1L (Ejemplo)', category_id: 1, unit: 'L', manual_cost_usd: 0.75, avg_cost_usd: 0.75, auto_cost_usd: 0.75, last_cost_usd: 0.75, sale_price_usd: 1.8, min_stock: 8, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 4, sku: 'MP-01', name: 'Envase plástico 1L con tapa (Ejemplo)', category_id: 2, unit: 'und', manual_cost_usd: 0.35, avg_cost_usd: 0.35, auto_cost_usd: 0.35, last_cost_usd: 0.35, sale_price_usd: 0, min_stock: 15, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 5, sku: 'MP-02', name: 'Base desinfectante (Ejemplo)', category_id: 2, unit: 'L', manual_cost_usd: 2.8, avg_cost_usd: 2.8, auto_cost_usd: 2.8, last_cost_usd: 2.8, sale_price_usd: 0, min_stock: 3, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 6, sku: 'MP-03', name: 'Fragancia Lavanda (Ejemplo)', category_id: 2, unit: 'ml', manual_cost_usd: 0.02, avg_cost_usd: 0.02, auto_cost_usd: 0.02, last_cost_usd: 0.02, sale_price_usd: 0, min_stock: 50, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 7, sku: 'MP-04', name: 'Agua filtrada (Ejemplo)', category_id: 2, unit: 'L', manual_cost_usd: 0, avg_cost_usd: 0, auto_cost_usd: null, sale_price_usd: 0, min_stock: 0, is_service: false, track_inventory: false, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 8, sku: 'CMB-01', name: 'Combo Hogar Limpio (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 1.76, avg_cost_usd: 1.76, auto_cost_usd: null, sale_price_usd: 3.9, min_stock: 0, is_service: false, track_inventory: false, is_combo: true, combo_items: [{product_id: 1, quantity: 1}, {product_id: 3, quantity: 1}], tax_id: 1, image_url: null, active: true, is_demo: true}
+        ];
+
+        // Stock inicial de productos listos + compra de materias primas
+        this.mem.inventory_movements.push(
+          {id: imId++, product_id: 2, movement_type: 'ajuste', quantity: 14, unit_cost_usd: 1.05, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-5, '09:00:00'), is_demo: true},
+          {id: imId++, product_id: 3, movement_type: 'ajuste', quantity: 18, unit_cost_usd: 0.75, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-5, '09:00:00'), is_demo: true}
+        );
+
+        if (hasPurMod) {
+          // Compra #1 de materias primas (total $43.50, pagado $30, debe $13.50)
+          this.mem.purchases.push({
+            id: 1, supplier_id: 3, purchase_date: shiftDate(-4), currency: 'USD', exchange_rate: rate,
+            subtotal_usd: 43.5, tax_usd: 0, apply_iva: false, iva_percent: 0, total_usd: 43.5,
+            status: 'registrada', due_date: shiftDate(5), notes: 'Compra de materias primas (Ejemplo)',
+            created_at: shiftIso(-4, '09:30:00'), is_demo: true
+          });
+          this.mem.purchase_items.push(
+            {id: 1, purchase_id: 1, product_id: 4, quantity: 30, unit_cost_usd: 0.35, is_demo: true},
+            {id: 2, purchase_id: 1, product_id: 5, quantity: 10, unit_cost_usd: 2.8, is_demo: true},
+            {id: 3, purchase_id: 1, product_id: 6, quantity: 250, unit_cost_usd: 0.02, is_demo: true}
+          );
+          this.mem.inventory_movements.push(
+            {id: imId++, product_id: 4, movement_type: 'compra', quantity: 30, unit_cost_usd: 0.35, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 5, movement_type: 'compra', quantity: 10, unit_cost_usd: 2.8, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 6, movement_type: 'compra', quantity: 250, unit_cost_usd: 0.02, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true}
+          );
+          this.mem.payments.push({
+            id: payId++, sale_id: null, purchase_id: 1, account_id: 1, method: 'efectivo', currency: 'USD',
+            amount: 30, amount_usd: 30, exchange_rate: rate, reference: 'ABONO-EJ', paid_at: shiftIso(-4, '09:35:00'),
+            created_at: shiftIso(-4, '09:35:00'), is_demo: true
+          });
+          this.mem.account_movements.push({
+            id: amId++, account_id: 1, amount: -30, kind: 'pago', note: 'Pago compra #1 (Ejemplo)', created_at: shiftIso(-4, '09:35:00'), is_demo: true
+          });
+        } else {
+          this.mem.inventory_movements.push(
+            {id: imId++, product_id: 4, movement_type: 'ajuste', quantity: 30, unit_cost_usd: 0.35, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 5, movement_type: 'ajuste', quantity: 10, unit_cost_usd: 2.8, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 6, movement_type: 'ajuste', quantity: 250, unit_cost_usd: 0.02, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true}
+          );
+        }
+
+        // Fórmula + Lote de producción completado (fabrica 10L de Desinfectante Lavanda)
+        this.mem.recipes = [
+          {id: 1, product_id: 1, name: 'Desinfectante Lavanda 10L (Ejemplo)', yield_qty: 10, notes: 'Fórmula base de ejemplo; puedes duplicarla para otras fragancias.', active: true, is_demo: true}
+        ];
+        this.mem.recipe_items = [
+          {id: 1, recipe_id: 1, product_id: 4, quantity: 10, is_demo: true},
+          {id: 2, recipe_id: 1, product_id: 5, quantity: 2, is_demo: true},
+          {id: 3, recipe_id: 1, product_id: 6, quantity: 50, is_demo: true},
+          {id: 4, recipe_id: 1, product_id: 7, quantity: 8, is_demo: true}
+        ];
+        this.mem.production_orders = [
+          {id: 1, recipe_id: 1, product_id: 1, qty_produced: 10, status: 'completada', total_cost_usd: 10.1, notes: 'Lote inicial de ejemplo', produced_at: shiftIso(-3, '11:00:00'), created_at: shiftIso(-3, '11:00:00'), is_demo: true}
+        ];
+        this.mem.production_items = [
+          {id: 1, production_id: 1, product_id: 4, planned_qty: 10, actual_qty: 10, is_demo: true},
+          {id: 2, production_id: 1, product_id: 5, planned_qty: 2, actual_qty: 2, is_demo: true},
+          {id: 3, production_id: 1, product_id: 6, planned_qty: 50, actual_qty: 50, is_demo: true},
+          {id: 4, production_id: 1, product_id: 7, planned_qty: 8, actual_qty: 8, is_demo: true}
+        ];
+        this.mem.inventory_movements.push(
+          {id: imId++, product_id: 4, movement_type: 'produccion_consumo', quantity: -10, unit_cost_usd: 0.35, ref_type: 'production', ref_id: 1, notes: 'Lote #1 (Ejemplo)', created_at: shiftIso(-3, '11:00:00'), is_demo: true},
+          {id: imId++, product_id: 5, movement_type: 'produccion_consumo', quantity: -2, unit_cost_usd: 2.8, ref_type: 'production', ref_id: 1, notes: 'Lote #1 (Ejemplo)', created_at: shiftIso(-3, '11:00:00'), is_demo: true},
+          {id: imId++, product_id: 6, movement_type: 'produccion_consumo', quantity: -50, unit_cost_usd: 0.02, ref_type: 'production', ref_id: 1, notes: 'Lote #1 (Ejemplo)', created_at: shiftIso(-3, '11:00:00'), is_demo: true},
+          {id: imId++, product_id: 1, movement_type: 'produccion_entrada', quantity: 10, unit_cost_usd: 1.01, ref_type: 'production', ref_id: 1, notes: 'Lote #1 (Ejemplo)', created_at: shiftIso(-3, '11:00:00'), is_demo: true}
+        );
       } else {
+        // Perfil Tienda / Comercio
         this.mem.products = [
-          {id: 1, sku: 'PRD-01', name: 'Producto estrella 1 (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 3, avg_cost_usd: 3, auto_cost_usd: 3, last_cost_usd: 3, sale_price_usd: 5, min_stock: 5, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true},
-          {id: 2, sku: 'PRD-02', name: 'Producto estrella 2 (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 6, avg_cost_usd: 6, auto_cost_usd: 6, last_cost_usd: 6, sale_price_usd: 10, min_stock: 3, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true},
-          {id: 3, sku: 'PRD-03', name: 'Producto económico (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 1.2, avg_cost_usd: 1.2, auto_cost_usd: 1.2, last_cost_usd: 1.2, sale_price_usd: 2.5, min_stock: 10, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true}
+          {id: 1, sku: 'PRD-01', name: 'Producto estrella 1 (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 3, avg_cost_usd: 3, auto_cost_usd: 3, last_cost_usd: 3, sale_price_usd: 5.5, min_stock: 5, is_service: false, track_inventory: true, units_per_pack: packsEnabled ? 12 : 0, pack_name: packsEnabled ? 'bulto' : null, pack_price_usd: packsEnabled ? 60 : 0, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 2, sku: 'PRD-02', name: 'Producto estrella 2 (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 6, avg_cost_usd: 6, auto_cost_usd: 6, last_cost_usd: 6, sale_price_usd: 10, min_stock: 3, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 3, sku: 'PRD-03', name: 'Producto económico (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 1.2, avg_cost_usd: 1.2, auto_cost_usd: 1.2, last_cost_usd: 1.2, sale_price_usd: 2.5, min_stock: 10, is_service: false, track_inventory: true, tax_id: 1, image_url: null, active: true, is_demo: true},
+          {id: 4, sku: 'CMB-01', name: 'Combo Ahorro (Ejemplo)', category_id: 1, unit: 'und', manual_cost_usd: 4.2, avg_cost_usd: 4.2, auto_cost_usd: null, sale_price_usd: 7.2, min_stock: 0, is_service: false, track_inventory: false, is_combo: true, combo_items: [{product_id: 1, quantity: 1}, {product_id: 3, quantity: 1}], tax_id: 1, image_url: null, active: true, is_demo: true}
         ];
-        this.mem.inventory_movements = [
-          {id: 1, product_id: 1, movement_type: 'ajuste', quantity: 20, unit_cost_usd: 3, ref_type: 'apertura', ref_id: null, notes: 'Stock de ejemplo', created_at: now},
-          {id: 2, product_id: 2, movement_type: 'ajuste', quantity: 12, unit_cost_usd: 6, ref_type: 'apertura', ref_id: null, notes: 'Stock de ejemplo', created_at: now},
-          {id: 3, product_id: 3, movement_type: 'ajuste', quantity: 30, unit_cost_usd: 1.2, ref_type: 'apertura', ref_id: null, notes: 'Stock de ejemplo', created_at: now}
-        ];
+
+        if (hasPurMod) {
+          // Compra #1 de reposición (total $162, pagado $120, debe $42)
+          this.mem.purchases.push({
+            id: 1, supplier_id: 3, purchase_date: shiftDate(-4), currency: 'USD', exchange_rate: rate,
+            subtotal_usd: 162, tax_usd: 0, apply_iva: false, iva_percent: 0, total_usd: 162,
+            status: 'registrada', due_date: shiftDate(5), notes: 'Compra de mercancía (Ejemplo)',
+            created_at: shiftIso(-4, '09:30:00'), is_demo: true
+          });
+          this.mem.purchase_items.push(
+            {id: 1, purchase_id: 1, product_id: 1, quantity: 20, unit_cost_usd: 3, is_demo: true},
+            {id: 2, purchase_id: 1, product_id: 2, quantity: 12, unit_cost_usd: 6, is_demo: true},
+            {id: 3, purchase_id: 1, product_id: 3, quantity: 25, unit_cost_usd: 1.2, is_demo: true}
+          );
+          this.mem.inventory_movements.push(
+            {id: imId++, product_id: 1, movement_type: 'compra', quantity: 20, unit_cost_usd: 3, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 2, movement_type: 'compra', quantity: 12, unit_cost_usd: 6, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 3, movement_type: 'compra', quantity: 25, unit_cost_usd: 1.2, ref_type: 'purchase', ref_id: 1, notes: 'Compra (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true}
+          );
+          this.mem.payments.push({
+            id: payId++, sale_id: null, purchase_id: 1, account_id: 1, method: 'efectivo', currency: 'USD',
+            amount: 120, amount_usd: 120, exchange_rate: rate, reference: 'ABONO-EJ', paid_at: shiftIso(-4, '09:35:00'),
+            created_at: shiftIso(-4, '09:35:00'), is_demo: true
+          });
+          this.mem.account_movements.push({
+            id: amId++, account_id: 1, amount: -120, kind: 'pago', note: 'Pago compra #1 (Ejemplo)', created_at: shiftIso(-4, '09:35:00'), is_demo: true
+          });
+        } else {
+          this.mem.inventory_movements.push(
+            {id: imId++, product_id: 1, movement_type: 'ajuste', quantity: 20, unit_cost_usd: 3, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 2, movement_type: 'ajuste', quantity: 12, unit_cost_usd: 6, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true},
+            {id: imId++, product_id: 3, movement_type: 'ajuste', quantity: 25, unit_cost_usd: 1.2, ref_type: 'apertura', ref_id: null, notes: 'Stock inicial (Ejemplo)', created_at: shiftIso(-4, '09:30:00'), is_demo: true}
+          );
+        }
+      }
+
+      // 4. Ventas de ejemplo (3 ventas: 1 pagada hace 2 días, 1 a crédito vencida para probar Por Cobrar, 1 pagada hoy)
+      const p1 = this.mem.products[0], p2 = this.mem.products[1], p3 = this.mem.products[2];
+      const c1 = Number(p1.avg_cost_usd || 0), c2 = Number(p2.avg_cost_usd || 0), c3 = Number(p3.avg_cost_usd || 0);
+      const pr1 = Number(p1.sale_price_usd || 0), pr2 = Number(p2.sale_price_usd || 0), pr3 = Number(p3.sale_price_usd || 0);
+      let siId = 1;
+
+      // Venta #1: Pagada en Caja USD hace 2 días (2x p1 + 1x p2)
+      const s1Tot = this.r2(2 * pr1 + pr2);
+      this.mem.sales.push({
+        id: 1, customer_id: 1, sale_date: shiftDate(-2), doc_type: 'nota_entrega', iva_percent: 0,
+        exchange_rate: rate, subtotal_usd: s1Tot, discount_usd: 0, tax_usd: 0, total_usd: s1Tot,
+        status: 'pagada', due_date: null, notes: 'Venta de contado (Ejemplo)', created_at: shiftIso(-2, '10:15:00'), is_demo: true
+      });
+      this.mem.sale_items.push(
+        {id: siId++, sale_id: 1, product_id: p1.id, custom_name: null, quantity: 2, unit_price_usd: pr1, unit_cost_usd: c1, tax_percent: 0, is_demo: true},
+        {id: siId++, sale_id: 1, product_id: p2.id, custom_name: null, quantity: 1, unit_price_usd: pr2, unit_cost_usd: c2, tax_percent: 0, is_demo: true}
+      );
+      if (!isSrv) {
+        this.mem.inventory_movements.push(
+          {id: imId++, product_id: p1.id, movement_type: 'venta', quantity: -2, unit_cost_usd: c1, ref_type: 'sale', ref_id: 1, notes: 'Venta #1 (Ejemplo)', created_at: shiftIso(-2, '10:15:00'), is_demo: true},
+          {id: imId++, product_id: p2.id, movement_type: 'venta', quantity: -1, unit_cost_usd: c2, ref_type: 'sale', ref_id: 1, notes: 'Venta #1 (Ejemplo)', created_at: shiftIso(-2, '10:15:00'), is_demo: true}
+        );
+      }
+      this.mem.payments.push({
+        id: payId++, sale_id: 1, purchase_id: null, account_id: 1, method: 'efectivo', currency: 'USD',
+        amount: s1Tot, amount_usd: s1Tot, exchange_rate: rate, reference: null, paid_at: shiftIso(-2, '10:15:00'),
+        created_at: shiftIso(-2, '10:15:00'), is_demo: true
+      });
+      this.mem.account_movements.push({
+        id: amId++, account_id: 1, amount: s1Tot, kind: 'cobro', note: 'Cobro venta #1 (Ejemplo)', created_at: shiftIso(-2, '10:15:00'), is_demo: true
+      });
+
+      // Venta #2: A crédito vencida (Carlos Pérez, 2x p2 + 2x p3, abono parcial para probar Por Cobrar y WhatsApp)
+      const s2Tot = this.r2(2 * pr2 + 2 * pr3);
+      const s2Paid = this.r2(Math.min(s2Tot * 0.4, s2Tot - 1));
+      this.mem.sales.push({
+        id: 2, customer_id: 2, sale_date: shiftDate(-3), doc_type: 'nota_entrega', iva_percent: 0,
+        exchange_rate: rate, subtotal_usd: s2Tot, discount_usd: 0, tax_usd: 0, total_usd: s2Tot,
+        status: 'pendiente', due_date: shiftDate(-1), notes: 'Venta a crédito (Ejemplo)', created_at: shiftIso(-3, '15:20:00'), is_demo: true
+      });
+      this.mem.sale_items.push(
+        {id: siId++, sale_id: 2, product_id: p2.id, custom_name: null, quantity: 2, unit_price_usd: pr2, unit_cost_usd: c2, tax_percent: 0, is_demo: true},
+        {id: siId++, sale_id: 2, product_id: p3.id, custom_name: null, quantity: 2, unit_price_usd: pr3, unit_cost_usd: c3, tax_percent: 0, is_demo: true}
+      );
+      if (!isSrv) {
+        this.mem.inventory_movements.push(
+          {id: imId++, product_id: p2.id, movement_type: 'venta', quantity: -2, unit_cost_usd: c2, ref_type: 'sale', ref_id: 2, notes: 'Venta #2 (Ejemplo)', created_at: shiftIso(-3, '15:20:00'), is_demo: true},
+          {id: imId++, product_id: p3.id, movement_type: 'venta', quantity: -2, unit_cost_usd: c3, ref_type: 'sale', ref_id: 2, notes: 'Venta #2 (Ejemplo)', created_at: shiftIso(-3, '15:20:00'), is_demo: true}
+        );
+      }
+      if (s2Paid > 0.01) {
+        this.mem.payments.push({
+          id: payId++, sale_id: 2, purchase_id: null, account_id: 1, method: 'efectivo', currency: 'USD',
+          amount: s2Paid, amount_usd: s2Paid, exchange_rate: rate, reference: null, paid_at: shiftIso(-3, '15:20:00'),
+          created_at: shiftIso(-3, '15:20:00'), is_demo: true
+        });
+        this.mem.account_movements.push({
+          id: amId++, account_id: 1, amount: s2Paid, kind: 'cobro', note: 'Abono venta #2 (Ejemplo)', created_at: shiftIso(-3, '15:20:00'), is_demo: true
+        });
+      }
+
+      // Venta #3: Pagada HOY (en Banco Bs si bimoneda o Cuenta Bancaria si moneda única)
+      const s3Tot = this.r2(3 * pr1 + pr3);
+      const s3AmtOrig = secAccCur === 'VES' ? this.r2(s3Tot * rate) : s3Tot;
+      this.mem.sales.push({
+        id: 3, customer_id: 1, sale_date: today, doc_type: 'nota_entrega', iva_percent: 0,
+        exchange_rate: rate, subtotal_usd: s3Tot, discount_usd: 0, tax_usd: 0, total_usd: s3Tot,
+        status: 'pagada', due_date: null, notes: 'Venta de hoy (Ejemplo)', created_at: now, is_demo: true
+      });
+      this.mem.sale_items.push(
+        {id: siId++, sale_id: 3, product_id: p1.id, custom_name: null, quantity: 3, unit_price_usd: pr1, unit_cost_usd: c1, tax_percent: 0, is_demo: true},
+        {id: siId++, sale_id: 3, product_id: p3.id, custom_name: null, quantity: 1, unit_price_usd: pr3, unit_cost_usd: c3, tax_percent: 0, is_demo: true}
+      );
+      if (!isSrv) {
+        this.mem.inventory_movements.push(
+          {id: imId++, product_id: p1.id, movement_type: 'venta', quantity: -3, unit_cost_usd: c1, ref_type: 'sale', ref_id: 3, notes: 'Venta #3 (Ejemplo)', created_at: now, is_demo: true},
+          {id: imId++, product_id: p3.id, movement_type: 'venta', quantity: -1, unit_cost_usd: c3, ref_type: 'sale', ref_id: 3, notes: 'Venta #3 (Ejemplo)', created_at: now, is_demo: true}
+        );
+      }
+      this.mem.payments.push({
+        id: payId++, sale_id: 3, purchase_id: null, account_id: secAccId, method: secAccMet, currency: secAccCur,
+        amount: s3AmtOrig, amount_usd: s3Tot, exchange_rate: rate, reference: 'PM-001', paid_at: now,
+        created_at: now, is_demo: true
+      });
+      this.mem.account_movements.push({
+        id: amId++, account_id: secAccId, amount: s3AmtOrig, kind: 'cobro', note: 'Cobro venta #3 (Ejemplo)', created_at: now, is_demo: true
+      });
+
+      // 5. Gasto operativo + gasto fijo recurrente de ejemplo
+      this.mem.expenses.push({
+        id: 1, expense_type_id: 2, description: 'Internet y electricidad (Ejemplo)', account_id: 1,
+        currency: 'USD', amount: 8, amount_usd: 8, exchange_rate: rate, expense_date: shiftDate(-1),
+        status: 'registrado', created_at: shiftIso(-1, '14:00:00'), is_demo: true
+      });
+      this.mem.account_movements.push({
+        id: amId++, account_id: 1, amount: -8, kind: 'gasto', note: 'Internet y electricidad (Ejemplo)', created_at: shiftIso(-1, '14:00:00'), is_demo: true
+      });
+      this.mem.recurring_expenses.push({
+        id: 1, name: 'Internet del local (Ejemplo)', expense_type_id: 2, account_id: 1,
+        currency: 'USD', amount: 15, due_day: 25, last_paid_ym: null, last_paid_at: null, active: true, is_demo: true
+      });
+
+      // 6. Cotización abierta (si el módulo Cotizaciones está activo)
+      if (mods.quotes !== false) {
+        const qTot = this.r2(4 * pr1 + 2 * pr2);
+        this.mem.quotes.push({
+          id: 1, customer_id: 1, quote_date: today, valid_until: shiftDate(7), doc_type: 'nota_entrega',
+          iva_percent: 0, exchange_rate: rate, subtotal_usd: qTot, discount_usd: 0, tax_usd: 0, total_usd: qTot,
+          status: 'abierta', notes: 'Presupuesto de prueba (Ejemplo)', created_at: now, is_demo: true
+        });
+        this.mem.quote_items.push(
+          {id: 1, quote_id: 1, product_id: p1.id, quantity: 4, unit_price_usd: pr1, is_demo: true},
+          {id: 2, quote_id: 1, product_id: p2.id, quantity: 2, unit_price_usd: pr2, is_demo: true}
+        );
+      }
+
+      // 7. Módulos opcionales (solo si están activos)
+      if (mods.orders) {
+        const ordTot = this.r2(4 * pr1);
+        const ordDep = this.r2(Math.min(5, ordTot / 2));
+        this.mem.orders.push({
+          id: 1, customer_id: 1, customer_name: 'María González (Ejemplo)', customer_phone: '04141234567',
+          order_date: today, delivery_date: shiftDate(1), delivery_time: '15:00', status: 'preparacion',
+          total_usd: ordTot, deposit_usd: ordDep, exchange_rate: rate, notes: 'Encargo para entrega mañana (Ejemplo)',
+          sale_id: null, created_at: now, is_demo: true
+        });
+        this.mem.order_items.push({
+          id: 1, order_id: 1, product_id: p1.id, name: p1.name, quantity: 4, unit_price_usd: pr1, is_demo: true
+        });
+      }
+      if (mods.payroll) {
+        this.mem.employees.push({
+          id: 1, name: 'Luis Ramírez (Ejemplo)', position: 'Vendedor', phone: '04140000001',
+          pay_type: 'quincenal', salary_usd: 80, hire_date: shiftDate(-30), active: true, is_demo: true
+        });
+      }
+      if (mods.loans) {
+        this.mem.loans.push({
+          id: 1, kind: 'recibido', debt_currency: 'USD', lender_name: 'Banco Venezuela (Ejemplo)',
+          phone: null, principal_amount: 200, paid_principal_amount: 50, paid_interest_amount: 0,
+          principal_usd: 200, paid_principal_usd: 50, paid_interest_usd: 0, exchange_rate: rate,
+          start_date: shiftDate(-20), next_due_date: shiftDate(10), account_id: null,
+          moved_cash_on_create: false, initial_cash_amount: 0, initial_cash_currency: null,
+          status: 'activo', notes: 'Crédito comercial en curso (Ejemplo)', created_at: shiftIso(-20, '10:00:00'), is_demo: true
+        });
       }
     }
 
@@ -2015,28 +2322,174 @@ const LDB = {
       return {data: true, error: null};
     }
 
-    // ---- BORRAR SOLO DATOS DE EJEMPLO ----
+    // ---- BORRAR SOLO DATOS DE EJEMPLO (limpieza integral sin romper datos reales) ----
     if (fnName === 'borrar_ejemplos') {
       const isDemoName = (n) => /\(ejemplo\)/i.test(String(n || ''));
-      const demoPids = new Set((this.mem.products || []).filter(p => isDemoName(p.name)).map(p => Number(p.id)));
-      const demoPartyIds = new Set((this.mem.parties || []).filter(p => isDemoName(p.name)).map(p => Number(p.id)));
-      const removedProds = demoPids.size;
-      const removedParties = demoPartyIds.size;
+      const isD = (r, nmField = '') => !!(r && (r.is_demo === true || (nmField && isDemoName(r[nmField]))));
 
-      if (demoPids.size) {
-        this.mem.products = (this.mem.products || []).filter(p => !demoPids.has(Number(p.id)));
-        this.mem.inventory_movements = (this.mem.inventory_movements || []).filter(m => !demoPids.has(Number(m.product_id)));
-        await this.saveTable('products', this.mem.products, false);
-        await this.saveTable('inventory_movements', this.mem.inventory_movements, false);
+      // 1. Identificar y borrar transacciones demo (ventas, compras, producciones, cotizaciones, pedidos, gastos, préstamos, pagos, movimientos)
+      const demoSaleIds = new Set((this.mem.sales || []).filter(r => isD(r, 'notes')).map(r => Number(r.id)));
+      const demoPurIds = new Set((this.mem.purchases || []).filter(r => isD(r, 'notes')).map(r => Number(r.id)));
+      const demoProdOrdIds = new Set((this.mem.production_orders || []).filter(r => isD(r, 'notes')).map(r => Number(r.id)));
+      const demoQuoteIds = new Set((this.mem.quotes || []).filter(r => isD(r, 'notes')).map(r => Number(r.id)));
+      const demoOrderIds = new Set((this.mem.orders || []).filter(r => isD(r, 'notes')).map(r => Number(r.id)));
+      const demoLoanIds = new Set((this.mem.loans || []).filter(r => isD(r, 'lender_name')).map(r => Number(r.id)));
+      const demoExpIds = new Set((this.mem.expenses || []).filter(r => isD(r, 'description')).map(r => Number(r.id)));
+      const demoRecExpIds = new Set((this.mem.recurring_expenses || []).filter(r => isD(r, 'name')).map(r => Number(r.id)));
+      const demoRetIds = new Set((this.mem.sale_returns || []).filter(r => r.is_demo === true || demoSaleIds.has(Number(r.sale_id))).map(r => Number(r.id)));
+
+      this.mem.sales = (this.mem.sales || []).filter(r => !demoSaleIds.has(Number(r.id)));
+      this.mem.sale_items = (this.mem.sale_items || []).filter(r => r.is_demo !== true && !demoSaleIds.has(Number(r.sale_id)));
+      this.mem.sale_returns = (this.mem.sale_returns || []).filter(r => !demoRetIds.has(Number(r.id)));
+      this.mem.sale_return_items = (this.mem.sale_return_items || []).filter(r => r.is_demo !== true && !demoRetIds.has(Number(r.return_id)));
+
+      this.mem.purchases = (this.mem.purchases || []).filter(r => !demoPurIds.has(Number(r.id)));
+      this.mem.purchase_items = (this.mem.purchase_items || []).filter(r => r.is_demo !== true && !demoPurIds.has(Number(r.purchase_id)));
+
+      this.mem.production_orders = (this.mem.production_orders || []).filter(r => !demoProdOrdIds.has(Number(r.id)));
+      this.mem.production_items = (this.mem.production_items || []).filter(r => r.is_demo !== true && !demoProdOrdIds.has(Number(r.production_id)));
+
+      this.mem.quotes = (this.mem.quotes || []).filter(r => !demoQuoteIds.has(Number(r.id)));
+      this.mem.quote_items = (this.mem.quote_items || []).filter(r => r.is_demo !== true && !demoQuoteIds.has(Number(r.quote_id)));
+
+      this.mem.orders = (this.mem.orders || []).filter(r => !demoOrderIds.has(Number(r.id)));
+      this.mem.order_items = (this.mem.order_items || []).filter(r => r.is_demo !== true && !demoOrderIds.has(Number(r.order_id)));
+
+      this.mem.loans = (this.mem.loans || []).filter(r => !demoLoanIds.has(Number(r.id)));
+      this.mem.loan_payments = (this.mem.loan_payments || []).filter(r => r.is_demo !== true && !demoLoanIds.has(Number(r.loan_id)));
+
+      this.mem.expenses = (this.mem.expenses || []).filter(r => !demoExpIds.has(Number(r.id)));
+      this.mem.recurring_expenses = (this.mem.recurring_expenses || []).filter(r => !demoRecExpIds.has(Number(r.id)));
+
+      this.mem.payments = (this.mem.payments || []).filter(r =>
+        r.is_demo !== true &&
+        !(r.sale_id != null && demoSaleIds.has(Number(r.sale_id))) &&
+        !(r.purchase_id != null && demoPurIds.has(Number(r.purchase_id)))
+      );
+      this.mem.account_movements = (this.mem.account_movements || []).filter(r => r.is_demo !== true && !isDemoName(r.note));
+      this.mem.inventory_movements = (this.mem.inventory_movements || []).filter(r =>
+        r.is_demo !== true &&
+        !isDemoName(r.notes) &&
+        !/stock de ejemplo/i.test(String(r.notes || '')) &&
+        !(r.ref_type === 'sale' && demoSaleIds.has(Number(r.ref_id))) &&
+        !(r.ref_type === 'purchase' && demoPurIds.has(Number(r.ref_id))) &&
+        !(r.ref_type === 'production' && demoProdOrdIds.has(Number(r.ref_id)))
+      );
+
+      // 2. Borrar fórmulas demo (si una fórmula demo tiene órdenes reales, solo desactivarla)
+      const realRecIds = new Set((this.mem.production_orders || []).map(o => Number(o.recipe_id)).filter(Boolean));
+      const demoRecipes = (this.mem.recipes || []).filter(r => isD(r, 'name'));
+      let removedFormulas = 0, hiddenRefs = 0;
+      const delRecIds = new Set();
+      demoRecipes.forEach(r => {
+        if (realRecIds.has(Number(r.id))) {
+          r.active = false; r.is_demo = false; hiddenRefs++;
+        } else {
+          delRecIds.add(Number(r.id)); removedFormulas++;
+        }
+      });
+      this.mem.recipes = (this.mem.recipes || []).filter(r => !delRecIds.has(Number(r.id)));
+      this.mem.recipe_items = (this.mem.recipe_items || []).filter(r => r.is_demo !== true && !delRecIds.has(Number(r.recipe_id)));
+
+      // 3. Borrar productos demo (si algún producto demo fue usado en una operación REAL, desactivarlo sin romper historial)
+      const realProdIds = new Set();
+      (this.mem.sale_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.purchase_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.quote_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.order_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.recipe_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.recipes || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.production_orders || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.production_items || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+      (this.mem.inventory_movements || []).forEach(x => { if (x.product_id) realProdIds.add(Number(x.product_id)); });
+
+      const delProdIds = new Set();
+      let removedProds = 0;
+      (this.mem.products || []).forEach(p => {
+        if (!isD(p, 'name')) return;
+        if (realProdIds.has(Number(p.id))) {
+          p.active = false; p.is_demo = false; hiddenRefs++;
+        } else {
+          delProdIds.add(Number(p.id)); removedProds++;
+        }
+      });
+      this.mem.products = (this.mem.products || []).filter(p => !delProdIds.has(Number(p.id)));
+      this.mem.inventory_movements = (this.mem.inventory_movements || []).filter(m => !delProdIds.has(Number(m.product_id)));
+
+      // 4. Borrar clientes / proveedores demo (si tienen operación real, solo desactivar)
+      const realPartyIds = new Set();
+      (this.mem.sales || []).forEach(x => { if (x.customer_id) realPartyIds.add(Number(x.customer_id)); });
+      (this.mem.purchases || []).forEach(x => { if (x.supplier_id) realPartyIds.add(Number(x.supplier_id)); });
+      (this.mem.quotes || []).forEach(x => { if (x.customer_id) realPartyIds.add(Number(x.customer_id)); });
+      (this.mem.orders || []).forEach(x => { if (x.customer_id) realPartyIds.add(Number(x.customer_id)); });
+
+      const delPartyIds = new Set();
+      let removedParties = 0;
+      (this.mem.parties || []).forEach(p => {
+        if (!isD(p, 'name')) return;
+        if (realPartyIds.has(Number(p.id))) {
+          p.active = false; p.is_demo = false; hiddenRefs++;
+        } else {
+          delPartyIds.add(Number(p.id)); removedParties++;
+        }
+      });
+      this.mem.parties = (this.mem.parties || []).filter(p => !delPartyIds.has(Number(p.id)));
+
+      // 5. Borrar empleados demo (si tienen nómina/adelanto real, solo desactivar)
+      const realEmpIds = new Set();
+      (this.mem.payroll_items || []).forEach(x => { if (x.employee_id) realEmpIds.add(Number(x.employee_id)); });
+      (this.mem.employee_advances || []).forEach(x => { if (x.employee_id) realEmpIds.add(Number(x.employee_id)); });
+      const delEmpIds = new Set();
+      let removedEmps = 0;
+      (this.mem.employees || []).forEach(e => {
+        if (!isD(e, 'name')) return;
+        if (realEmpIds.has(Number(e.id))) {
+          e.active = false; e.is_demo = false; hiddenRefs++;
+        } else {
+          delEmpIds.add(Number(e.id)); removedEmps++;
+        }
+      });
+      this.mem.employees = (this.mem.employees || []).filter(e => !delEmpIds.has(Number(e.id)));
+
+      // 6. Si el negocio quedó sin operaciones reales, re-habilitar la tarjeta de Saldos Iniciales (Apertura)
+      const hasRealOps = (this.mem.sales || []).length > 0 || (this.mem.purchases || []).length > 0 || (this.mem.products || []).filter(p => p.active !== false).length > 0;
+      if (!hasRealOps && this.mem.settings?.[0]) {
+        this.mem.settings[0].apertura_completada = false;
+        this.mem.settings[0].capital_inicial_usd = 0;
       }
-      if (demoPartyIds.size) {
-        this.mem.parties = (this.mem.parties || []).filter(p => !demoPartyIds.has(Number(p.id)));
-        await this.saveTable('parties', this.mem.parties, false);
+
+      // 7. Recalcular costos, ajustar secuencias limpias (para empezar en #1 si quedó vacío) y persistir todo
+      await this.recalcularCostos();
+      const touchedTables = [
+        'products', 'parties', 'employees', 'recipes', 'recipe_items',
+        'production_orders', 'production_items', 'sales', 'sale_items', 'sale_returns', 'sale_return_items',
+        'purchases', 'purchase_items', 'payments', 'expenses', 'recurring_expenses',
+        'quotes', 'quote_items', 'orders', 'order_items', 'loans', 'loan_payments',
+        'account_movements', 'inventory_movements'
+      ];
+      for (const t of touchedTables) {
+        this.seqs[t] = (this.mem[t] || []).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+        await this.saveTable(t, this.mem[t] || [], false);
       }
-      if (removedProds || removedParties) {
-        await this.saveTable('settings', this.mem.settings || []);
-      }
-      return {data: {productos: removedProds, contactos: removedParties}, error: null};
+      await this.saveTable('settings', this.mem.settings || []);
+
+      return {
+        data: {
+          productos: removedProds,
+          contactos: removedParties,
+          formulas: removedFormulas,
+          ventas: demoSaleIds.size,
+          compras: demoPurIds.size,
+          gastos: demoExpIds.size + demoRecExpIds.size,
+          cotizaciones: demoQuoteIds.size,
+          pedidos: demoOrderIds.size,
+          producciones: demoProdOrdIds.size,
+          empleados: removedEmps,
+          prestamos: demoLoanIds.size,
+          ocultos_con_historial: hiddenRefs
+        },
+        error: null
+      };
     }
 
     // ---- REINICIAR SISTEMA ----
@@ -2065,10 +2518,19 @@ const LDB = {
       for (const t of movTables) { this.mem[t] = []; this.seqs[t] = 0; await this.idbPut('tables', [], t); }
       (this.mem.accounts || []).forEach(a => { a.opening_balance = 0; });
 
-      // También limpiar cualquier producto o contacto de ejemplo cargado al inicio
+      // También limpiar cualquier producto, fórmula, contacto, empleado o gasto fijo de ejemplo
       const isDemoName = (n) => /\(ejemplo\)/i.test(String(n || ''));
-      this.mem.products = (this.mem.products || []).filter(p => !isDemoName(p.name));
-      this.mem.parties = (this.mem.parties || []).filter(p => !isDemoName(p.name));
+      const keepReal = (r, f = 'name') => !(r && (r.is_demo === true || isDemoName(r[f])));
+      this.mem.products = (this.mem.products || []).filter(p => keepReal(p, 'name'));
+      this.mem.parties = (this.mem.parties || []).filter(p => keepReal(p, 'name'));
+      const keptRecIds = new Set((this.mem.recipes || []).filter(r => keepReal(r, 'name')).map(r => Number(r.id)));
+      this.mem.recipes = (this.mem.recipes || []).filter(r => keptRecIds.has(Number(r.id)));
+      this.mem.recipe_items = (this.mem.recipe_items || []).filter(ri => ri.is_demo !== true && keptRecIds.has(Number(ri.recipe_id)));
+      this.mem.employees = (this.mem.employees || []).filter(e => keepReal(e, 'name'));
+      this.mem.recurring_expenses = (this.mem.recurring_expenses || []).filter(e => keepReal(e, 'name'));
+      await this.saveTable('recipes', this.mem.recipes || [], false);
+      await this.saveTable('recipe_items', this.mem.recipe_items || [], false);
+      await this.saveTable('employees', this.mem.employees || [], false);
       this.mem.products.forEach(p => { p.auto_cost_usd = null; p.avg_cost_usd = Number(p.manual_cost_usd || 0); });
       (this.mem.recurring_expenses || []).forEach(r => { r.last_paid_ym = null; r.last_paid_at = null; });
 

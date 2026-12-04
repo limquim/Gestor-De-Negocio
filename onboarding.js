@@ -333,7 +333,7 @@ function showOnboarding() {
         </label>` : ''}
         <label class="chk">
           <input type="checkbox" id="obDemo" ${ST.loadDemo ? 'checked' : ''}>
-          <span><b>Cargar 3 productos y 1 cliente de ejemplo (opcional)</b><br><small class="mut">Déjalo desmarcado si quieres arrancar completamente limpio con tus propios datos.</small></span>
+          <span><b>Cargar negocio completo de ejemplo para explorar (opcional)</b><br><small class="mut">Crea productos, combos, clientes, proveedor, ventas, compra, gasto, cotización y fórmula (según tu perfil). Luego puedes borrar todo lo de ejemplo en 1 toque.</small></span>
         </label>
         <div class="row">
           <button type="button" class="btn ghost" id="obPrev">&lsaquo; Atrás</button>
