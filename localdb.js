@@ -372,7 +372,7 @@ const LDB = {
     this.meta.defaultCatsV48 = true;
 
     this.mem.price_lists = [
-      {id: 1, name: 'Mayorista', adjust_percent: -10, active: true}
+      {id: 1, name: 'Mayorista', mode: 'percent', adjust_percent: -10, custom_prices: {}, active: true}
     ];
 
     this.mem.message_templates = [
@@ -1146,6 +1146,18 @@ const LDB = {
         const id = raw.id != null ? Number(raw.id) : this.nextId(t);
         if (id > (this.seqs[t] || 0)) this.seqs[t] = id;
         const rec = {active: true, created_at: now, ...raw, id};
+        if (t === 'price_lists') {
+          rec.mode = rec.mode === 'custom' ? 'custom' : 'percent';
+          rec.adjust_percent = rec.mode === 'custom' ? 0 : Number(rec.adjust_percent || 0);
+          const cleanCp = {};
+          if (rec.custom_prices && typeof rec.custom_prices === 'object') {
+            Object.entries(rec.custom_prices).forEach(([k, v]) => {
+              const nv = Number(v);
+              if (Number.isFinite(nv) && nv > 0) cleanCp[String(k)] = this.r4(nv);
+            });
+          }
+          rec.custom_prices = cleanCp;
+        }
         if (t === 'products') {
           rec.is_combo = !!rec.is_combo;
           rec.combo_items = rec.is_combo && Array.isArray(rec.combo_items)
@@ -1188,6 +1200,19 @@ const LDB = {
         if (spec.filters.every(f => this.matchFilter(r, f))) {
           const oldSnap = {...r};
           Object.assign(r, spec.payload);
+          if (t === 'price_lists') {
+            r.mode = r.mode === 'custom' ? 'custom' : 'percent';
+            if (r.mode === 'custom') r.adjust_percent = 0;
+            else r.adjust_percent = Number(r.adjust_percent || 0);
+            const cleanCp = {};
+            if (r.custom_prices && typeof r.custom_prices === 'object') {
+              Object.entries(r.custom_prices).forEach(([k, v]) => {
+                const nv = Number(v);
+                if (Number.isFinite(nv) && nv > 0) cleanCp[String(k)] = this.r4(nv);
+              });
+            }
+            r.custom_prices = cleanCp;
+          }
           if (t === 'products') {
             if (r.is_combo) {
               r.combo_items = Array.isArray(r.combo_items)
@@ -2415,6 +2440,20 @@ const LDB = {
       });
       this.mem.products = (this.mem.products || []).filter(p => !delProdIds.has(Number(p.id)));
       this.mem.inventory_movements = (this.mem.inventory_movements || []).filter(m => !delProdIds.has(Number(m.product_id)));
+      if (delProdIds.size && Array.isArray(this.mem.price_lists)) {
+        let plChanged = false;
+        this.mem.price_lists.forEach(pl => {
+          if (pl.custom_prices && typeof pl.custom_prices === 'object') {
+            delProdIds.forEach(pid => {
+              if (Object.prototype.hasOwnProperty.call(pl.custom_prices, String(pid))) {
+                delete pl.custom_prices[String(pid)];
+                plChanged = true;
+              }
+            });
+          }
+        });
+        if (plChanged) await this.saveTable('price_lists', this.mem.price_lists, false);
+      }
 
       // 4. Borrar clientes / proveedores demo (si tienen operación real, solo desactivar)
       const realPartyIds = new Set();

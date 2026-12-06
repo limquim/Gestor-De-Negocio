@@ -22,9 +22,16 @@ const DIRS = {
     {k: 'kind', l: 'Tipo', type: 'select', opts: {unidad: 'Unidad', masa: 'Masa (base: gramo)', volumen: 'Volumen (base: mililitro)'}},
     {k: 'factor_to_base', l: 'Equivale a (g, ml o und)', type: 'number', req: 1}],
     title: r => `${r.name} (${r.symbol})`, sub: r => `1 ${r.symbol} = ${qty(r.factor_to_base)} de la unidad base`},
-  listas: {label: 'Listas de precios', desc: 'Porcentajes automáticos (ej: Mayor, Distribuidor)', table: 'price_lists', order: 'name', fields: [
+  listas: {label: 'Listas de precios', desc: 'Precios fijos por producto o porcentajes (ej: Mayor, Distribuidor)', table: 'price_lists', order: 'name', fields: [
     {k: 'name', l: 'Nombre (ej: Mayor)', req: 1}, {k: 'adjust_percent', l: 'Ajuste sobre el precio de venta, en % (ej: -10 para 10% menos)', type: 'number', req: 1}],
-    title: r => r.name, sub: r => (r.adjust_percent > 0 ? '+' : '') + qty(r.adjust_percent) + '% sobre el precio de venta'},
+    title: r => r.name, sub: r => {
+      const n = r.custom_prices && typeof r.custom_prices === 'object'
+        ? Object.keys(r.custom_prices).filter(k => Number(r.custom_prices[k]) > 0).length
+        : 0;
+      if (r.mode === 'custom') return `Precios fijos por producto · ${n} ${n === 1 ? 'asignado' : 'asignados'}`;
+      const pct = Number(r.adjust_percent || 0);
+      return `${pct > 0 ? '+' : ''}${qty(pct)}% sobre precio normal${n ? ` · ${n} ${n === 1 ? 'precio fijo' : 'precios fijos'}` : ''}`;
+    }},
   plantillas: {label: 'Plantillas de mensajes', desc: 'Textos rápidos para campañas y cobros por WhatsApp', table: 'message_templates', order: 'name', fields: [
     {k: 'name', l: 'Nombre', req: 1}, {k: 'body', l: 'Mensaje (usa {nombre} {producto} {negocio} {dias} {saldo})', type: 'textarea', req: 1}],
     title: r => r.name, sub: r => (r.body || '').slice(0, 65)},
@@ -142,6 +149,7 @@ async function viewDir(key) {
   if (!c.all) qb = qb.eq('active', true);
   const rows = await q(qb.order(c.order));
   const isParties = key === 'terceros';
+  const isLists = key === 'listas';
 
   let debtMap = {};
   if (isParties) {
@@ -186,6 +194,27 @@ async function viewDir(key) {
     });
     $('#dCount').textContent = `Mostrando ${list.length} de ${rows.length} ${rows.length === 1 ? 'registro' : 'registros'}`;
     $('#dList').innerHTML = list.map(r => {
+      if (isLists) {
+        const nFixed = r.custom_prices && typeof r.custom_prices === 'object'
+          ? Object.keys(r.custom_prices).filter(k => Number(r.custom_prices[k]) > 0).length
+          : 0;
+        const badgeTxt = r.mode === 'custom'
+          ? 'Precios fijos'
+          : `${Number(r.adjust_percent || 0) > 0 ? '+' : ''}${qty(r.adjust_percent || 0)}%`;
+        return `<div class="loan-item">
+          <button type="button" class="loan-item-main" data-plprices="${r.id}">
+            <span style="flex:1;min-width:140px">
+              <b>${esc(c.title(r))}</b>
+              <small style="display:block;color:var(--mut)">${esc(c.sub(r))}</small>
+            </span>
+            <span class="badge ${r.mode === 'custom' ? 'ok' : 'prep'}" style="flex:none">${esc(badgeTxt)}</span>
+          </button>
+          <div class="loan-item-foot">
+            <button type="button" class="lnk" data-pledit="${r.id}" style="font-size:.82rem;padding:0">Editar lista</button>
+            <button type="button" class="btn" data-plprices="${r.id}" data-nodelay="1" style="min-height:34px;padding:.2rem .75rem;font-size:.82rem">${nFixed ? `Asignar precios (${nFixed})` : 'Asignar precios'}</button>
+          </div>
+        </div>`;
+      }
       const dm = isParties ? debtMap[r.id] : null;
       const right = dm && (dm.cxc || dm.cxp)
         ? `<span class="n" style="flex:none">
@@ -207,8 +236,22 @@ async function viewDir(key) {
       draw();
     };
   }
-  if (!c.noAdd) $('#dAdd').onclick = () => run(() => dirForm(c, null));
+  if (!c.noAdd) $('#dAdd').onclick = () => run(() => isLists ? priceListForm(null) : dirForm(c, null));
   $('#dList').onclick = (e) => {
+    if (isLists) {
+      const edB = e.target.closest('[data-pledit]');
+      if (edB) {
+        const row = rows.find(r => String(r.id) === edB.dataset.pledit);
+        if (row) run(() => priceListForm(row));
+        return;
+      }
+      const prB = e.target.closest('[data-plprices]');
+      if (prB) {
+        const row = rows.find(r => String(r.id) === prB.dataset.plprices);
+        if (row) run(() => priceListItemsSheet(row));
+        return;
+      }
+    }
     const b = e.target.closest('[data-id]'); if (!b) return;
     const row = rows.find(r => String(r.id) === b.dataset.id);
     if (!row) return;
@@ -321,9 +364,9 @@ async function dirForm(c, row) {
   let extraHtml = '';
   let plists = [];
   if (c.table === 'parties') {
-    plists = await db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []));
+    plists = await db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []));
     if (plists.length) {
-      extraHtml = `<label>Lista de precios predeterminada (opcional)<select name="price_list_id"><option value="">Precio normal (0%)</option>${plists.map(l => `<option value="${l.id}" ${String(row?.price_list_id || '') === String(l.id) ? 'selected' : ''}>${esc(l.name)} (${+l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)</option>`).join('')}</select></label>`;
+      extraHtml = `<label>Lista de precios predeterminada (opcional)<select name="price_list_id"><option value="">Precio normal (Detal)</option>${plists.map(l => `<option value="${l.id}" ${String(row?.price_list_id || '') === String(l.id) ? 'selected' : ''}>${esc(typeof priceListLabel === 'function' ? priceListLabel(l) : l.name)}</option>`).join('')}</select></label>`;
     }
   }
   const fields = c.fields.map(f => {
@@ -357,6 +400,317 @@ async function dirForm(c, row) {
   if (row && !c.noDel) $('#dDel').onclick = () => run(async () => {
     if (!confirm('¿Desactivar este registro?')) return;
     await q(db.from(c.table).update({active: false}).eq('id', row.id)); if (c.table === 'payment_methods') await loadMethods(); closeSheet(); toast('Desactivado'); render();
+  });
+}
+
+
+// ---------- Listas de precios híbridas (precios fijos por producto o porcentaje con excepciones) ----------
+async function priceListForm(list) {
+  const isEdit = !!list;
+  const initMode = isEdit ? (list.mode === 'custom' ? 'custom' : 'percent') : 'custom';
+  const initPct = isEdit ? Number(list.adjust_percent || 0) : -10;
+  const nFixed = list?.custom_prices && typeof list.custom_prices === 'object'
+    ? Object.keys(list.custom_prices).filter(k => Number(list.custom_prices[k]) > 0).length
+    : 0;
+
+  openSheet(isEdit ? 'Editar lista de precios' : 'Nueva lista de precios', `<form id="plCfgForm" class="stack">
+    <label>Nombre de la lista<input name="name" value="${esc(list?.name || '')}" placeholder="Ej: Mayor, Distribuidor, VIP..." required></label>
+    <label>¿Cómo funciona esta lista?
+      <select name="mode">
+        <option value="custom" ${initMode === 'custom' ? 'selected' : ''}>Precios fijos por producto (tú asignas el precio exacto a cada uno)</option>
+        <option value="percent" ${initMode === 'percent' ? 'selected' : ''}>Porcentaje automático sobre el precio normal (acepta excepciones fijas)</option>
+      </select>
+    </label>
+    <div id="plPctWrap" class="${initMode === 'custom' ? 'hidden' : ''}">
+      <label>Ajuste automático en % (ej: -10 para 10% menos, +5 para 5% más)
+        <input name="adjust_percent" type="number" step="0.5" value="${initPct}" ${initMode === 'custom' ? 'disabled' : ''}>
+      </label>
+    </div>
+    <p class="mut" id="plModeHint" style="margin:0"></p>
+    <div class="row">
+      <button type="submit" class="btn">${isEdit ? 'Guardar lista' : 'Crear lista'}</button>
+      ${isEdit ? `<button type="button" class="btn ghost" id="plOpenItems" data-nodelay="1">Asignar precios (${nFixed})</button>` : ''}
+      ${isEdit ? '<button type="button" class="btn ghost bad" id="plDeactBtn">Desactivar</button>' : ''}
+    </div>
+  </form>`);
+
+  const f = $('#sheet #plCfgForm') || $('#plCfgForm'), el = f.elements;
+  const syncMode = () => {
+    const isCustom = el.mode.value === 'custom';
+    $('#plPctWrap').classList.toggle('hidden', isCustom);
+    el.adjust_percent.disabled = isCustom;
+    $('#plModeHint').innerHTML = isCustom
+      ? 'Ideal cuando cada producto tiene su propio precio al mayor (ej: detal $1,20 y mayor $0,80). Los productos sin precio asignado conservan su precio normal.'
+      : 'Aplica el porcentaje a todos los productos, y si asignas un precio fijo a algún producto específico, ese precio individual tendrá prioridad.';
+  };
+  el.mode.onchange = syncMode;
+  syncMode();
+
+  if (isEdit && $('#plOpenItems')) {
+    $('#plOpenItems').onclick = () => run(() => priceListItemsSheet(list));
+  }
+  if (isEdit && $('#plDeactBtn')) {
+    $('#plDeactBtn').onclick = () => run(async () => {
+      if (!confirm(`¿Desactivar la lista "${list.name}"?`)) return;
+      await q(db.from('price_lists').update({active: false}).eq('id', list.id));
+      closeSheet(); toast('Lista desactivada'); render();
+    });
+  }
+
+  f.onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const mode = el.mode.value === 'custom' ? 'custom' : 'percent';
+      const payload = {
+        name: el.name.value.trim(),
+        mode,
+        adjust_percent: mode === 'custom' ? 0 : (Number(el.adjust_percent.value) || 0)
+      };
+      if (!isEdit) payload.custom_prices = {};
+      if (isEdit) {
+        const updated = await q(db.from('price_lists').update(payload).eq('id', list.id).select('*').single());
+        closeSheet(); toast('Lista actualizada'); render();
+        return updated;
+      } else {
+        const created = await q(db.from('price_lists').insert(payload).select('*').single());
+        toast(`Lista "${created.name}" creada`);
+        render();
+        if (mode === 'custom') {
+          await priceListItemsSheet(created);
+        } else {
+          closeSheet();
+        }
+      }
+    });
+  };
+}
+
+async function priceListItemsSheet(list) {
+  const [freshList, prods, catsRaw] = await Promise.all([
+    q(db.from('price_lists').select('*').eq('id', list.id).single()).catch(() => list),
+    db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,is_combo,combo_items,track_inventory,product_categories(name,sells_regularly)').eq('active', true).order('name')
+      .then(r => r.error ? q(db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,avg_cost_usd,manual_cost_usd,is_service').eq('active', true).order('name')) : (r.data || [])),
+    q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name'))
+  ]);
+
+  const L = freshList || list;
+  const cats = typeof sortProductCategories === 'function' ? sortProductCategories(catsRaw) : catsRaw;
+  const showCosts = !(S.role === 'vendedor' && typeof staffCan === 'function' && !staffCan('inventario_full'));
+  const pmAll = Object.fromEntries(prods.map(p => [Number(p.id), p]));
+  const costOfP = (p) => {
+    if (p.is_combo && typeof comboCost === 'function') return comboCost(p, pmAll);
+    return Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
+  };
+
+  // Mapa mutable de precios asignados en esta sesión
+  const draft = {};
+  if (L.custom_prices && typeof L.custom_prices === 'object') {
+    Object.entries(L.custom_prices).forEach(([k, v]) => {
+      const nv = Number(v);
+      if (Number.isFinite(nv) && nv > 0) draft[String(k)] = nv;
+    });
+  }
+
+  // Excluir materias primas / subproductos sin precio de venta ni precio asignado
+  const isRawHidden = (p) => {
+    if (p.is_combo || p.is_service) return false;
+    if (Number(p.sale_price_usd || 0) > 0 || draft[String(p.id)] > 0) return false;
+    if (typeof isRawMaterialProd === 'function' && isRawMaterialProd(p)) return true;
+    return p.track_inventory === false;
+  };
+  const allItems = prods.filter(p => !isRawHidden(p));
+
+  const ST = {q: '', cat: 'all', flt: 'all'};
+  const isCustom = L.mode === 'custom';
+  const pct = Number(L.adjust_percent || 0);
+  const autoFallback = (base) => isCustom ? base : Math.max(0, Math.round(base * (1 + pct / 100) * 100) / 100);
+
+  openSheet(`Precios · ${esc(L.name)}`, `
+    <div class="stack">
+      <div class="card" style="margin:0;padding:.75rem .9rem;background:var(--bg)">
+        <div class="title-row">
+          <b>${esc(L.name)}</b>
+          <span class="badge ${isCustom ? 'ok' : 'prep'}">${isCustom ? 'Precios fijos' : `${pct > 0 ? '+' : ''}${qty(pct)}% + fijos`}</span>
+        </div>
+        <small class="mut" id="pliCount" style="display:block;margin-top:.2rem"></small>
+      </div>
+
+      <input id="pliQ" type="search" placeholder="Buscar producto o código...">
+      <div class="grid">
+        <label style="margin:0">Categoría
+          <select id="pliCat">
+            <option value="all">Todas las categorías</option>
+            ${cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+            <option value="null">Sin categoría</option>
+          </select>
+        </label>
+        <div class="chips" id="pliFlt" style="align-self:end">
+          <button type="button" data-f="all" class="on">Todos</button>
+          <button type="button" data-f="set">Con precio fijo</button>
+          <button type="button" data-f="empty">Sin asignar</button>
+        </div>
+      </div>
+
+      <details class="card" style="margin:0;padding:.65rem .8rem;background:var(--bg)">
+        <summary style="font-size:.86rem;font-weight:700;cursor:pointer">Atajo opcional: rellenar vacíos con %</summary>
+        <div class="stack" style="margin-top:.55rem;gap:.45rem">
+          <small class="mut">Calcula un punto de partida sobre el precio normal solo para los productos visibles que estén vacíos, y luego ajusta cada uno a tu gusto.</small>
+          <div class="row0" style="gap:.4rem;align-items:flex-end">
+            <label style="flex:1;margin:0">Ajuste % (ej: -15)<input id="pliFillPct" type="number" step="0.5" value="-10"></label>
+            <button type="button" class="btn ghost" id="pliFillBtn" data-nodelay="1" style="min-height:46px;white-space:nowrap">Rellenar vacíos</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="list" id="pliList"></div>
+
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="pliSave" data-nodelay="1">Guardar precios</button>
+        <button type="button" class="btn ghost" id="pliCfg" data-nodelay="1">Editar lista</button>
+      </div>
+    </div>`);
+
+  const getVisible = () => {
+    const t = ST.q.trim().toLowerCase();
+    return allItems.filter(p => {
+      if (ST.cat !== 'all') {
+        const cid = p.category_id == null ? 'null' : String(p.category_id);
+        if (cid !== ST.cat) return false;
+      }
+      const hasOv = Number(draft[String(p.id)] || 0) > 0;
+      if (ST.flt === 'set' && !hasOv) return false;
+      if (ST.flt === 'empty' && hasOv) return false;
+      if (!t) return true;
+      return `${p.name || ''} ${p.sku || ''}`.toLowerCase().includes(t);
+    });
+  };
+
+  const paintMetaFor = (p, val) => {
+    const base = Number(p.sale_price_usd || 0);
+    const cost = costOfP(p);
+    const eff = val > 0 ? val : autoFallback(base);
+    const parts = [];
+    if (val > 0) {
+      if (base > 0) {
+        const diff = Math.round(((val - base) / base) * 100);
+        parts.push(`<span class="${diff < 0 ? 'in' : diff > 0 ? 'warn' : 'mut'}">${diff > 0 ? '+' : ''}${diff}% vs normal</span>`);
+      }
+      if (showCosts && cost > 0) {
+        const mg = Math.round(((val - cost) / val) * 100);
+        parts.push(`<span class="${val < cost ? 'bad' : 'in'}">Margen: <b>${mg}%</b></span>`);
+      }
+    } else {
+      parts.push(isCustom ? `Usa normal: <b>${fmtCur(base)}</b>` : `Usa auto (${pct > 0 ? '+' : ''}${qty(pct)}%): <b>${fmtCur(eff)}</b>`);
+    }
+    return parts.join(' · ');
+  };
+
+  const paintCount = () => {
+    const n = Object.keys(draft).filter(k => Number(draft[k]) > 0).length;
+    $('#pliCount').textContent = `${n} ${n === 1 ? 'producto con precio individual asignado' : 'productos con precio individual asignado'} · Deja vacío para usar ${isCustom ? 'el precio normal (Detal)' : `el ajuste de ${pct > 0 ? '+' : ''}${qty(pct)}%`}.`;
+    $('#pliSave').textContent = `Guardar precios (${n})`;
+  };
+
+  const draw = () => {
+    paintCount();
+    const listVis = getVisible();
+    if (!allItems.length) {
+      $('#pliList').innerHTML = '<p class="mut">Aún no tienes productos con precio de venta creados.</p>';
+      return;
+    }
+    $('#pliList').innerHTML = listVis.map(p => {
+      const pid = String(p.id);
+      const val = Number(draft[pid] || 0);
+      const base = Number(p.sale_price_usd || 0);
+      const cost = costOfP(p);
+      const ph = isCustom ? `Normal: ${fmt(base)}` : `Auto: ${fmt(autoFallback(base))}`;
+      return `<div class="loan-item" data-plp="${pid}" style="padding:.7rem .8rem;gap:.45rem">
+        <div class="title-row" style="align-items:flex-start;gap:.5rem">
+          <div style="flex:1;min-width:140px">
+            <b>${esc(p.name)}${p.is_combo ? ' <span class="badge ok" style="font-size:.66rem;padding:.02rem .3rem">Combo</span>' : ''}</b>
+            <small class="mut" style="display:block">Detal: <b>${fmtCur(base)}</b>${showCosts && cost > 0 ? ` · Costo: ${fmtCur(cost)}` : ''}</small>
+          </div>
+          <div class="row0" style="gap:.3rem;align-items:center;flex:none">
+            <input type="number" step="0.01" min="0" data-pli="${pid}" value="${val > 0 ? val : ''}" placeholder="${esc(ph)}" style="width:6.8rem;min-height:40px;margin:0;text-align:right;font-weight:700">
+            <button type="button" class="lnk bad ${val > 0 ? '' : 'hidden'}" data-plclr="${pid}" title="Quitar precio fijo" style="padding:.25rem .35rem;font-size:1rem">&times;</button>
+          </div>
+        </div>
+        <small class="mut pli-meta" style="display:block">${paintMetaFor(p, val)}</small>
+      </div>`;
+    }).join('') || '<p class="mut">No hay productos que coincidan con ese filtro.</p>';
+  };
+  draw();
+
+  $('#pliQ').oninput = (e) => { ST.q = e.target.value; draw(); };
+  $('#pliCat').onchange = (e) => { ST.cat = e.target.value; draw(); };
+  $('#pliFlt').onclick = (e) => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    ST.flt = b.dataset.f;
+    document.querySelectorAll('#pliFlt button').forEach(x => x.classList.toggle('on', x === b));
+    draw();
+  };
+
+  $('#pliList').addEventListener('input', (e) => {
+    const pid = e.target.dataset.pli;
+    if (!pid) return;
+    const val = Number(e.target.value || 0);
+    if (val > 0) draft[pid] = Math.round(val * 10000) / 10000;
+    else delete draft[pid];
+    const row = e.target.closest('[data-plp]');
+    const p = pmAll[+pid];
+    if (row && p) {
+      const meta = row.querySelector('.pli-meta');
+      if (meta) meta.innerHTML = paintMetaFor(p, val > 0 ? val : 0);
+      const clr = row.querySelector('[data-plclr]');
+      if (clr) clr.classList.toggle('hidden', !(val > 0));
+    }
+    paintCount();
+  });
+
+  $('#pliList').addEventListener('click', (e) => {
+    const clr = e.target.closest('[data-plclr]');
+    if (!clr) return;
+    const pid = clr.dataset.plclr;
+    delete draft[pid];
+    const row = clr.closest('[data-plp]');
+    const inp = row?.querySelector('[data-pli]');
+    if (inp) inp.value = '';
+    const p = pmAll[+pid];
+    const meta = row?.querySelector('.pli-meta');
+    if (meta && p) meta.innerHTML = paintMetaFor(p, 0);
+    clr.classList.add('hidden');
+    paintCount();
+  });
+
+  $('#pliFillBtn').onclick = () => {
+    const fillPct = Number($('#pliFillPct')?.value || 0);
+    let filled = 0;
+    getVisible().forEach(p => {
+      const pid = String(p.id);
+      const base = Number(p.sale_price_usd || 0);
+      if (!(draft[pid] > 0) && base > 0) {
+        const calc = Math.max(0.01, Math.round(base * (1 + fillPct / 100) * 100) / 100);
+        draft[pid] = calc;
+        filled++;
+      }
+    });
+    if (!filled) return toast('No hay productos vacíos visibles para rellenar', true);
+    draw();
+    toast(`${filled} precio(s) sugerido(s) rellenado(s). Ajusta los que necesites y pulsa Guardar.`);
+  };
+
+  $('#pliCfg').onclick = () => run(() => priceListForm({...L, custom_prices: {...draft}}));
+
+  $('#pliSave').onclick = () => run(async () => {
+    const clean = {};
+    Object.entries(draft).forEach(([k, v]) => {
+      const nv = Number(v);
+      if (Number.isFinite(nv) && nv > 0) clean[String(k)] = Math.round(nv * 10000) / 10000;
+    });
+    await q(db.from('price_lists').update({custom_prices: clean}).eq('id', L.id));
+    closeSheet();
+    toast(`Precios guardados en "${L.name}"`);
+    render();
   });
 }
 

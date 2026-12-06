@@ -16,9 +16,32 @@ function saveHeldSales(arr) {
 const waDigits = (t) => String(t || '').replace(/\D/g, '').replace(/^0/, '58');
 const optList = (obj, sel) => Object.entries(obj).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v}</option>`).join('');
 
-function priceWithList(basePrice, listObj) {
+function priceListCustomPrice(listObj, productId) {
+  if (!listObj || productId == null || !listObj.custom_prices || typeof listObj.custom_prices !== 'object') return null;
+  const v = Number(listObj.custom_prices[String(productId)]);
+  return Number.isFinite(v) && v > 0 ? Math.round(v * 10000) / 10000 : null;
+}
+
+function priceListLabel(l) {
+  if (!l) return 'Precio normal';
+  const n = l.custom_prices && typeof l.custom_prices === 'object'
+    ? Object.keys(l.custom_prices).filter(k => Number(l.custom_prices[k]) > 0).length
+    : 0;
+  if (l.mode === 'custom') {
+    return `${l.name} (${n ? n + (n === 1 ? ' precio fijo' : ' precios fijos') : 'Precios fijos'})`;
+  }
+  const pct = Number(l.adjust_percent || 0);
+  const pctTxt = `${pct > 0 ? '+' : ''}${qty(pct)}%`;
+  return n > 0 ? `${l.name} (${pctTxt} · ${n} ${n === 1 ? 'fijo' : 'fijos'})` : `${l.name} (${pctTxt})`;
+}
+
+function priceWithList(basePrice, listObj, productId = null) {
   const b = Number(basePrice || 0);
-  if (!listObj || !b) return b;
+  if (!listObj) return b;
+  const custom = priceListCustomPrice(listObj, productId);
+  if (custom !== null) return custom;
+  if (listObj.mode === 'custom') return b;
+  if (!b) return b;
   const pct = Number(listObj.adjust_percent || 0);
   return Math.max(0, Math.round(b * (1 + pct / 100) * 100) / 100);
 }
@@ -31,7 +54,7 @@ async function vData() {
     db.from('parties').select('id,name,phone,price_list_id').eq('is_customer', true).eq('active', true).order('name')
       .then(r => r.error ? q(db.from('parties').select('id,name,phone').eq('is_customer', true).eq('active', true).order('name')) : r.data),
     db.from('accounts').select('id,name,currency,methods,is_default').eq('active', true).order('is_default', {ascending: false}).order('id').then(r => r.error ? q(db.from('accounts').select('id,name,currency,methods').eq('active', true).order('id')) : r.data),
-    db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name').then(r => r.error ? [] : (r.data || [])),
+    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name').then(r2 => r2.error ? [] : (r2.data || [])) : (r.data || [])),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || [])),
     db.from('sale_items').select('product_id,quantity').order('id', {ascending: false}).limit(300).then(r => r.error ? [] : (r.data || []))
   ]);
@@ -116,8 +139,14 @@ async function viewVenta() {
   };
   const curPriceList = () => D.lists.find(l => String(l.id) === String($('#vList')?.value || '')) || null;
   const packsOn = typeof hasMod === 'function' && hasMod('packs');
+  const packPriceForList = (c, pl) => {
+    const unitOv = priceListCustomPrice(pl, c.pid);
+    if (unitOv !== null) return Math.round(unitOv * c.upk * 100) / 100;
+    const basePk = c.packPrice0 > 0 ? c.packPrice0 : Math.round(c.price0 * c.upk * 100) / 100;
+    return priceWithList(basePk, pl, null);
+  };
   const line = (pid, qv, pr) => {
-    const p = pm[pid], base = +p?.sale_price_usd || 0, adj = priceWithList(base, curPriceList());
+    const p = pm[pid], base = +p?.sale_price_usd || 0, adj = priceWithList(base, curPriceList(), pid);
     const upk = (!p?.is_service && !p?.is_combo && Number(p?.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
     return {
       pid, name: p?.name, unit: p?.unit, qty: qv, price: pr ?? adj, price0: base,
@@ -176,7 +205,7 @@ async function viewVenta() {
   $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${heldBar}${ordBanner}
   <div class="card stack">
     <div class="row0"><label style="flex:1">Cliente<select id="vCust"><option value="">Cliente general</option>${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><button class="btn ghost" type="button" id="vNewC" aria-label="Nuevo cliente">+</button></div>
-    ${D.lists.length ? `<label>Lista de precios<select id="vList"><option value="">Precio normal (0%)</option>${D.lists.map(l => `<option value="${l.id}">${esc(l.name)} (${+l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)</option>`).join('')}</select></label>` : ''}
+    ${D.lists.length ? `<label>Lista de precios<select id="vList"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(priceListLabel(l))}</option>`).join('')}</select></label>` : ''}
     <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
       <label class="chk" style="margin:0"><input type="checkbox" id="vIva"> <b>Aplicar IVA</b></label>
       <label id="vIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
@@ -318,17 +347,23 @@ async function viewVenta() {
   };
   drawCart(); drawPays();
 
+  const paintFastProds = () => {
+    const box = $('#vFastProds');
+    if (!box) return;
+    const pl = curPriceList();
+    box.innerHTML = D.topProds.map(p => `<button type="button" data-fadd="${p.id}">${esc(p.name)} · <b>${fmtCur(priceWithList(p.sale_price_usd, pl, p.id))}</b></button>`).join('');
+  };
   const applyPriceListToCart = () => {
     const pl = curPriceList();
     V.cart.forEach(c => {
       if (c.svc && c.price === 0) return;
       if (c.usePack && c.upk > 1) {
-        const basePk = c.packPrice0 > 0 ? c.packPrice0 : Math.round(c.price0 * c.upk * 100) / 100;
-        c.price = priceWithList(basePk, pl);
+        c.price = packPriceForList(c, pl);
       } else {
-        c.price = priceWithList(c.price0, pl);
+        c.price = priceWithList(c.price0, pl, c.pid);
       }
     });
+    paintFastProds();
     drawCart();
   };
   if ($('#vList')) $('#vList').onchange = () => { applyPriceListToCart(); const pl = curPriceList(); toast(pl ? `Lista "${pl.name}" aplicada` : 'Precios normales restaurados'); };
@@ -346,7 +381,7 @@ async function viewVenta() {
   $('#vSearch').oninput = (e) => {
     const t = e.target.value.trim().toLowerCase(), pl = curPriceList();
     $('#vRes').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => {
-      const pr = priceWithList(p.sale_price_usd, pl);
+      const pr = priceWithList(p.sale_price_usd, pl, p.id);
       let stInfo = '';
       if (p.is_combo) {
         const av = comboAvailLocal(p);
@@ -369,7 +404,7 @@ async function viewVenta() {
     else V.cart.push(line(p.id, 1));
     drawCart();
     const curQ = V.cart.find(c => c.pid === p.id)?.qty || 1;
-    return {ok: true, msg: `${p.name} (x${qty(curQ)}) — ${fmtCur(priceWithList(p.sale_price_usd, curPriceList()))}`};
+    return {ok: true, msg: `${p.name} (x${qty(curQ)}) — ${fmtCur(priceWithList(p.sale_price_usd, curPriceList(), p.id))}`};
   };
   $('#vScan').onclick = () => openScanner({
     title: 'Escanear para vender',
@@ -414,10 +449,9 @@ async function viewVenta() {
         const pl = curPriceList();
         c.usePack = !c.usePack;
         if (c.usePack) {
-          const basePk = c.packPrice0 > 0 ? c.packPrice0 : Math.round(c.price0 * c.upk * 100) / 100;
-          c.price = priceWithList(basePk, pl);
+          c.price = packPriceForList(c, pl);
         } else {
-          c.price = priceWithList(c.price0, pl);
+          c.price = priceWithList(c.price0, pl, c.pid);
         }
         drawCart();
       }

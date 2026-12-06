@@ -40,7 +40,7 @@ async function catData() {
     q(db.from('stock_actual').select('product_id,sku,name,category_id,category,unit,stock,sale_price_usd').order('name')),
     db.from('products').select('id,sku,name,category_id,unit,sale_price_usd,is_service,is_combo,combo_items,track_inventory,image_url,product_categories(name),taxes(percent)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,image_url,is_service,taxes(percent)').eq('active', true)) : r.data),
-    q(db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name')),
+    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? q(db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name')) : (r.data || [])),
     q(db.from('product_categories').select('id,name').eq('active', true).order('name')),
     q(db.from('settings').select('*').eq('id', 1).single()),
     q(db.from('catalog_presets').select('*').order('name')),
@@ -109,14 +109,19 @@ function catItems(D, o, ignoreExcluded = false) {
       return true;
     })
     .map(r => {
-      let basePr = +r.sale_price_usd || 0;
-      if (o.iva) basePr *= 1 + (r.tax || 0) / 100;
-      const pr = basePr * (1 + adj / 100);
+      const rawBase = +r.sale_price_usd || 0;
+      const rawPr = listObj
+        ? (typeof priceWithList === 'function' ? priceWithList(rawBase, listObj, r.product_id) : rawBase * (1 + adj / 100))
+        : rawBase;
+      const ivaMult = o.iva ? (1 + (r.tax || 0) / 100) : 1;
+      const basePr = rawBase * ivaMult;
+      const pr = rawPr * ivaMult;
+      const effAdj = basePr > 0 ? ((pr - basePr) / basePr * 100) : adj;
       return {
         ...r,
         basePrice: Math.round(basePr * 100) / 100,
         price: Math.round(pr * 100) / 100,
-        adj,
+        adj: effAdj,
         cat: r.category || (r.is_service ? 'Servicios' : 'Sin categoría')
       };
     })
@@ -559,7 +564,7 @@ async function viewCatalogo() {
   const PALETTE = ['#0b7285', '#1b7f4b', '#1e40af', '#7c3aed', '#b4381a', '#1f2937'];
   const sel = (k, opts) => `<select data-k="${k}">${Object.entries(opts).map(([v, t]) => `<option value="${v}" ${String(CT[k]) === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const chk = (k, t) => `<label class="chk"><input type="checkbox" data-k="${k}" ${CT[k] ? 'checked' : ''}> ${t}</label>`;
-  const lists = {none: 'Sin precios', base: 'Precio de venta normal', ...Object.fromEntries(D.lists.map(l => [String(l.id), `${l.name} (${l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)`]))};
+  const lists = {none: 'Sin precios', base: 'Precio de venta normal (Detal)', ...Object.fromEntries(D.lists.map(l => [String(l.id), typeof priceListLabel === 'function' ? priceListLabel(l) : `${l.name} (${l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)`]))};
 
   $('#view').innerHTML = `
     <div class="card stack">

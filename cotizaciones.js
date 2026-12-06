@@ -54,13 +54,13 @@ async function quoteForm(id) {
   const curQList = () => D.lists.find(l => String(l.id) === String($('#qF')?.elements?.plist?.value || '')) || null;
   const line = (pid, qv, pr) => {
     const p = pm[pid], base = +p?.sale_price_usd || 0;
-    return {pid, name: p?.name, qty: qv, price: pr ?? priceWithList(base, curQList()), price0: base};
+    return {pid, name: p?.name, qty: qv, price: pr ?? priceWithList(base, curQList(), pid), price0: base};
   };
   const cart = old ? old.items.map(i => line(i.product_id, +i.quantity, +i.unit_price_usd)) : [];
   const v7 = new Date(caracasDate() + 'T12:00:00'); v7.setDate(v7.getDate() + 7);
   openSheet(old ? 'Editar cotización #' + id : 'Nueva cotización', `<form id="qF" class="stack">
     <label>Cliente<select name="cust"><option value="">Cliente general</option>${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
-    ${D.lists.length ? `<label>Lista de precios<select name="plist"><option value="">Precio normal (0%)</option>${D.lists.map(l => `<option value="${l.id}">${esc(l.name)} (${+l.adjust_percent > 0 ? '+' : ''}${qty(l.adjust_percent)}%)</option>`).join('')}</select></label>` : ''}
+    ${D.lists.length ? `<label>Lista de precios<select name="plist"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(typeof priceListLabel === 'function' ? priceListLabel(l) : l.name)}</option>`).join('')}</select></label>` : ''}
     <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
       <label class="chk" style="margin:0"><input type="checkbox" name="iva"> <b>Aplicar IVA</b></label>
       <label id="qIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
@@ -101,7 +101,7 @@ async function quoteForm(id) {
   draw();
   const applyQList = () => {
     const pl = curQList();
-    cart.forEach(c => { c.price = priceWithList(c.price0, pl); });
+    cart.forEach(c => { c.price = priceWithList(c.price0, pl, c.pid); });
     draw();
   };
   if (el.plist) el.plist.onchange = applyQList;
@@ -113,7 +113,7 @@ async function quoteForm(id) {
   };
   $('#qS').oninput = (e) => {
     const t = e.target.value.trim().toLowerCase(), pl = curQList();
-    $('#qR').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(priceWithList(p.sale_price_usd, pl))}${pl ? ' (' + esc(pl.name) + ')' : ''}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
+    $('#qR').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(priceWithList(p.sale_price_usd, pl, p.id))}${pl ? ' (' + esc(pl.name) + ')' : ''}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
   };
   const addQuoteByCode = (code) => {
     const p = findBySku(D.products, code);

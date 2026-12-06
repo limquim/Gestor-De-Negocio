@@ -406,18 +406,19 @@ function compressImage(file, max = 800) {
 }
 
 async function viewProductos2() {
-  const [prods, stockRows, catsRaw, units, taxes, set] = await Promise.all([
+  const [prods, stockRows, catsRaw, units, taxes, set, priceLists] = await Promise.all([
     q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
     q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('units').select('symbol,name').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
-    q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
+    q(db.from('settings').select('enable_product_photos').eq('id', 1).single()),
+    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []))
   ]);
   const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const regProds = prods.filter(p => !p.is_combo);
-  const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap};
+  const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap, priceLists};
   $('#view').innerHTML = `<div class="stack" style="gap:.6rem;margin-bottom:.8rem">
       <div class="row0" style="gap:.5rem">
         <button type="button" class="btn" id="prAddTop" style="flex:1">+ Nuevo producto</button>
@@ -479,6 +480,88 @@ async function viewProductos2() {
 }
 
 
+
+// Bloque inline "Precios por lista" dentro del formulario de Producto / Combo
+function buildProdPriceListsHtml(priceLists, srcProdId, basePrice) {
+  if (!Array.isArray(priceLists) || !priceLists.length) return '';
+  const sid = srcProdId != null ? String(srcProdId) : null;
+  let assignedCount = 0;
+  const rows = priceLists.map(l => {
+    const curVal = (sid && l.custom_prices && Number(l.custom_prices[sid]) > 0) ? Number(l.custom_prices[sid]) : '';
+    if (curVal !== '') assignedCount++;
+    const isCustom = l.mode === 'custom';
+    const pct = Number(l.adjust_percent || 0);
+    const autoP = isCustom ? Number(basePrice || 0) : Math.max(0, Math.round(Number(basePrice || 0) * (1 + pct / 100) * 100) / 100);
+    const ph = isCustom ? (autoP > 0 ? `Normal: ${fmt(autoP)}` : 'Precio fijo') : `Auto (${pct > 0 ? '+' : ''}${qty(pct)}%): ${fmt(autoP)}`;
+    const tag = isCustom ? 'Precios fijos' : `${pct > 0 ? '+' : ''}${qty(pct)}%`;
+    return `<label style="margin:0">${esc(l.name)} <span class="mut">(${esc(tag)})</span>
+      <input type="number" step="0.01" min="0" data-plid="${l.id}" value="${curVal !== '' ? curVal : ''}" placeholder="${esc(ph)}">
+      <small class="mut pl-mhint" data-plhint="${l.id}" style="display:block;margin-top:.12rem"></small>
+    </label>`;
+  }).join('');
+  const openAttr = (assignedCount > 0 || priceLists.some(l => l.mode === 'custom')) ? 'open' : '';
+  return `<details class="cat-inline" id="pfPlBox" style="padding:.65rem .8rem" ${openAttr}>
+    <summary style="cursor:pointer;font-weight:700;font-size:.88rem">Precios por lista (${esc(curLabel())}, opcional)${assignedCount ? ` · ${assignedCount} asignado(s)` : ''}</summary>
+    <div class="stack" style="margin-top:.55rem;gap:.5rem">
+      <small class="mut">Asigna un precio individual para cada lista (ej: Mayor). Si lo dejas vacío, usa el precio normal o el % de esa lista.</small>
+      <div class="grid">${rows}</div>
+    </div>
+  </details>`;
+}
+
+function updateProdPriceListsHints(formEl, priceLists, basePrice, costVal) {
+  if (!formEl || !Array.isArray(priceLists) || !priceLists.length) return;
+  const bp = Number(basePrice || 0), c = Number(costVal || 0);
+  priceLists.forEach(l => {
+    const inp = formEl.querySelector(`[data-plid="${l.id}"]`);
+    const hint = formEl.querySelector(`[data-plhint="${l.id}"]`);
+    if (!inp || !hint) return;
+    const v = Number(inp.value || 0);
+    const isCustom = l.mode === 'custom';
+    const pct = Number(l.adjust_percent || 0);
+    const autoP = isCustom ? bp : Math.max(0, Math.round(bp * (1 + pct / 100) * 100) / 100);
+    inp.placeholder = isCustom ? (bp > 0 ? `Normal: ${fmt(bp)}` : 'Precio fijo') : `Auto (${pct > 0 ? '+' : ''}${qty(pct)}%): ${fmt(autoP)}`;
+    if (v > 0) {
+      const parts = [];
+      if (bp > 0) {
+        const diff = Math.round(((v - bp) / bp) * 100);
+        parts.push(`${diff > 0 ? '+' : ''}${diff}% vs normal`);
+      }
+      if (c > 0) {
+        const mg = Math.round(((v - c) / v) * 100);
+        parts.push(`<span class="${v < c ? 'bad' : 'in'}">Margen: <b>${mg}%</b></span>`);
+      }
+      hint.innerHTML = parts.join(' · ') || 'Precio fijo asignado';
+    } else {
+      hint.innerHTML = isCustom
+        ? (bp > 0 ? `Sin fijar (usa normal: ${fmtCur(bp)})` : 'Sin fijar')
+        : `Automático: ${fmtCur(autoP)}`;
+    }
+  });
+}
+
+async function saveProdPriceLists(formEl, priceLists, prodId) {
+  if (!formEl || !Array.isArray(priceLists) || !priceLists.length || !prodId) return;
+  const pid = String(prodId);
+  for (const l of priceLists) {
+    const inp = formEl.querySelector(`[data-plid="${l.id}"]`);
+    if (!inp) continue;
+    const raw = inp.value.trim();
+    const nv = raw === '' ? 0 : Math.round(Math.max(0, Number(raw) || 0) * 10000) / 10000;
+    const curMap = (l.custom_prices && typeof l.custom_prices === 'object') ? {...l.custom_prices} : {};
+    const prevVal = Number(curMap[pid] || 0);
+    if (nv > 0) {
+      if (Math.abs(nv - prevVal) < 0.00005) continue;
+      curMap[pid] = nv;
+    } else {
+      if (!(prevVal > 0)) continue;
+      delete curMap[pid];
+    }
+    await q(db.from('price_lists').update({custom_prices: curMap}).eq('id', l.id));
+    l.custom_prices = curMap;
+  }
+}
+
 // Crea una categoría nueva al vuelo desde el formulario de producto o combo y la selecciona automáticamente
 function wireInlineCategoryCreator({btn, box, nameInp, regChk, saveBtn, cancelBtn, selectEl, catsArr}) {
   if (!btn || !box || !selectEl) return;
@@ -535,7 +618,7 @@ function wireInlineCategoryCreator({btn, box, nameInp, regChk, saveBtn, cancelBt
 }
 
 function prodForm(p, D, preSku = '', copyFrom = null) {
-  const {cats, units, taxes, photos} = D, defTax = taxes.find(t => t.is_default)?.id;
+  const {cats, units, taxes, photos, priceLists = []} = D, defTax = taxes.find(t => t.is_default)?.id;
   const src = p || copyFrom;
   const isCopy = !p && !!copyFrom;
   const v = (k, d = '') => src ? (src[k] ?? d) : d;
@@ -567,6 +650,7 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
     <label>Unidad de medida<select name="unit">${opt(units, v('unit', 'und'), 'symbol', u => `${u.name} (${u.symbol})`)}</select></label>
     <label>Costo manual (${esc(curLabel())}) — el que tú pones, no cambia solo<input name="cost" type="number" step="0.0001" min="0" value="${initCost}"></label>
     <label>Precio de venta (${esc(curLabel())})<input name="price" type="number" step="0.0001" min="0" value="${v('sale_price_usd', 0)}"></label>
+    ${buildProdPriceListsHtml(priceLists, src?.id, v('sale_price_usd', 0))}
     <label>Costo automático (el real, el que usa el sistema)<input value="${p && p.auto_cost_usd != null ? fmtCur(p.auto_cost_usd, 4) : 'Aún sin compras ni fabricaciones: se usa el costo manual'}" disabled></label>
     <p class="mut">El costo automático se actualiza solo con cada compra, fabricación o ajuste de ingreso con costo. Tu costo manual no cambia: solo se usa mientras no haya movimientos con costo.</p>
     <label class="chk"><input type="checkbox" name="no_track" ${src && src.track_inventory === false && !src.is_service ? 'checked' : ''}> Insumo sin inventario (consumo libre en fórmulas, ej: agua, gas, hielo). Puede tener costo 0 y nunca genera stock negativo.</label>
@@ -637,6 +721,7 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
     }
     $('#pMargin').innerHTML = parts.join('<br>');
     if ($('#pApplySug')) $('#pApplySug').onclick = () => { el.price.value = sug.toFixed(2); mg(); };
+    updateProdPriceListsHints(f, priceLists, pr, c);
   };
   const syncPackUI = () => {
     if (!el.has_pack) return;
@@ -721,17 +806,28 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
         is_service: isSvc, track_inventory: trackInv, expiry_date: expVal || null,
         units_per_pack: upkVal, pack_name: packNameVal, pack_price_usd: packPriceVal,
         tax_id: +el.tax_id.value || null, image_url};
+      let savedId = p?.id || null;
       try {
-        await q(p ? db.from('products').update(row).eq('id', p.id) : db.from('products').insert(row));
+        if (p) {
+          await q(db.from('products').update(row).eq('id', p.id));
+        } else {
+          const ins = await q(db.from('products').insert(row).select('id').single());
+          savedId = ins?.id || null;
+        }
       } catch (err) {
         if (/track_inventory/i.test(err.message || '')) {
           delete row.track_inventory;
-          await q(p ? db.from('products').update(row).eq('id', p.id) : db.from('products').insert(row));
-          toast('Producto guardado');
-          closeSheet(); render(); return;
+          if (p) {
+            await q(db.from('products').update(row).eq('id', p.id));
+          } else {
+            const ins = await q(db.from('products').insert(row).select('id').single());
+            savedId = ins?.id || null;
+          }
+        } else {
+          throw err;
         }
-        throw err;
       }
+      if (savedId) await saveProdPriceLists(f, priceLists, savedId);
       closeSheet(); toast(isCopy ? 'Producto duplicado y guardado' : 'Producto guardado'); render();
     });
   };
@@ -756,19 +852,20 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
 const CMB = {q: ''};
 
 async function viewCombos() {
-  const [prods, stockRows, catsRaw, taxes, set] = await Promise.all([
+  const [prods, stockRows, catsRaw, taxes, set, priceLists] = await Promise.all([
     q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
     q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
-    q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
+    q(db.from('settings').select('enable_product_photos').eq('id', 1).single()),
+    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []))
   ]);
   const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const allProds = prods.filter(p => !p.is_combo);
   const prodMap = Object.fromEntries(allProds.map(p => [p.id, p]));
   const combos = prods.filter(p => p.is_combo);
-  const D = {cats, taxes, photos: !!set.enable_product_photos, allProds, prodMap, stMap};
+  const D = {cats, taxes, photos: !!set.enable_product_photos, allProds, prodMap, stMap, priceLists};
 
   $('#view').innerHTML = `
     <div class="card stack" style="margin-bottom:.8rem">
@@ -831,7 +928,7 @@ async function viewCombos() {
 }
 
 function comboForm(combo, D, preSku = '', copyFrom = null) {
-  const {cats, taxes, photos, allProds = [], stMap = {}} = D;
+  const {cats, taxes, photos, allProds = [], stMap = {}, priceLists = []} = D;
   const prodMap = D.prodMap || Object.fromEntries(allProds.map(p => [p.id, p]));
   if (!allProds.length) { toast('Primero crea los productos individuales antes de armar un combo', true); return; }
   const src = combo || copyFrom;
@@ -866,6 +963,7 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
     </div>
     <div id="cbSum" class="card" style="margin:0;padding:.7rem .85rem;background:var(--bg)"></div>
     <label>Precio fijo de venta del combo (${esc(curLabel())})<input name="price" type="number" step="0.01" min="0" value="${v('sale_price_usd', 0)}" required></label>
+    ${buildProdPriceListsHtml(priceLists, src?.id, v('sale_price_usd', 0))}
     <label>Impuesto<select name="tax_id">${opt(taxes, v('tax_id', defTax), 'id', t => `${t.name} (${qty(t.percent)}%)`)}</select></label>
     ${photos ? `<label>Foto del combo<input name="photo" type="file" accept="image/*"></label>${src?.image_url ? `<img class="thumb big" src="${esc(src.image_url)}" alt=""><label class="chk"><input type="checkbox" name="rmphoto"> Quitar la foto actual</label>` : ''}` : ''}
     <div class="row"><button class="btn" type="submit">${isCopy ? 'Guardar copia como nuevo' : 'Guardar combo'}</button>${combo ? '<button type="button" class="btn ghost" id="cbfDup" data-nodelay="1">Duplicar</button>' : ''}${combo && typeof hasMod === 'function' && hasMod('labels') ? '<button type="button" class="btn ghost" id="cbfEtq">Etiqueta / Código</button>' : ''}${combo ? '<button type="button" class="btn ghost" id="cbfDel">Desactivar</button>' : ''}</div>
@@ -917,6 +1015,7 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
       <div class="rl" style="border:0;padding:.15rem 0"><span>Disponibilidad con stock actual</span><b class="${avail === 0 ? 'bad' : 'in'}">${avail === null ? 'Sin límite de stock' : qty(avail) + ' combos armables'}</b></div>
       ${pr > 0 ? `<div class="rl" style="border:0;padding:.15rem 0"><span>Margen del combo</span><b class="${mg < 0 ? 'bad' : lowM ? 'warn' : 'in'}">${fmt(mg, 0)}% (${fmtCur(pr - cost)}/combo)</b></div>` : ''}
       ${save > 0.005 ? `<small class="in">El cliente ahorra <b>${fmtCur(save)}</b> (${Math.round(save / sumReg * 100)}%) comprando el combo.</small>` : ''}`;
+    updateProdPriceListsHints(f, priceLists, pr, cost);
   };
 
   const drawRows = () => {
@@ -956,6 +1055,7 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
     }
   });
   el.price.addEventListener('input', paintSummary);
+  f.addEventListener('input', (e) => { if (e.target.dataset.plid) paintSummary(); });
 
   f.onsubmit = (e) => {
     e.preventDefault();
@@ -1004,7 +1104,14 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
         tax_id: +el.tax_id.value || null,
         image_url
       };
-      await q(combo ? db.from('products').update(row).eq('id', combo.id) : db.from('products').insert(row));
+      let savedCid = combo?.id || null;
+      if (combo) {
+        await q(db.from('products').update(row).eq('id', combo.id));
+      } else {
+        const ins = await q(db.from('products').insert(row).select('id').single());
+        savedCid = ins?.id || null;
+      }
+      if (savedCid) await saveProdPriceLists(f, priceLists, savedCid);
       closeSheet(); toast(combo ? 'Combo actualizado' : (isCopy ? 'Combo duplicado y creado' : 'Combo creado')); render();
     });
   };
