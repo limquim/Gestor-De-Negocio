@@ -464,42 +464,46 @@ async function viewRespaldo() {
   const gs = gd ? gd.state : {};
   const hasCid = !!(gd && gd.getClientId());
   const last = gd?.state?.lastSyncAt || LDB.meta?.lastBackupAt || (typeof getLastBackupDate === 'function' ? getLastBackupDate() : null);
-  const dirty = Number(LDB.meta?.dirtySinceBackup || 0);
+  const pendOps = (LDB.sync?.pendingOps?.length || 0);
+  const pulledTot = Number(LDB.sync?.stats?.pulled || 0);
+  const pushedTot = Number(LDB.sync?.stats?.pushed || 0);
   const tokenOk = !!(gd && gd.hasValidToken());
 
   $('#view').innerHTML = `
     <div class="card stack" style="border-left:5px solid var(--pri)">
       <div class="title-row">
-        <h2>Respaldo automático en tu Google Drive</h2>
-        <span class="badge ${gs.connected ? (tokenOk ? 'ok' : 'low') : ''}">${gs.connected ? (tokenOk ? 'Conectado' : 'Vinculado') : 'Sin conectar'}</span>
+        <h2>Sincronización Multi-Equipo (Google Drive)</h2>
+        <span class="badge ${gs.connected ? (tokenOk ? 'ok' : 'low') : ''}">${gs.connected ? (tokenOk ? 'Activo' : 'Vinculado') : 'Sin conectar'}</span>
       </div>
-      <p class="mut" style="margin:0">Guarda automáticamente una copia privada de tu negocio en <b>tu propio Google Drive</b> (carpeta <i>${esc(gd ? gd.folderName() : 'Respaldos')}</i>). Mantiene el respaldo más reciente y los últimos 7 días. La app no puede ver tus demás archivos de Drive.</p>
+      <p class="mut" style="margin:0">Usa <b>registro por lotes separados (Append-Only Log)</b> en tu carpeta privada <i>${esc(gd ? gd.folderName() : 'Respaldos')}</i>: cada teléfono guarda sus cambios en documentos propios y siempre descarga los del otro equipo antes de subir, evitando pisar datos.</p>
 
       ${gs.connected ? `
         <div class="rl"><span>Cuenta Google</span><b>${esc(gs.email || 'Conectada')}</b></div>
-        <div class="rl"><span>Última sincronización Drive</span><b>${gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente'}</b></div>
-        <div class="rl"><span>Cambios pendientes por subir</span><b class="${dirty ? 'neg' : 'pos'}">${dirty}</b></div>
+        <div class="rl"><span>Última sincronización</span><b>${gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente'}</b></div>
+        <div class="rl"><span>Último respaldo maestro (100% Full)</span><b>${gs.lastFullSyncAt ? fdate(gs.lastFullSyncAt) : (gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente')}</b></div>
+        <div class="rl"><span>Cambios locales en cola por subir</span><b class="${pendOps ? 'neg' : 'pos'}">${pendOps}</b></div>
+        ${(pulledTot || pushedTot) ? `<div class="rl"><span>Historial de sincronización</span><small class="mut"><b>${pulledTot}</b> recibidos · <b>${pushedTot}</b> enviados</small></div>` : ''}
 
         <label class="chk" style="margin-top:.2rem">
           <input type="checkbox" id="gdAuto" ${gs.autoSync ? 'checked' : ''}>
-          Activar respaldo automático cuando haya internet
+          Sincronizar automáticamente cuando haya internet
         </label>
-        <label>Frecuencia de respaldo automático
+        <label>Frecuencia de sincronización automática
           <select id="gdInt">
-            <option value="1" ${Number(gs.intervalMin) === 1 ? 'selected' : ''}>Casi al instante (45 segundos tras cambios)</option>
-            <option value="10" ${Number(gs.intervalMin) === 10 ? 'selected' : ''}>Cada 10 minutos (recomendado)</option>
+            <option value="1" ${Number(gs.intervalMin) === 1 ? 'selected' : ''}>Casi al instante (35 segundos tras cambios · recomendado)</option>
+            <option value="10" ${Number(gs.intervalMin) === 10 ? 'selected' : ''}>Cada 10 minutos</option>
             <option value="30" ${Number(gs.intervalMin) === 30 ? 'selected' : ''}>Cada 30 minutos</option>
-            <option value="0" ${Number(gs.intervalMin) === 0 ? 'selected' : ''}>Solo cuando yo pulse "Respaldar ahora"</option>
+            <option value="0" ${Number(gs.intervalMin) === 0 ? 'selected' : ''}>Solo cuando yo pulse "Sincronizar ahora"</option>
           </select>
         </label>
 
         <div class="row">
-          <button type="button" class="btn" id="gdSyncBtn">Subir a Drive ahora</button>
-          <button type="button" class="btn ghost" id="gdCheckNewBtn">Buscar copia de otro equipo</button>
-          <button type="button" class="btn ghost" id="gdRestBtn">Ver historial (7 días)</button>
+          <button type="button" class="btn" id="gdSyncBtn">Sincronizar ahora</button>
+          <button type="button" class="btn ghost" id="gdFullBtn">Subir respaldo 100% Full</button>
         </div>
         <div class="row" style="margin-top:0">
-          <button type="button" class="lnk bad" id="gdDiscBtn" style="padding:0">Desvincular cuenta Google</button>
+          <button type="button" class="btn ghost" id="gdRestBtn">Ver historial / Restaurar (7 días)</button>
+          <button type="button" class="lnk bad" id="gdDiscBtn" style="padding:0">Desvincular</button>
         </div>
       ` : hasCid ? `
         <div class="row">
@@ -519,11 +523,11 @@ async function viewRespaldo() {
     </div>
 
     <div class="card stack">
-      <h2>Respaldo manual en archivo (.json)</h2>
-      <p class="mut" style="margin:0">También puedes descargar una copia local en cualquier momento sin usar internet.</p>
+      <h2>Respaldo manual 100% Full (.json)</h2>
+      <p class="mut" style="margin:0">Incluye <b>todo tu negocio completo</b> en un solo archivo descargable: productos, fotos, logo, cuentas, transacciones, fórmulas, préstamos, PIN de dueño, permisos de Modo Empleado, ventas en espera y preferencias (conservando intacta la licencia de cada equipo).</p>
       <div class="rl"><span>Último respaldo (Drive o archivo)</span><b>${last ? fdate(last) : 'Aún sin respaldo'}</b></div>
       <div class="row">
-        <button class="btn ghost" id="bkGo">Descargar respaldo (.json)</button>
+        <button class="btn ghost" id="bkGo">Descargar respaldo 100% Full (.json)</button>
         <button class="btn ghost" id="bkShare">Compartir archivo</button>
       </div>
       <input type="file" id="bkFile" accept=".json,application/json" class="hidden">
@@ -532,7 +536,7 @@ async function viewRespaldo() {
 
   if ($('#gdConnBtn')) $('#gdConnBtn').onclick = () => run(async () => { await gd.connect(); render(); });
   if ($('#gdSyncBtn')) $('#gdSyncBtn').onclick = () => run(async () => { await gd.syncNow({manual: true}); render(); });
-  if ($('#gdCheckNewBtn')) $('#gdCheckNewBtn').onclick = () => run(async () => { await gd.checkRemoteUpdate({interactive: true}); render(); });
+  if ($('#gdFullBtn')) $('#gdFullBtn').onclick = () => run(async () => { await gd.syncNow({manual: true, forceFull: true}); render(); });
   if ($('#gdRestBtn')) $('#gdRestBtn').onclick = () => run(() => gd.openRestorePicker(false));
   if ($('#gdDiscBtn')) $('#gdDiscBtn').onclick = () => {
     if (!confirm('¿Desvincular tu cuenta de Google Drive de este dispositivo? Tus respaldos en Drive no se borran.')) return;
@@ -540,7 +544,7 @@ async function viewRespaldo() {
     toast('Google Drive desvinculado');
     render();
   };
-  if ($('#gdAuto')) $('#gdAuto').onchange = (e) => { gd.state.autoSync = e.target.checked; gd.saveState(); toast(gd.state.autoSync ? 'Respaldo automático activado' : 'Respaldo automático pausado'); };
+  if ($('#gdAuto')) $('#gdAuto').onchange = (e) => { gd.state.autoSync = e.target.checked; gd.saveState(); toast(gd.state.autoSync ? 'Sincronización automática activada' : 'Sincronización automática pausada'); };
   if ($('#gdInt')) $('#gdInt').onchange = (e) => { gd.state.intervalMin = Number(e.target.value); gd.saveState(); toast('Frecuencia actualizada'); };
   if ($('#gdCidF')) $('#gdCidF').onsubmit = (e) => {
     e.preventDefault();
@@ -553,26 +557,25 @@ async function viewRespaldo() {
   $('#bkGo').onclick = () => run(descargarRespaldo);
   $('#bkShare').onclick = () => run(async () => {
     const out = await LDB.exportFullJson();
-    const fname = `respaldo_${caracasDate()}.json`;
+    const fname = `respaldo_full_${caracasDate()}.json`;
     const blob = new Blob([JSON.stringify(out)], {type: 'application/json'});
     const file = new File([blob], fname, {type: 'application/json'});
     if (navigator.canShare && navigator.canShare({files: [file]})) {
-      try { await navigator.share({files: [file], title: 'Respaldo de mi negocio'}); render(); return; }
+      try { await navigator.share({files: [file], title: 'Respaldo 100% Full de mi negocio'}); render(); return; }
       catch (e) { if (e.name === 'AbortError') return; }
     }
     downloadBlob(blob, fname);
-    toast('Archivo descargado. Puedes enviarlo a tu correo o subirlo a Drive.');
-    render();
+    toast('Archivo 100% Full descargado. Puedes enviarlo a tu correo o subirlo a Drive.');
   });
   $('#bkRest').onclick = () => $('#bkFile').click();
   $('#bkFile').onchange = (e) => {
-    const f = e.target.files[0]; if (!f) return;
+    const file = e.target.files[0]; if (!file) return;
     run(async () => {
-      if (!confirm('Esto reemplazará TODOS los datos actuales de este dispositivo por los del archivo seleccionado. ¿Continuar?')) { e.target.value = ''; return; }
-      const data = JSON.parse(await f.text());
+      if (!confirm('¿Restaurar este respaldo 100% Full? Se reemplazarán los datos actuales de este teléfono con los del archivo.')) { e.target.value = ''; return; }
+      const data = JSON.parse(await file.text());
       await LDB.importFullJson(data);
-      toast('Respaldo restaurado correctamente');
-      setTimeout(() => location.reload(), 900);
+      toast('Respaldo 100% Full restaurado correctamente');
+      setTimeout(() => location.reload(), 600);
     });
   };
 }

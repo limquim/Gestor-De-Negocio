@@ -41,12 +41,70 @@ const LDB_REL = {
   loan_payments: {loans: ['loan_id', 'id'], accounts: ['account_id', 'id']}
 };
 
+const LDB_PREF_KEYS = [
+  'gdn_owner_pin_v1', 'gdn_owner_pin_rec_v1', 'gdn_staff_perms_v1',
+  'gdn_rules_v25', 'gdn_etq_prefs_v1', 'gdn_held_sales_v1', 'gdn_tut_seen_v1', 'tema'
+];
+
+const LDB_READONLY_RPCS = new Set(['current_rate', 'reporte_resumen', 'recalcular_costos', 'estado_sistema']);
+
+const LDB_RPC_RESULT_TABLE = {
+  registrar_venta: 'sales',
+  registrar_devolucion: 'sale_returns',
+  registrar_compra: 'purchases',
+  registrar_gasto: 'expenses',
+  registrar_cierre_caja: 'cash_closings',
+  crear_metodo_pago: 'payment_methods',
+  ajuste_masivo2: 'inventory_adjustments',
+  guardar_cotizacion: 'quotes',
+  guardar_formula: 'recipes',
+  crear_orden_produccion: 'production_orders',
+  registrar_adelanto: 'employee_advances',
+  registrar_nomina: 'payroll_runs',
+  registrar_prestamo: 'loans',
+  registrar_cuota_prestamo: 'loan_payments'
+};
+
+const LDB_WRITE_FK_MAP = {
+  products: {category_id: 'product_categories', tax_id: 'taxes'},
+  parties: {price_list_id: 'price_lists'},
+  accounts: {type_id: 'account_types'},
+  payments: {account_id: 'accounts', sale_id: 'sales', purchase_id: 'purchases'},
+  purchase_items: {product_id: 'products', purchase_id: 'purchases'},
+  purchases: {supplier_id: 'parties'},
+  quote_items: {product_id: 'products', quote_id: 'quotes'},
+  quotes: {customer_id: 'parties', sale_id: 'sales'},
+  orders: {customer_id: 'parties', sale_id: 'sales'},
+  order_items: {order_id: 'orders', product_id: 'products'},
+  sale_items: {product_id: 'products', sale_id: 'sales'},
+  sale_returns: {sale_id: 'sales'},
+  sale_return_items: {product_id: 'products', return_id: 'sale_returns'},
+  account_movements: {account_id: 'accounts'},
+  expenses: {expense_type_id: 'expense_types', account_id: 'accounts'},
+  recurring_expenses: {expense_type_id: 'expense_types', account_id: 'accounts'},
+  inventory_movements: {product_id: 'products'},
+  employee_advances: {employee_id: 'employees', discounted_run_id: 'payroll_runs'},
+  payroll_items: {employee_id: 'employees', run_id: 'payroll_runs'},
+  payroll_runs: {account_id: 'accounts'},
+  recipes: {product_id: 'products'},
+  recipe_items: {recipe_id: 'recipes', product_id: 'products'},
+  production_orders: {recipe_id: 'recipes', product_id: 'products'},
+  production_items: {production_id: 'production_orders', product_id: 'products'},
+  sales: {customer_id: 'parties'},
+  loans: {account_id: 'accounts'},
+  loan_payments: {loan_id: 'loans', account_id: 'accounts'},
+  cash_closings: {account_id: 'accounts'}
+};
+
 const LDB = {
   dbPromise: null,
   readyPromise: null,
   mem: {},           // { [tableName]: Array<Object> }
   seqs: {},          // { [tableName]: lastPositiveId }
   meta: {rev: 0, updatedAt: null, lastBackupAt: null, lastDriveSyncAt: null, dirtySinceBackup: 0, deviceId: null},
+  sync: {epoch: '', pendingOps: [], appliedOpIds: [], remoteIdMap: {}, lastPullAt: null, stats: {pulled: 0, pushed: 0}},
+  _replayCtx: null,
+  _syncBarDismissed: false,
   blobUrls: {},      // temporal map for storage.upload -> getPublicUrl
   installPrompt: null,
   DB_NAME: 'gestor_emprendedores_db_v1',
@@ -162,9 +220,374 @@ const LDB = {
           await this.idbPut('kv', this.seqs, 'seqs');
         }
       }
+      // Cargar estado del motor Append-Only Log (epoch, cola pendiente, opIds aplicados y mapa de IDs)
+      const savedSync = kv?.sync_state && typeof kv.sync_state === 'object' ? kv.sync_state : {};
+      this.sync = {
+        epoch: savedSync.epoch || ('ep_' + String(this.meta.deviceId || 'dev').replace(/[^a-z0-9]/gi, '') + '_' + Date.now().toString(36)),
+        pendingOps: Array.isArray(savedSync.pendingOps) ? savedSync.pendingOps : [],
+        appliedOpIds: Array.isArray(savedSync.appliedOpIds) ? savedSync.appliedOpIds.slice(-2000) : [],
+        remoteIdMap: (savedSync.remoteIdMap && typeof savedSync.remoteIdMap === 'object') ? savedSync.remoteIdMap : {},
+        lastPullAt: savedSync.lastPullAt || null,
+        stats: (savedSync.stats && typeof savedSync.stats === 'object') ? savedSync.stats : {pulled: 0, pushed: 0}
+      };
+      // Asegurar _uid determinista en registros existentes para emparejarlos entre dispositivos sin colisiones
+      for (const t of LDB_BASE_TABLES) {
+        if (t === 'audit_log') continue;
+        let touched = false;
+        (this.mem[t] || []).forEach(r => {
+          if (r && r.id != null && !r._uid) {
+            r._uid = `base_${t}_${r.id}`;
+            touched = true;
+          }
+        });
+        if (touched) await this.idbPut('tables', this.mem[t], t);
+      }
+      await this.idbPut('kv', this.sync, 'sync_state');
       await this.idbPut('kv', this.meta, 'meta');
     })();
     return this.readyPromise;
+  },
+
+  genUid(prefix = 'u') {
+    const dev = String(this.meta?.deviceId || 'dev').replace(/[^a-z0-9]/gi, '').slice(-8);
+    return `${prefix}_${dev}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  },
+
+  async saveSyncState() {
+    if (this.sync.appliedOpIds.length > 2000) {
+      this.sync.appliedOpIds = this.sync.appliedOpIds.slice(-2000);
+    }
+    await this.idbPut('kv', this.sync, 'sync_state');
+  },
+
+  getPendingOps() {
+    return Array.isArray(this.sync?.pendingOps) ? [...this.sync.pendingOps] : [];
+  },
+
+  async markOpsFlushed(opIds) {
+    const flushed = new Set((opIds || []).map(String));
+    if (!flushed.size) return;
+    this.sync.pendingOps = (this.sync.pendingOps || []).filter(o => !flushed.has(String(o.opId)));
+    this.sync.stats = this.sync.stats || {pulled: 0, pushed: 0};
+    this.sync.stats.pushed = Number(this.sync.stats.pushed || 0) + flushed.size;
+    this.meta.dirtySinceBackup = this.sync.pendingOps.length;
+    await this.saveSyncState();
+    await this.idbPut('kv', this.meta, 'meta');
+    this.paintBar();
+  },
+
+  getRowUid(table, id) {
+    if (id == null || id === '') return null;
+    const r = (this.mem[table] || []).find(x => Number(x.id) === Number(id));
+    if (!r) return null;
+    if (!r._uid) r._uid = `base_${table}_${r.id}`;
+    return r._uid;
+  },
+
+  findLocalIdByRef(table, remoteId, refs, deviceId) {
+    if (remoteId == null || remoteId === '') return remoteId;
+    const key = `${table}:${remoteId}`;
+    const refUid = refs && refs[key];
+    if (refUid) {
+      const hit = (this.mem[table] || []).find(x => x && x._uid === refUid);
+      if (hit) return Number(hit.id);
+    }
+    const devMap = deviceId && this.sync.remoteIdMap?.[deviceId]?.[table];
+    if (devMap && devMap[String(remoteId)] != null) {
+      return Number(devMap[String(remoteId)]);
+    }
+    return Number(remoteId);
+  },
+
+  recordRemoteIdMap(deviceId, table, remoteId, localId) {
+    if (!deviceId || !table || remoteId == null || localId == null) return;
+    if (!this.sync.remoteIdMap[deviceId]) this.sync.remoteIdMap[deviceId] = {};
+    if (!this.sync.remoteIdMap[deviceId][table]) this.sync.remoteIdMap[deviceId][table] = {};
+    this.sync.remoteIdMap[deviceId][table][String(remoteId)] = Number(localId);
+  },
+
+  collectRpcRefs(fnName, P) {
+    const refs = {};
+    const add = (table, id) => {
+      if (id == null || id === '') return;
+      const uid = this.getRowUid(table, id);
+      if (uid) refs[`${table}:${id}`] = uid;
+    };
+    const p = P || {};
+    if (fnName === 'registrar_venta') {
+      add('sales', p.p_id); add('parties', p.p_customer_id);
+      (p.p_items || []).forEach(i => add('products', i.product_id));
+      (p.p_payments || []).forEach(y => add('accounts', y.account_id));
+    } else if (fnName === 'anular_venta') { add('sales', p.p_id); }
+    else if (fnName === 'registrar_cobro') { add('sales', p.p_sale_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'cobrar_ventas') { (p.p_sale_ids || []).forEach(id => add('sales', id)); add('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_devolucion') { add('sales', p.p_sale_id); add('accounts', p.p_account_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (fnName === 'anular_devolucion') { add('sale_returns', p.p_id); }
+    else if (fnName === 'registrar_compra') { add('parties', p.p_supplier_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (fnName === 'registrar_pago_compra') { add('purchases', p.p_purchase_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'anular_compra') { add('purchases', p.p_id); }
+    else if (fnName === 'pagar_compras') { (p.p_purchase_ids || []).forEach(id => add('purchases', id)); add('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_compra') {
+      add('purchases', p.p_id); add('parties', p.p_supplier_id);
+      (p.p_items || []).forEach(i => add('products', i.product_id));
+      (p.p_payments || []).forEach(y => add('accounts', y.account_id));
+    }
+    else if (fnName === 'registrar_gasto') { add('accounts', p.p_account_id); add('expense_types', p.p_type_id); }
+    else if (fnName === 'anular_gasto') { add('expenses', p.p_id); }
+    else if (fnName === 'registrar_transferencia') { add('accounts', p.p_from_id); add('accounts', p.p_to_id); }
+    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital', 'registrar_cierre_caja'].includes(fnName)) { add('accounts', p.p_account_id); }
+    else if (fnName === 'marcar_cuenta_predeterminada') { add('accounts', p.p_id); }
+    else if (fnName === 'ajuste_masivo2') { (p.p_items || []).forEach(i => add('products', i.product_id)); add('accounts', p.p_account_id); add('expense_types', p.p_expense_type_id); }
+    else if (fnName === 'guardar_cotizacion') { add('quotes', p.p_id); add('parties', p.p_customer_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (fnName === 'guardar_formula') { add('recipes', p.p_id); add('products', p.p_product_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (fnName === 'crear_orden_produccion') { add('recipes', p.p_recipe_id); add('products', p.p_product_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (fnName === 'actualizar_orden_produccion') { add('production_orders', p.p_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
+    else if (['finalizar_produccion', 'anular_produccion'].includes(fnName)) { add('production_orders', p.p_id); }
+    else if (fnName === 'registrar_adelanto') { add('employees', p.p_employee_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_nomina') {
+      add('accounts', p.p_account_id);
+      (p.p_items || []).forEach(i => { add('employees', i.employee_id); (i.advance_ids || []).forEach(aid => add('employee_advances', aid)); });
+    }
+    else if (fnName === 'anular_nomina') { add('payroll_runs', p.p_id); }
+    else if (fnName === 'guardar_apertura_negocio') {
+      (p.p_cuentas || []).forEach(c => add('accounts', c.id));
+      (p.p_inventario || []).forEach(inv => add('products', inv.product_id));
+    }
+    else if (fnName === 'registrar_prestamo') { add('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_cuota_prestamo') { add('loans', p.p_loan_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'anular_cuota_prestamo') { add('loan_payments', p.p_id); }
+    else if (['anular_prestamo', 'eliminar_prestamo'].includes(fnName)) { add('loans', p.p_id); }
+    return refs;
+  },
+
+  remapRpcParams(fnName, rawParams, refs, deviceId) {
+    const p = JSON.parse(JSON.stringify(rawParams || {}));
+    const mapId = (table, val) => (val == null || val === '') ? val : this.findLocalIdByRef(table, val, refs, deviceId);
+    if (fnName === 'registrar_venta') {
+      if (p.p_id != null) p.p_id = mapId('sales', p.p_id);
+      if (p.p_customer_id != null) p.p_customer_id = mapId('parties', p.p_customer_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+      (p.p_payments || []).forEach(y => { if (y.account_id != null) y.account_id = mapId('accounts', y.account_id); });
+    } else if (fnName === 'anular_venta') { p.p_id = mapId('sales', p.p_id); }
+    else if (fnName === 'registrar_cobro') { p.p_sale_id = mapId('sales', p.p_sale_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'cobrar_ventas') { p.p_sale_ids = (p.p_sale_ids || []).map(id => mapId('sales', id)); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_devolucion') {
+      p.p_sale_id = mapId('sales', p.p_sale_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (fnName === 'anular_devolucion') { p.p_id = mapId('sale_returns', p.p_id); }
+    else if (fnName === 'registrar_compra') {
+      if (p.p_supplier_id != null) p.p_supplier_id = mapId('parties', p.p_supplier_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (fnName === 'registrar_pago_compra') { p.p_purchase_id = mapId('purchases', p.p_purchase_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'anular_compra') { p.p_id = mapId('purchases', p.p_id); }
+    else if (fnName === 'pagar_compras') { p.p_purchase_ids = (p.p_purchase_ids || []).map(id => mapId('purchases', id)); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_compra') {
+      p.p_id = mapId('purchases', p.p_id);
+      if (p.p_supplier_id != null) p.p_supplier_id = mapId('parties', p.p_supplier_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+      (p.p_payments || []).forEach(y => { if (y.account_id != null) y.account_id = mapId('accounts', y.account_id); });
+    }
+    else if (fnName === 'registrar_gasto') { p.p_account_id = mapId('accounts', p.p_account_id); if (p.p_type_id != null) p.p_type_id = mapId('expense_types', p.p_type_id); }
+    else if (fnName === 'anular_gasto') { p.p_id = mapId('expenses', p.p_id); }
+    else if (fnName === 'registrar_transferencia') { p.p_from_id = mapId('accounts', p.p_from_id); p.p_to_id = mapId('accounts', p.p_to_id); }
+    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital', 'registrar_cierre_caja'].includes(fnName)) { p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'marcar_cuenta_predeterminada') { p.p_id = mapId('accounts', p.p_id); }
+    else if (fnName === 'ajuste_masivo2') {
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      if (p.p_expense_type_id != null) p.p_expense_type_id = mapId('expense_types', p.p_expense_type_id);
+    }
+    else if (fnName === 'guardar_cotizacion') {
+      if (p.p_id != null) p.p_id = mapId('quotes', p.p_id);
+      if (p.p_customer_id != null) p.p_customer_id = mapId('parties', p.p_customer_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (fnName === 'guardar_formula') {
+      if (p.p_id != null) p.p_id = mapId('recipes', p.p_id);
+      if (p.p_product_id != null) p.p_product_id = mapId('products', p.p_product_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (fnName === 'crear_orden_produccion') {
+      if (p.p_recipe_id != null) p.p_recipe_id = mapId('recipes', p.p_recipe_id);
+      if (p.p_product_id != null) p.p_product_id = mapId('products', p.p_product_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (fnName === 'actualizar_orden_produccion') {
+      p.p_id = mapId('production_orders', p.p_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+    }
+    else if (['finalizar_produccion', 'anular_produccion'].includes(fnName)) { p.p_id = mapId('production_orders', p.p_id); }
+    else if (fnName === 'registrar_adelanto') { p.p_employee_id = mapId('employees', p.p_employee_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_nomina') {
+      p.p_account_id = mapId('accounts', p.p_account_id);
+      (p.p_items || []).forEach(i => {
+        if (i.employee_id != null) i.employee_id = mapId('employees', i.employee_id);
+        if (Array.isArray(i.advance_ids)) i.advance_ids = i.advance_ids.map(aid => mapId('employee_advances', aid));
+      });
+    }
+    else if (fnName === 'anular_nomina') { p.p_id = mapId('payroll_runs', p.p_id); }
+    else if (fnName === 'guardar_apertura_negocio') {
+      (p.p_cuentas || []).forEach(c => { if (c.id != null) c.id = mapId('accounts', c.id); });
+      (p.p_inventario || []).forEach(inv => { if (inv.product_id != null) inv.product_id = mapId('products', inv.product_id); });
+    }
+    else if (fnName === 'registrar_prestamo') { if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'registrar_cuota_prestamo') { p.p_loan_id = mapId('loans', p.p_loan_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'anular_cuota_prestamo') { p.p_id = mapId('loan_payments', p.p_id); }
+    else if (['anular_prestamo', 'eliminar_prestamo'].includes(fnName)) { p.p_id = mapId('loans', p.p_id); }
+    return p;
+  },
+
+  collectWriteRefs(table, payload, filters) {
+    const refs = {};
+    const add = (t, id) => {
+      if (id == null || id === '') return;
+      const uid = this.getRowUid(t, id);
+      if (uid) refs[`${t}:${id}`] = uid;
+    };
+    const fk = LDB_WRITE_FK_MAP[table] || {};
+    const arr = Array.isArray(payload) ? payload : (payload && typeof payload === 'object' ? [payload] : []);
+    arr.forEach(item => {
+      if (!item || typeof item !== 'object') return;
+      Object.entries(fk).forEach(([col, refTable]) => {
+        if (item[col] != null) add(refTable, item[col]);
+      });
+      if (table === 'products' && Array.isArray(item.combo_items)) {
+        item.combo_items.forEach(ci => add('products', ci.product_id));
+      }
+      if (table === 'price_lists' && item.custom_prices && typeof item.custom_prices === 'object') {
+        Object.keys(item.custom_prices).forEach(pid => add('products', pid));
+      }
+    });
+    (filters || []).forEach(f => {
+      if (f.col === 'id' && f.val != null) add(table, f.val);
+      else if (fk[f.col] && f.val != null) add(fk[f.col], f.val);
+    });
+    return refs;
+  },
+
+  remapWritePayload(table, rawPayload, refs, deviceId) {
+    if (!rawPayload || typeof rawPayload !== 'object') return rawPayload;
+    const fk = LDB_WRITE_FK_MAP[table] || {};
+    const remapObj = (src) => {
+      const o = JSON.parse(JSON.stringify(src));
+      Object.entries(fk).forEach(([col, refTable]) => {
+        if (o[col] != null && o[col] !== '') o[col] = this.findLocalIdByRef(refTable, o[col], refs, deviceId);
+      });
+      if (table === 'products' && Array.isArray(o.combo_items)) {
+        o.combo_items = o.combo_items.map(ci => ({...ci, product_id: this.findLocalIdByRef('products', ci.product_id, refs, deviceId)}));
+      }
+      if (table === 'price_lists' && o.custom_prices && typeof o.custom_prices === 'object') {
+        const nextCp = {};
+        Object.entries(o.custom_prices).forEach(([pid, val]) => {
+          const localPid = this.findLocalIdByRef('products', pid, refs, deviceId);
+          nextCp[String(localPid)] = val;
+        });
+        o.custom_prices = nextCp;
+      }
+      return o;
+    };
+    return Array.isArray(rawPayload) ? rawPayload.map(remapObj) : remapObj(rawPayload);
+  },
+
+  extractRpcCreatedId(fnName, data) {
+    if (data == null) return null;
+    if (typeof data === 'number') return data;
+    if (typeof data === 'object') {
+      if (fnName === 'registrar_cuota_prestamo' && data.payment_id != null) return Number(data.payment_id);
+      if (fnName === 'ajuste_masivo2' && data.adjustment_id != null) return Number(data.adjustment_id);
+      if (data.id != null) return Number(data.id);
+    }
+    return null;
+  },
+
+  async applyRemoteOp(op) {
+    await this.ensureReady();
+    if (!op || !op.opId) return {applied: false, reason: 'invalid'};
+    if ((this.sync.appliedOpIds || []).includes(op.opId)) return {applied: false, reason: 'duplicate'};
+    if (op.epoch && this.sync.epoch && op.epoch !== this.sync.epoch) return {applied: false, reason: 'epoch_mismatch'};
+
+    this._replayCtx = op;
+    try {
+      if (op.kind === 'rpc') {
+        if (op.created && op.created[0]) {
+          const c0 = op.created[0];
+          const exists = (this.mem[c0.table] || []).find(x => x && x._uid === c0.uid);
+          if (exists) {
+            this.recordRemoteIdMap(op.deviceId, c0.table, c0.id, exists.id);
+            this.sync.appliedOpIds.push(op.opId);
+            await this.saveSyncState();
+            return {applied: false, reason: 'uid_exists'};
+          }
+        }
+        const remappedP = this.remapRpcParams(op.fn, op.params, op.refs, op.deviceId);
+        const res = await this._execRpcCore(op.fn, remappedP, {
+          now: op.at || new Date().toISOString(),
+          today: op.origDate || this.todayStr(),
+          rate: op.origRate || 1
+        });
+        if (res && !res.error && op.created && op.created[0]) {
+          const c0 = op.created[0];
+          const localId = this.extractRpcCreatedId(op.fn, res.data);
+          if (localId != null) {
+            const row = (this.mem[c0.table] || []).find(x => Number(x.id) === Number(localId));
+            if (row) {
+              row._uid = c0.uid;
+              await this.saveTable(c0.table, this.mem[c0.table], false);
+            }
+            this.recordRemoteIdMap(op.deviceId, c0.table, c0.id, localId);
+          }
+        }
+      } else if (op.kind === 'write') {
+        const remappedPayload = this.remapWritePayload(op.table, op.payload, op.refs, op.deviceId);
+        const remappedFilters = (op.filters || []).map(f => {
+          const fk = LDB_WRITE_FK_MAP[op.table] || {};
+          if (f.col === 'id' && f.val != null) return {...f, val: this.findLocalIdByRef(op.table, f.val, op.refs, op.deviceId)};
+          if (fk[f.col] && f.val != null) return {...f, val: this.findLocalIdByRef(fk[f.col], f.val, op.refs, op.deviceId)};
+          return f;
+        });
+        const spec = {
+          table: op.table,
+          op: op.op,
+          payload: remappedPayload,
+          filters: remappedFilters,
+          _targetUids: Array.isArray(op.targetUids) && op.targetUids.length ? op.targetUids : null,
+          _createdMeta: Array.isArray(op.created) ? op.created : null,
+          _remoteDeviceId: op.deviceId
+        };
+        await this._execWriteCore(spec, {now: op.at || new Date().toISOString()});
+      }
+      this.sync.appliedOpIds.push(op.opId);
+      this.sync.stats = this.sync.stats || {pulled: 0, pushed: 0};
+      this.sync.stats.pulled = Number(this.sync.stats.pulled || 0) + 1;
+      this.sync.lastPullAt = new Date().toISOString();
+      await this.saveSyncState();
+      return {applied: true};
+    } catch (err) {
+      console.error('Error aplicando operación remota:', op.opId, err);
+      return {applied: false, error: err?.message || String(err)};
+    } finally {
+      this._replayCtx = null;
+    }
+  },
+
+  async applyRemoteBatch(ops) {
+    let applied = 0, skipped = 0, errors = 0;
+    const sorted = [...(ops || [])].sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+    for (const op of sorted) {
+      const r = await this.applyRemoteOp(op);
+      if (r.applied) applied++;
+      else if (r.error) errors++;
+      else skipped++;
+    }
+    if (applied > 0) {
+      await this.recalcularCostos();
+      this.meta.dirtySinceBackup = this.sync.pendingOps.length;
+      await this.idbPut('kv', this.meta, 'meta');
+    }
+    return {applied, skipped, errors};
   },
 
   nextId(table) {
@@ -180,9 +603,11 @@ const LDB = {
     if (bumpRev && name !== 'audit_log') {
       this.meta.rev = (Number(this.meta.rev) || 0) + 1;
       this.meta.updatedAt = new Date().toISOString();
-      this.meta.dirtySinceBackup = (Number(this.meta.dirtySinceBackup) || 0) + 1;
+      if (!this._replayCtx) {
+        this.meta.dirtySinceBackup = Math.max((Number(this.meta.dirtySinceBackup) || 0) + 1, (this.sync?.pendingOps?.length || 0));
+      }
       await this.idbPut('kv', this.meta, 'meta');
-      if (typeof this.onDirty === 'function') this.onDirty();
+      if (!this._replayCtx && typeof this.onDirty === 'function') this.onDirty();
     }
   },
 
@@ -692,16 +1117,28 @@ const LDB = {
       }
     }
 
-    // Actualizar secuencias y persistir todo en IndexedDB
+    // Actualizar secuencias, _uid deterministas y persistir todo en IndexedDB
     for (const t of LDB_BASE_TABLES) {
+      if (t !== 'audit_log') {
+        (this.mem[t] || []).forEach(r => { if (r && r.id != null && !r._uid) r._uid = `base_${t}_${r.id}`; });
+      }
       const maxId = (this.mem[t] || []).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
       this.seqs[t] = maxId;
       await this.idbPut('tables', this.mem[t], t);
     }
+    this.sync = {
+      epoch: this.genUid('ep'),
+      pendingOps: [],
+      appliedOpIds: [],
+      remoteIdMap: {},
+      lastPullAt: null,
+      stats: {pulled: 0, pushed: 0}
+    };
     this.meta.rev = 1;
     this.meta.updatedAt = now;
     this.meta.dirtySinceBackup = 0;
     await this.idbPut('kv', this.seqs, 'seqs');
+    await this.idbPut('kv', this.sync, 'sync_state');
     await this.idbPut('kv', this.meta, 'meta');
   },
 
@@ -1131,21 +1568,83 @@ const LDB = {
 
   // ---------- Escrituras directas (INSERT / UPDATE / DELETE) ----------
   async execWrite(spec) {
+    const isReplay = !!this._replayCtx;
+    const t = spec.table;
+    if (isReplay || t === 'audit_log') return this._execWriteCore(spec);
+
+    const origNow = new Date().toISOString();
+    const refs = this.collectWriteRefs(t, spec.payload, spec.filters);
+    let targetUids = [];
+    if (spec.op === 'update' || spec.op === 'delete') {
+      const curRows = this.mem[t] || [];
+      targetUids = curRows
+        .filter(r => (spec.filters || []).every(f => this.matchFilter(r, f)))
+        .map(r => { if (!r._uid && r.id != null) r._uid = `base_${t}_${r.id}`; return r._uid; })
+        .filter(Boolean);
+    }
+    const res = await this._execWriteCore(spec, {now: origNow});
+    if (res && !res.error) {
+      let created = [];
+      if ((spec.op === 'insert' || spec.op === 'upsert') && res.data) {
+        const list = Array.isArray(res.data) ? res.data : [res.data];
+        created = list.filter(r => r && r.id != null).map(r => ({table: t, id: Number(r.id), uid: r._uid}));
+      }
+      const opId = this.genUid('op');
+      this.sync.pendingOps.push({
+        opId,
+        at: origNow,
+        epoch: this.sync.epoch,
+        deviceId: this.meta.deviceId,
+        kind: 'write',
+        table: t,
+        op: spec.op,
+        payload: JSON.parse(JSON.stringify(spec.payload ?? null)),
+        filters: JSON.parse(JSON.stringify(spec.filters || [])),
+        refs,
+        targetUids,
+        created
+      });
+      this.sync.appliedOpIds.push(opId);
+      await this.saveSyncState();
+      if (typeof this.onDirty === 'function') this.onDirty();
+    }
+    return res;
+  },
+
+  async _execWriteCore(spec, ctx = {}) {
     const t = spec.table;
     const rows = this.mem[t] || (this.mem[t] = []);
-    const now = new Date().toISOString();
+    const now = ctx.now || new Date().toISOString();
 
     if (spec.op === 'insert' || spec.op === 'upsert') {
       const arr = Array.isArray(spec.payload) ? spec.payload : [spec.payload];
       const inserted = [];
-      for (const raw of arr) {
+      for (let idx = 0; idx < arr.length; idx++) {
+        const raw = arr[idx];
         if (t === 'inventory_movements') {
           const pr = (this.mem.products || []).find(p => Number(p.id) === Number(raw.product_id));
           if (pr && (pr.track_inventory === false || pr.is_service || pr.is_combo)) continue;
         }
-        const id = raw.id != null ? Number(raw.id) : this.nextId(t);
+        const metaC = spec._createdMeta && spec._createdMeta[idx] ? spec._createdMeta[idx] : null;
+        if (metaC && metaC.uid) {
+          const dupRow = rows.find(x => x && x._uid === metaC.uid);
+          if (dupRow) {
+            if (spec._remoteDeviceId) this.recordRemoteIdMap(spec._remoteDeviceId, t, metaC.id, dupRow.id);
+            inserted.push(dupRow);
+            continue;
+          }
+        }
+        let id;
+        if (metaC && metaC.id != null) {
+          const taken = rows.some(x => Number(x.id) === Number(metaC.id));
+          id = taken ? this.nextId(t) : Number(metaC.id);
+          if (spec._remoteDeviceId) this.recordRemoteIdMap(spec._remoteDeviceId, t, metaC.id, id);
+        } else {
+          id = raw.id != null ? Number(raw.id) : this.nextId(t);
+        }
         if (id > (this.seqs[t] || 0)) this.seqs[t] = id;
-        const rec = {active: true, created_at: now, ...raw, id};
+        const uid = (metaC && metaC.uid) || raw._uid || this.genUid(t);
+        const rec = {active: true, created_at: now, ...raw, id, _uid: uid};
         if (t === 'price_lists') {
           rec.mode = rec.mode === 'custom' ? 'custom' : 'percent';
           rec.adjust_percent = rec.mode === 'custom' ? 0 : Number(rec.adjust_percent || 0);
@@ -1196,8 +1695,10 @@ const LDB = {
 
     if (spec.op === 'update') {
       const updated = [];
+      const uidSet = spec._targetUids ? new Set(spec._targetUids) : null;
       for (const r of rows) {
-        if (spec.filters.every(f => this.matchFilter(r, f))) {
+        const hit = uidSet ? uidSet.has(r._uid) : spec.filters.every(f => this.matchFilter(r, f));
+        if (hit) {
           const oldSnap = {...r};
           Object.assign(r, spec.payload);
           if (t === 'price_lists') {
@@ -1251,8 +1752,10 @@ const LDB = {
 
     if (spec.op === 'delete') {
       const kept = [], deleted = [];
+      const uidSet = spec._targetUids ? new Set(spec._targetUids) : null;
       for (const r of rows) {
-        if (spec.filters.every(f => this.matchFilter(r, f))) deleted.push(r);
+        const hit = uidSet ? uidSet.has(r._uid) : spec.filters.every(f => this.matchFilter(r, f));
+        if (hit) deleted.push(r);
         else kept.push(r);
       }
       await this.saveTable(t, kept);
@@ -1358,12 +1861,76 @@ const LDB = {
     };
   },
 
-  // ---------- Ejecución completa de todas las RPCs ----------
+  // ---------- Ejecución completa de todas las RPCs (con captura Append-Only Log) ----------
   async execRpc(fnName, params) {
     const P = params || {};
-    const now = new Date().toISOString();
-    const today = this.todayStr();
-    const rate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 1) || 1) || 1;
+    if (this._replayCtx || LDB_READONLY_RPCS.has(fnName)) {
+      return this._execRpcCore(fnName, P);
+    }
+    if (fnName === 'reiniciar_sistema') {
+      const res = await this._execRpcCore(fnName, P);
+      if (res && !res.error) {
+        this.sync = {
+          epoch: this.genUid('ep'),
+          pendingOps: [],
+          appliedOpIds: [],
+          remoteIdMap: {},
+          lastPullAt: null,
+          stats: {pulled: 0, pushed: 0}
+        };
+        await this.saveSyncState();
+      }
+      return res;
+    }
+
+    const origNow = new Date().toISOString();
+    const origDate = this.todayStr();
+    const origRate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 1) || 1) || 1;
+    const refs = this.collectRpcRefs(fnName, P);
+    const isEditRpc = ['registrar_venta', 'guardar_cotizacion', 'guardar_formula'].includes(fnName) && P.p_id != null;
+    const res = await this._execRpcCore(fnName, P, {now: origNow, today: origDate, rate: origRate});
+    if (res && !res.error) {
+      const created = [];
+      const resTable = LDB_RPC_RESULT_TABLE[fnName];
+      if (resTable && !isEditRpc) {
+        const cid = this.extractRpcCreatedId(fnName, res.data);
+        if (cid != null) {
+          const row = (this.mem[resTable] || []).find(x => Number(x.id) === Number(cid));
+          if (row) {
+            if (!row._uid) {
+              row._uid = this.genUid(resTable);
+              await this.saveTable(resTable, this.mem[resTable], false);
+            }
+            created.push({table: resTable, id: Number(cid), uid: row._uid});
+          }
+        }
+      }
+      const opId = this.genUid('op');
+      this.sync.pendingOps.push({
+        opId,
+        at: origNow,
+        origDate,
+        origRate,
+        epoch: this.sync.epoch,
+        deviceId: this.meta.deviceId,
+        kind: 'rpc',
+        fn: fnName,
+        params: JSON.parse(JSON.stringify(P)),
+        refs,
+        created
+      });
+      this.sync.appliedOpIds.push(opId);
+      await this.saveSyncState();
+      if (typeof this.onDirty === 'function') this.onDirty();
+    }
+    return res;
+  },
+
+  async _execRpcCore(fnName, params, ctx = {}) {
+    const P = params || {};
+    const now = ctx.now || new Date().toISOString();
+    const today = ctx.today || this.todayStr();
+    const rate = Number(P.p_rate || ctx.rate || (typeof S !== 'undefined' ? S.rate : 1) || 1) || 1;
     const accById = (id) => (this.mem.accounts || []).find(a => Number(a.id) === Number(id));
     const prodById = (id) => (this.mem.products || []).find(p => Number(p.id) === Number(id));
     const taxes = this.mem.taxes || [];
@@ -2601,26 +3168,38 @@ const LDB = {
     return {data: true, error: null};
   },
 
-  // ---------- Exportación y Restauración completa (JSON / base para Google Drive) ----------
+  // ---------- Exportación y Restauración 100% FULL (44 tablas + fotos + logo + PIN/permisos/preferencias + sync) ----------
   async exportFullJson() {
     await this.ensureReady();
     const tablas = {};
     LDB_BASE_TABLES.forEach(t => { tablas[t] = this.mem[t] || []; });
+    const preferencias = {};
+    LDB_PREF_KEYS.forEach(k => {
+      try {
+        const val = localStorage.getItem(k);
+        if (val !== null) preferencias[k] = val;
+      } catch (e) {}
+    });
     const nowIso = new Date().toISOString();
     this.meta.lastBackupAt = nowIso;
     this.meta.dirtySinceBackup = 0;
     await this.idbPut('kv', this.meta, 'meta');
     try { localStorage.setItem('gdn_last_backup_at', nowIso); } catch (e) {}
     return {
-      format: 'gestor_emprendedor_v1',
+      format: 'gestor_emprendedor_v2_full',
       fecha: nowIso,
       rev: this.meta.rev || 1,
       deviceId: this.meta.deviceId,
+      sync: {
+        epoch: this.sync.epoch,
+        appliedOpIds: (this.sync.appliedOpIds || []).slice(-1500)
+      },
+      preferencias,
       tablas
     };
   },
 
-  async importFullJson(data) {
+  async importFullJson(data, opts = {}) {
     await this.ensureReady();
     if (!data || typeof data !== 'object' || !data.tablas || typeof data.tablas !== 'object') {
       throw new Error('El archivo no es un respaldo válido de Gestor de Negocio');
@@ -2630,17 +3209,46 @@ const LDB = {
     }
     for (const t of LDB_BASE_TABLES) {
       const arr = Array.isArray(data.tablas[t]) ? data.tablas[t] : [];
+      if (t !== 'audit_log') {
+        arr.forEach(r => { if (r && r.id != null && !r._uid) r._uid = `base_${t}_${r.id}`; });
+      }
       this.mem[t] = arr;
       this.seqs[t] = arr.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
       await this.idbPut('tables', arr, t);
     }
     if (this.mem.settings[0]) this.mem.settings[0].onboarding_done = true;
     await this.idbPut('tables', this.mem.settings, 'settings');
+
+    // Restaurar preferencias locales (PIN de dueño, permisos empleado, reglas, etiquetas, ventas en espera, tema) sin tocar la licencia ni el deviceId
+    if (data.preferencias && typeof data.preferencias === 'object') {
+      LDB_PREF_KEYS.forEach(k => {
+        if (Object.prototype.hasOwnProperty.call(data.preferencias, k) && data.preferencias[k] != null) {
+          try { localStorage.setItem(k, String(data.preferencias[k])); } catch (e) {}
+        }
+      });
+      try {
+        const tm = data.preferencias.tema;
+        if (tm) document.documentElement.setAttribute('data-theme', tm);
+      } catch (e) {}
+    }
+
+    const nextEpoch = opts.newEpoch
+      ? this.genUid('ep')
+      : (data.sync?.epoch || this.genUid('ep'));
+    this.sync = {
+      epoch: nextEpoch,
+      pendingOps: [],
+      appliedOpIds: Array.isArray(data.sync?.appliedOpIds) ? data.sync.appliedOpIds.slice(-1500) : [],
+      remoteIdMap: {},
+      lastPullAt: new Date().toISOString(),
+      stats: {pulled: 0, pushed: 0}
+    };
     this.meta.rev = Math.max(Number(this.meta.rev || 0) + 1, Number(data.rev || 1));
     this.meta.updatedAt = new Date().toISOString();
     this.meta.lastBackupAt = data.fecha || new Date().toISOString();
     this.meta.dirtySinceBackup = 0;
     await this.idbPut('kv', this.seqs, 'seqs');
+    await this.idbPut('kv', this.sync, 'sync_state');
     await this.idbPut('kv', this.meta, 'meta');
     return true;
   },
@@ -2738,29 +3346,40 @@ const LDB = {
       if (u && typeof promptUnlockOwner === 'function') u.onclick = () => promptUnlockOwner();
       return;
     }
+    const pendOps = (this.sync?.pendingOps?.length || 0);
     if (gd?.syncing) {
       bar.className = 'netbar sync';
-      bar.innerHTML = '<span>Guardando respaldo en tu Google Drive...</span>';
+      bar.innerHTML = '<span>Sincronizando cambios con tu Google Drive...</span>';
       return;
     }
     if (gd?.remoteNewer && online) {
       bar.className = 'netbar pend';
-      bar.innerHTML = `<span><b>Hay una copia más reciente en Drive</b> (de otro equipo)</span><span class="row0" style="gap:.35rem"><button type="button" class="netbar-btn" id="nbGdPull">Actualizar ahora</button><button type="button" class="netbar-btn" id="nbGdIgn" style="padding:.28rem .5rem">&times;</button></span>`;
+      bar.innerHTML = `<span><b>Hay un respaldo maestro nuevo en Drive</b> (otro equipo)</span><span class="row0" style="gap:.35rem"><button type="button" class="netbar-btn" id="nbGdPull">Revisar ahora</button><button type="button" class="netbar-btn" id="nbGdIgn" style="padding:.28rem .5rem">&times;</button></span>`;
       const pull = document.querySelector('#nbGdPull'), ign = document.querySelector('#nbGdIgn');
       if (pull) pull.onclick = () => run(() => gd.openConflictSheet(gd.remoteNewer));
       if (ign) ign.onclick = () => { gd.remoteNewer = null; this.paintBar(); };
       return;
     }
     if (!online) {
+      const waitCnt = pendOps || dirty;
       bar.className = 'netbar off';
-      bar.innerHTML = `<span><b>Sin internet</b> · Trabajando 100% local${gd?.state?.connected && dirty ? ` · ${dirty} por respaldar en Drive` : ''}</span>`;
+      bar.innerHTML = `<span><b>Sin internet</b> · Trabajando 100% local${gd?.state?.connected && waitCnt ? ` · ${waitCnt} en cola para Drive` : ''}</span>`;
       return;
     }
-    if (gd?.state?.connected && dirty > 0 && !gd.hasValidToken()) {
+    if (gd?.state?.connected && (pendOps > 0 || dirty > 0) && !gd.hasValidToken()) {
+      const cnt = pendOps || dirty;
       bar.className = 'netbar pend';
-      bar.innerHTML = `<span><b>${dirty} ${dirty === 1 ? 'cambio' : 'cambios'}</b> pendientes por subir a tu Google Drive</span><button type="button" class="netbar-btn" id="nbGdSync">Respaldar ahora</button>`;
+      bar.innerHTML = `<span><b>${cnt} ${cnt === 1 ? 'cambio' : 'cambios'}</b> pendientes por sincronizar con Drive</span><button type="button" class="netbar-btn" id="nbGdSync">Sincronizar</button>`;
       const b = document.querySelector('#nbGdSync');
       if (b) b.onclick = () => run(async () => { await gd.syncNow({manual: true}); render(); });
+      return;
+    }
+    if (gd?.state?.connected && !gd.hasValidToken() && !this._syncBarDismissed) {
+      bar.className = 'netbar sync';
+      bar.innerHTML = `<span>Drive vinculado · Revisa cambios del otro equipo</span><span class="row0" style="gap:.35rem"><button type="button" class="netbar-btn" id="nbGdCheck">Sincronizar</button><button type="button" class="netbar-btn" id="nbGdCheckX" style="padding:.28rem .5rem">&times;</button></span>`;
+      const b = document.querySelector('#nbGdCheck'), bx = document.querySelector('#nbGdCheckX');
+      if (b) b.onclick = () => run(async () => { await gd.syncNow({manual: true}); render(); });
+      if (bx) bx.onclick = () => { this._syncBarDismissed = true; this.paintBar(); };
       return;
     }
     const licSt = typeof LIC !== 'undefined' ? LIC.getStatus() : null;

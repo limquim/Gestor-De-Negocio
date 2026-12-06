@@ -1,592 +1,657 @@
-// Motor de Sincronización con Google Drive del Cliente (BYOS — Costo $0 en servidores)
-// Usa Google Identity Services (GIS) directamente en el navegador con el permiso mínimo drive.file:
-// la app SOLO puede ver y guardar los archivos de respaldo que ella misma crea en el Drive del usuario.
+// Motor de Sincronización Multi-Equipo en Google Drive (Append-Only Log + Respaldo 100% Full)
+// - Cada dispositivo sube sus cambios en documentos pequeños separados: ops_<DEVICE>_<FECHA>_<ID>.json
+// - Antes de subir cambios locales, SIEMPRE revisa y aplica primero los documentos nuevos del otro teléfono.
+// - Mantiene respaldo_actual.json (100% Full: 44 tablas + fotos + logo + PIN/permisos/preferencias) + historial 7 días.
+// - Compacta automáticamente cuando se acumulan muchos paquetes de operaciones o 1 vez al día.
+// - Costo de servidor: $0 (todo en el Google Drive privado del dueño usando el permiso mínimo drive.file).
 
 const GDRIVE = {
+  LS_KEY: 'gdn_gdrive_state_v2',
+  SS_TOK: 'gdn_gdrive_tok_v2',
   SCOPE: 'https://www.googleapis.com/auth/drive.file',
-  LS_KEY: 'gdn_gdrive_cfg_v2',
-  SS_TOK_KEY: 'gdn_gdrive_tok_v2',
-  MAX_DAILY_BACKUPS: 7,
+  COMPACT_OPS_THRESHOLD: 25,
+  syncing: false,
+  remoteNewer: null,
+  _gisPromise: null,
+  _tokenClient: null,
+  _autoTimer: null,
+  _lastVisCheck: 0,
+  _accessToken: null,
+  _tokenExp: 0,
 
   state: {
     connected: false,
     email: '',
-    name: '',
-    folderId: null,
-    latestFileId: null,
-    lastSyncAt: null,
-    lastSyncRev: 0,
-    lastDailyDate: '',
+    folderId: '',
     autoSync: true,
-    intervalMin: 10,     // 0 = solo manual, 1 = casi instantáneo (45s), 10, 30
-    customClientId: ''   // respaldo opcional para pruebas locales si config.js aún está vacío
+    intervalMin: 1,
+    lastSyncAt: null,
+    lastFullSyncAt: null,
+    customClientId: '',
+    processedFileIds: []
   },
 
-  token: null,
-  tokenExp: 0,
-  tokenClient: null,
-  gisPromise: null,
-  syncing: false,
-  remoteNewer: null,
-  lastRemoteCheckAt: 0,
-  debounceTimer: null,
-  intervalTimer: null,
-
-  getClientId() {
-    const fromCfg = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.googleDriveClientId) ? String(APP_CONFIG.googleDriveClientId).trim() : '';
-    return fromCfg || (this.state.customClientId || '').trim();
-  },
-
-  folderName() {
-    const brand = (typeof APP_CONFIG !== 'undefined' && APP_CONFIG.brandName) ? APP_CONFIG.brandName.trim() : 'Gestor Emprendedor';
-    return `${brand} (Respaldos)`;
-  },
-
-  loadState() {
+  init() {
+    // Cargar estado guardado (con migración transparente desde posibles claves anteriores)
+    let saved = null;
+    for (const k of [this.LS_KEY, 'gdn_gdrive_state_v1', 'gdn_gdrive_state', 'gdn_gdrive_v1']) {
+      try {
+        const raw = localStorage.getItem(k);
+        if (raw) { saved = JSON.parse(raw); break; }
+      } catch (e) {}
+    }
+    if (saved && typeof saved === 'object') {
+      this.state = {
+        ...this.state,
+        ...saved,
+        processedFileIds: Array.isArray(saved.processedFileIds) ? saved.processedFileIds.slice(-600) : []
+      };
+    }
+    // Recuperar token temporal de sesión si aún no expira
     try {
-      const raw = JSON.parse(localStorage.getItem(this.LS_KEY) || 'null');
-      if (raw && typeof raw === 'object') this.state = {...this.state, ...raw};
-    } catch (e) {}
-    try {
-      const tok = JSON.parse(sessionStorage.getItem(this.SS_TOK_KEY) || 'null');
-      if (tok && tok.token && Number(tok.exp) > Date.now() + 30000) {
-        this.token = tok.token;
-        this.tokenExp = Number(tok.exp);
+      const tok = JSON.parse(sessionStorage.getItem(this.SS_TOK) || 'null');
+      if (tok && tok.token && Number(tok.exp || 0) > Date.now() + 15000) {
+        this._accessToken = tok.token;
+        this._tokenExp = Number(tok.exp);
       }
     } catch (e) {}
+
+    // Conectar auto-sincronización al motor localdb
+    if (typeof LDB !== 'undefined') {
+      LDB.onDirty = () => this.scheduleAutoSync();
+    }
   },
 
   saveState() {
+    if (Array.isArray(this.state.processedFileIds) && this.state.processedFileIds.length > 600) {
+      this.state.processedFileIds = this.state.processedFileIds.slice(-600);
+    }
     try { localStorage.setItem(this.LS_KEY, JSON.stringify(this.state)); } catch (e) {}
   },
 
-  saveToken(accessToken, expiresInSec = 3500) {
-    this.token = accessToken;
-    this.tokenExp = Date.now() + Math.max(300, Number(expiresInSec) - 120) * 1000;
-    try { sessionStorage.setItem(this.SS_TOK_KEY, JSON.stringify({token: this.token, exp: this.tokenExp})); } catch (e) {}
+  saveSessionToken(token, expiresInSec = 3500) {
+    this._accessToken = token || null;
+    this._tokenExp = token ? (Date.now() + Math.max(60, Number(expiresInSec || 3500) - 60) * 1000) : 0;
+    try {
+      if (token) sessionStorage.setItem(this.SS_TOK, JSON.stringify({token, exp: this._tokenExp}));
+      else sessionStorage.removeItem(this.SS_TOK);
+    } catch (e) {}
   },
 
-  clearToken() {
-    this.token = null;
-    this.tokenExp = 0;
-    try { sessionStorage.removeItem(this.SS_TOK_KEY); } catch (e) {}
+  getClientId() {
+    if (this.state.customClientId) return String(this.state.customClientId).trim();
+    if (typeof APP_CONFIG !== 'undefined' && APP_CONFIG) {
+      return String(
+        APP_CONFIG.googleDriveClientId ||
+        APP_CONFIG.googleClientId ||
+        APP_CONFIG.driveClientId ||
+        APP_CONFIG.gdriveClientId ||
+        ''
+      ).trim();
+    }
+    return '';
+  },
+
+  folderName() {
+    if (typeof APP_CONFIG !== 'undefined' && APP_CONFIG) {
+      if (APP_CONFIG.driveFolderName) return String(APP_CONFIG.driveFolderName).trim();
+      if (APP_CONFIG.googleDriveFolder) return String(APP_CONFIG.googleDriveFolder).trim();
+      if (APP_CONFIG.brandName) return 'Respaldos ' + String(APP_CONFIG.brandName).trim();
+    }
+    return 'Respaldos Gestor Emprendedor';
   },
 
   hasValidToken() {
-    return !!(this.token && this.tokenExp > Date.now() + 15000);
+    return !!(this._accessToken && this._tokenExp > Date.now() + 15000);
   },
 
-  // Carga dinámica del SDK de Google Identity Services (solo cuando hay internet y se necesita)
-  loadGIS() {
-    if (window.google?.accounts?.oauth2) return Promise.resolve();
-    if (this.gisPromise) return this.gisPromise;
-    if (!navigator.onLine) return Promise.reject(new Error('Necesitas conexión a internet para conectar Google Drive'));
-    this.gisPromise = new Promise((resolve, reject) => {
+  async ensureGis() {
+    if (window.google?.accounts?.oauth2) return window.google.accounts.oauth2;
+    if (this._gisPromise) return this._gisPromise;
+    this._gisPromise = new Promise((res, rej) => {
+      const existing = document.querySelector('script[src*="accounts.google.com/gsi/client"]');
+      if (existing) {
+        existing.addEventListener('load', () => res(window.google?.accounts?.oauth2));
+        existing.addEventListener('error', () => rej(new Error('No se pudo cargar Google Identity Services')));
+        return;
+      }
       const s = document.createElement('script');
       s.src = 'https://accounts.google.com/gsi/client';
       s.async = true;
       s.defer = true;
-      s.onload = () => resolve();
-      s.onerror = () => {
-        this.gisPromise = null;
-        reject(new Error('No se pudo cargar el inicio de sesión de Google. Verifica tu internet.'));
-      };
+      s.onload = () => window.google?.accounts?.oauth2 ? res(window.google.accounts.oauth2) : rej(new Error('Google Identity Services no disponible'));
+      s.onerror = () => { this._gisPromise = null; rej(new Error('Sin conexión para cargar Google Drive')); };
       document.head.appendChild(s);
     });
-    return this.gisPromise;
+    return this._gisPromise;
   },
 
-  // Solicita un token OAuth (interactive = true abre la ventana de Google; false intenta renovar sin molestar)
-  async ensureToken(interactive = true) {
-    if (this.hasValidToken()) return this.token;
-    const clientId = this.getClientId();
-    if (!clientId) {
-      throw new Error('Google Drive aún no tiene configurado el Client ID en config.js (ver GUIA_GOOGLE_DRIVE.md).');
-    }
+  async requestToken(interactive = true) {
+    if (this.hasValidToken()) return this._accessToken;
     if (!navigator.onLine) throw new Error('Sin conexión a internet');
-    await this.loadGIS();
-
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) { settled = true; reject(new Error(interactive ? 'Tiempo agotado esperando autorización de Google' : 'SILENT_TOKEN_EXPIRED')); }
-      }, interactive ? 90000 : 12000);
-
-      const client = window.google.accounts.oauth2.initTokenClient({
-        client_id: clientId,
+    const cid = this.getClientId();
+    if (!cid) throw new Error('Falta configurar el Google Drive Client ID en config.js');
+    const oauth2 = await this.ensureGis();
+    return new Promise((res, rej) => {
+      const client = oauth2.initTokenClient({
+        client_id: cid,
         scope: this.SCOPE,
         hint: this.state.email || undefined,
         callback: (resp) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (resp.error) {
-            if (interactive && (resp.error === 'access_denied' || /denied|access|verif|test/i.test(String(resp.error_description || resp.error)))) {
-              this.openAccessHelpSheet(resp.error_description || resp.error);
-            }
-            reject(new Error(interactive ? ('Google bloqueó o canceló el acceso (' + (resp.error_description || resp.error) + ')') : 'SILENT_TOKEN_EXPIRED'));
-            return;
+          if (resp && resp.access_token) {
+            this.saveSessionToken(resp.access_token, resp.expires_in);
+            res(resp.access_token);
+          } else {
+            rej(new Error(resp?.error_description || resp?.error || 'Autorización de Google cancelada'));
           }
-          this.saveToken(resp.access_token, resp.expires_in);
-          resolve(this.token);
         },
         error_callback: (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (interactive && err?.type === 'popup_closed') {
-            this.openAccessHelpSheet('popup_closed');
-          }
-          reject(new Error(interactive ? (err?.type === 'popup_closed' ? 'Se cerró la ventana de Google antes de completar la conexión' : 'No se pudo abrir la ventana de Google (revisa si el navegador bloqueó ventanas emergentes)') : 'SILENT_TOKEN_EXPIRED'));
+          rej(new Error(err?.message || 'No se pudo autorizar Google Drive'));
         }
       });
-
-      this.tokenClient = client;
-      client.requestAccessToken({prompt: interactive ? (this.state.connected ? '' : 'consent select_account') : ''});
+      client.requestAccessToken({prompt: interactive ? (this.state.connected ? '' : 'select_account') : 'none'});
     });
   },
 
-  // Llamada genérica autenticada a Google Drive API v3
-  async api(url, opts = {}, retryAuth = true) {
-    if (!this.hasValidToken()) throw new Error('Sesión de Google Drive expirada. Pulsa "Sincronizar con Drive" para reconectar.');
-    const headers = {'Authorization': 'Bearer ' + this.token, ...(opts.headers || {})};
-    const res = await fetch(url, {...opts, headers});
-    if (res.status === 401 && retryAuth) {
-      this.clearToken();
-      throw new Error('TOKEN_EXPIRED');
+  async apiFetch(url, opts = {}, interactive = false) {
+    const token = await this.requestToken(interactive);
+    const headers = {'Authorization': 'Bearer ' + token, ...(opts.headers || {})};
+    const r = await fetch(url, {...opts, headers});
+    if (r.status === 401) {
+      this.saveSessionToken(null);
+      throw new Error('Tu sesión de Google Drive venció. Toca "Sincronizar" para renovarla.');
     }
-    if (!res.ok) {
-      let msg = `Error de Google Drive (${res.status})`;
-      try { const j = await res.json(); if (j?.error?.message) msg = j.error.message; } catch (e) {}
-      throw new Error(msg);
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      throw new Error(`Error Google Drive (${r.status}): ${txt.slice(0, 140)}`);
     }
-    if (res.status === 204) return null;
-    const ct = res.headers.get('content-type') || '';
-    return ct.includes('application/json') ? res.json() : res.text();
+    return r;
   },
 
-  async fetchUserInfo() {
+  async fetchUserEmail(interactive = false) {
     try {
-      const info = await this.api('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)');
-      if (info?.user) {
-        this.state.email = info.user.emailAddress || this.state.email;
-        this.state.name = info.user.displayName || this.state.name;
+      const r = await this.apiFetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)', {}, interactive);
+      const j = await r.json();
+      if (j?.user?.emailAddress) {
+        this.state.email = j.user.emailAddress;
         this.saveState();
       }
     } catch (e) {}
   },
 
-  // Busca o crea la carpeta de respaldos en el Google Drive del cliente
-  async ensureFolder() {
+  async ensureFolder(interactive = false) {
+    // Verificar si folderId guardado sigue activo y no está en papelera
     if (this.state.folderId) {
       try {
-        const chk = await this.api(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(this.state.folderId)}?fields=id,trashed`);
-        if (chk && !chk.trashed) return this.state.folderId;
-      } catch (e) { this.state.folderId = null; }
+        const chk = await this.apiFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(this.state.folderId)}?fields=id,name,trashed`, {}, interactive);
+        const jf = await chk.json();
+        if (jf && jf.id && !jf.trashed) return jf.id;
+      } catch (e) {
+        this.state.folderId = '';
+      }
     }
-    const fname = this.folderName().replace(/'/g, "\\'");
-    const qStr = encodeURIComponent(`name='${fname}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
-    const found = await this.api(`https://www.googleapis.com/drive/v3/files?q=${qStr}&fields=files(id,name)&spaces=drive&pageSize=5`);
-    if (found?.files?.length) {
-      this.state.folderId = found.files[0].id;
+    const name = this.folderName().replace(/'/g, "\\'");
+    const qStr = `mimeType='application/vnd.google-apps.folder' and name='${name}' and trashed=false`;
+    const listR = await this.apiFetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qStr)}&fields=files(id,name,createdTime)&orderBy=createdTime%20asc&pageSize=10`, {}, interactive);
+    const listJ = await listR.json();
+    if (listJ?.files?.length) {
+      this.state.folderId = listJ.files[0].id;
       this.saveState();
       return this.state.folderId;
     }
-    const created = await this.api('https://www.googleapis.com/drive/v3/files?fields=id', {
+    // Crear carpeta privada nueva
+    const cr = await this.apiFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({name: this.folderName(), mimeType: 'application/vnd.google-apps.folder'})
-    });
-    this.state.folderId = created.id;
+    }, interactive);
+    const cj = await cr.json();
+    this.state.folderId = cj.id;
     this.saveState();
-    return this.state.folderId;
+    return cj.id;
   },
 
-  // Lista todos los archivos de respaldo en la carpeta de Drive (último + historial diario)
-  async listBackups(interactive = false) {
-    await this.ensureToken(interactive);
-    const folderId = await this.ensureFolder();
-    const qStr = encodeURIComponent(`'${folderId}' in parents and trashed=false and mimeType='application/json'`);
-    const fields = encodeURIComponent('files(id,name,modifiedTime,size,appProperties)');
-    const res = await this.api(`https://www.googleapis.com/drive/v3/files?q=${qStr}&orderBy=modifiedTime desc&fields=${fields}&pageSize=30`);
-    const files = res?.files || [];
-    const latest = files.find(f => f.name === 'respaldo_actual.json' || f.appProperties?.kind === 'latest') || null;
-    if (latest) { this.state.latestFileId = latest.id; this.saveState(); }
-    return {folderId, files, latest};
+  async listFolderFiles(folderId, interactive = false) {
+    const qStr = `'${folderId}' in parents and trashed=false and mimeType='application/json'`;
+    const fields = 'files(id,name,modifiedTime,createdTime,size,appProperties)';
+    const r = await this.apiFetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qStr)}&fields=${encodeURIComponent(fields)}&orderBy=createdTime%20asc&pageSize=200`, {}, interactive);
+    const j = await r.json();
+    return Array.isArray(j?.files) ? j.files : [];
   },
 
-  // Sube (crea o actualiza) un archivo JSON con multipart/related
-  async uploadJsonFile(name, jsonObj, existingId = null, folderId = null, appProperties = {}) {
-    const metadata = {name, mimeType: 'application/json', appProperties};
-    if (!existingId && folderId) metadata.parents = [folderId];
-    const boundary = 'gdn_drive_boundary_' + Date.now();
+  async downloadJsonFile(fileId, interactive = false) {
+    const r = await this.apiFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {}, interactive);
+    return r.json();
+  },
+
+  async uploadJsonFile({name, data, folderId, existingFileId = null, appProperties = {}}, interactive = false) {
+    const metadata = existingFileId
+      ? {name, appProperties}
+      : {name, parents: [folderId], mimeType: 'application/json', appProperties};
+    const boundary = 'gdn_sync_' + Math.random().toString(36).slice(2, 10);
     const body =
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-      JSON.stringify(metadata) +
-      `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n` +
-      JSON.stringify(jsonObj) +
-      `\r\n--${boundary}--`;
-
-    const url = existingId
-      ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id,name,modifiedTime,size,appProperties`
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(data)}\r\n` +
+      `--${boundary}--`;
+    const url = existingFileId
+      ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&fields=id,name,modifiedTime,size,appProperties`
       : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,size,appProperties`;
-
-    return this.api(url, {
-      method: existingId ? 'PATCH' : 'POST',
+    const r = await this.apiFetch(url, {
+      method: existingFileId ? 'PATCH' : 'POST',
       headers: {'Content-Type': `multipart/related; boundary=${boundary}`},
       body
-    });
+    }, interactive);
+    return r.json();
   },
 
-  async downloadFileJson(fileId) {
-    const txt = await this.api(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-    return typeof txt === 'string' ? JSON.parse(txt) : txt;
+  async deleteFile(fileId, interactive = false) {
+    try {
+      await this.apiFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {method: 'DELETE'}, interactive);
+    } catch (e) {}
   },
 
-  // Mantiene solo los últimos 7 respaldos diarios en Drive
-  async pruneOldDailies(files) {
-    const dailies = (files || [])
-      .filter(f => f.name !== 'respaldo_actual.json' && (f.appProperties?.kind === 'daily' || /^respaldo_\d{4}-\d{2}-\d{2}\.json$/.test(f.name)))
-      .sort((a, b) => String(b.name).localeCompare(String(a.name)));
-    const toDel = dailies.slice(this.MAX_DAILY_BACKUPS);
-    for (const f of toDel) {
-      try { await this.api(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}`, {method: 'DELETE'}); } catch (e) {}
-    }
-  },
-
-  // ---------- Conectar cuenta Google por primera vez (o restaurar en teléfono nuevo) ----------
-  async connect({forOnboardingRestore = false} = {}) {
-    await this.ensureToken(true);
+  async connect() {
+    await this.requestToken(true);
     this.state.connected = true;
-    await this.fetchUserInfo();
-    const {files, latest} = await this.listBackups(false);
+    await this.fetchUserEmail(false);
+    const folderId = await this.ensureFolder(false);
     this.saveState();
-    LDB.paintBar();
-
-    if (forOnboardingRestore) {
-      if (!files.length) {
-        toast('No encontramos respaldos previos en este Google Drive', true);
-        return {found: false, files: []};
+    // Al conectar por primera vez, revisar si ya existe negocio en Drive antes de subir
+    const files = await this.listFolderFiles(folderId, false);
+    const latestSnap = files.find(f => f.name === 'respaldo_actual.json');
+    const opFiles = files.filter(f => f.name.startsWith('ops_') && f.name.endsWith('.json'));
+    const localHasOps = (LDB.mem.sales?.length || 0) + (LDB.mem.purchases?.length || 0) + (LDB.mem.products?.length || 0) > 0;
+    if (latestSnap && latestSnap.appProperties?.epoch && latestSnap.appProperties.epoch !== LDB.sync.epoch) {
+      if (!localHasOps) {
+        // Dispositivo vacío: restaurar automáticamente snapshot + logs nuevos
+        await this.restoreSnapshotAndLogs(latestSnap, opFiles, false);
+        toast('Google Drive conectado y negocio sincronizado');
+      } else {
+        this.remoteNewer = latestSnap;
+        LDB.paintBar();
+        toast('Google Drive conectado. Detectamos una copia previa en Drive.');
+        await this.openConflictSheet(latestSnap);
       }
-      return {found: true, files, latest};
+      return true;
     }
-
-    // Si ya existe un respaldo en Drive de otro dispositivo, preguntar antes de pisar
-    if (latest) {
-      const remDev = latest.appProperties?.deviceId || '';
-      const remRev = Number(latest.appProperties?.rev || 0);
-      const localHasData = ((LDB.mem.sales || []).length + (LDB.mem.products || []).length) > 0;
-      if (remDev && remDev !== LDB.meta?.deviceId && (remRev > 0 || !localHasData)) {
-        this.openConflictSheet(latest, files);
-        return {connected: true, conflict: true};
-      }
-    }
-
-    // Si no hay conflicto, subir el primer respaldo automáticamente
-    await this.syncNow({manual: true, forceUpload: true});
-    return {connected: true, conflict: false};
+    await this.syncNow({manual: true, forceFull: !latestSnap});
+    return true;
   },
 
-  // ---------- Sincronizar (sube respaldo_actual.json + copia diaria) ----------
-  async syncNow({manual = false, forceUpload = false} = {}) {
-    if (this.syncing) return {ok: false, reason: 'busy'};
+  disconnect() {
+    if (this._autoTimer) { clearTimeout(this._autoTimer); this._autoTimer = null; }
+    this.saveSessionToken(null);
+    this.state.connected = false;
+    this.state.email = '';
+    this.state.folderId = '';
+    this.state.processedFileIds = [];
+    this.remoteNewer = null;
+    this.saveState();
+    if (typeof LDB !== 'undefined') LDB.paintBar();
+  },
+
+  scheduleAutoSync() {
+    if (typeof LDB !== 'undefined') LDB.paintBar();
+    if (!this.state.connected || !this.state.autoSync || !navigator.onLine) return;
+    if (!this.hasValidToken()) return;
+    const iv = Number(this.state.intervalMin ?? 1);
+    if (iv <= 0) return;
+    const delayMs = iv === 1 ? 35000 : iv * 60000;
+    if (this._autoTimer) clearTimeout(this._autoTimer);
+    this._autoTimer = setTimeout(() => {
+      this._autoTimer = null;
+      if (navigator.onLine && this.hasValidToken() && !this.syncing) {
+        this.syncNow({manual: false, silent: true}).catch(() => {});
+      }
+    }, delayMs);
+  },
+
+  async refreshAppAfterPull() {
+    try {
+      if (typeof loadModulesConfig === 'function') await loadModulesConfig();
+      if (typeof loadRate === 'function') await loadRate();
+      if (typeof loadMethods === 'function') await loadMethods();
+      if (typeof loadBusinessRules === 'function') await loadBusinessRules();
+      if (typeof applyModsUI === 'function') applyModsUI();
+      if (typeof render === 'function') render();
+    } catch (e) {}
+  },
+
+  // ---------- Motor principal Append-Only Log: 1) Recibe primero -> 2) Sube paquete nuevo -> 3) Compacta si aplica ----------
+  async syncNow({manual = true, forceFull = false, silent = false, pullOnly = false} = {}) {
+    if (this.syncing) return {busy: true};
+    if (!this.state.connected && !manual) return {skipped: true};
     if (!navigator.onLine) {
-      if (manual) toast('Sin conexión a internet. Se respaldará apenas recuperes señal.', true);
-      return {ok: false, reason: 'offline'};
+      if (manual && typeof toast === 'function') toast('Sin internet: tus cambios siguen guardados en cola local para sincronizar luego', true);
+      return {offline: true};
     }
-    if (!this.state.connected && !manual) return {ok: false, reason: 'not_connected'};
 
     this.syncing = true;
     LDB.paintBar();
     try {
-      await this.ensureToken(manual);
+      await LDB.ensureReady();
+      await this.requestToken(manual);
       if (!this.state.connected) {
         this.state.connected = true;
-        await this.fetchUserInfo();
+        await this.fetchUserEmail(false);
       }
+      const folderId = await this.ensureFolder(false);
+      const files = await this.listFolderFiles(folderId, false);
 
-      const {folderId, files, latest} = await this.listBackups(false);
+      const snapFile = files.find(f => f.name === 'respaldo_actual.json') || null;
+      const dailyFiles = files.filter(f => /^respaldo_\d{4}-\d{2}-\d{2}\.json$/.test(f.name));
+      const opFiles = files.filter(f => f.name.startsWith('ops_') && f.name.endsWith('.json'));
 
-      // Detectar si otro dispositivo subió una versión más nueva antes de sobrescribir
-      if (!forceUpload && latest) {
-        const remDev = latest.appProperties?.deviceId || '';
-        const remAt = latest.appProperties?.updatedAt || latest.modifiedTime || '';
-        const localLastSync = this.state.lastSyncAt || '';
-        if (remDev && remDev !== LDB.meta?.deviceId && remAt > localLastSync) {
-          this.syncing = false;
+      // 0. Verificar si el snapshot maestro cambió de época (ej: el otro equipo restauró un respaldo viejo o reinició de fábrica)
+      const remEpoch = snapFile?.appProperties?.epoch || '';
+      if (snapFile && remEpoch && LDB.sync.epoch && remEpoch !== LDB.sync.epoch) {
+        const remDev = snapFile.appProperties?.deviceId || '';
+        const remMod = snapFile.modifiedTime || '';
+        const myLast = this.state.lastSyncAt || '';
+        if (remDev && remDev !== LDB.meta.deviceId && (!myLast || remMod > myLast)) {
+          this.remoteNewer = snapFile;
+          this.saveState();
           LDB.paintBar();
-          if (manual) {
-            this.openConflictSheet(latest, files);
-          } else {
-            toast('Hay un respaldo más reciente en Google Drive. Revisa en Configuración > Respaldo.');
-          }
-          return {ok: false, reason: 'conflict'};
+          if (manual) await this.openConflictSheet(snapFile);
+          return {conflict: true};
         }
       }
 
-      const snapshot = await LDB.exportFullJson();
-      const bizName = String(LDB.mem.settings?.[0]?.business_name || 'Mi negocio').slice(0, 40);
-      const appProps = {
-        kind: 'latest',
-        rev: String(snapshot.rev || 1),
-        deviceId: String(LDB.meta?.deviceId || ''),
-        updatedAt: snapshot.fecha,
-        businessName: bizName
-      };
+      // 1. PULL FIRST: Descargar y aplicar en orden cronológico todos los paquetes ops_*.json nuevos de otros equipos
+      const processedSet = new Set(this.state.processedFileIds || []);
+      let pulledOps = 0;
+      let pulledFiles = 0;
+      for (const f of opFiles) {
+        if (processedSet.has(f.id)) continue;
+        const fEpoch = f.appProperties?.epoch || '';
+        if (fEpoch && LDB.sync.epoch && fEpoch !== LDB.sync.epoch) {
+          processedSet.add(f.id);
+          continue;
+        }
+        // Si fue subido por este mismo dispositivo y ya no hay nada nuevo, igual podemos validar por opId (idempotente)
+        const batch = await this.downloadJsonFile(f.id, false);
+        if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
+          if (!batch.epoch || !LDB.sync.epoch || batch.epoch === LDB.sync.epoch) {
+            const res = await LDB.applyRemoteBatch(batch.ops);
+            pulledOps += res.applied;
+            if (res.applied > 0) pulledFiles++;
+          }
+        }
+        processedSet.add(f.id);
+      }
+      this.state.processedFileIds = [...processedSet].slice(-600);
 
-      const uploaded = await this.uploadJsonFile('respaldo_actual.json', snapshot, latest?.id || null, folderId, appProps);
-      this.state.latestFileId = uploaded.id;
-      this.state.lastSyncAt = snapshot.fecha;
-      this.state.lastSyncRev = Number(snapshot.rev || 1);
-
-      // Guardar copia diaria (1 por día, mantiene los últimos 7 días)
-      const today = LDB.todayStr();
-      const dailyName = `respaldo_${today}.json`;
-      const existingDaily = files.find(f => f.name === dailyName);
-      if (!existingDaily || this.state.lastDailyDate !== today || manual) {
-        await this.uploadJsonFile(dailyName, snapshot, existingDaily?.id || null, folderId, {
-          ...appProps,
-          kind: 'daily',
-          day: today
-        });
-        this.state.lastDailyDate = today;
-        await this.pruneOldDailies(files);
+      // 2. PUSH APPEND-ONLY: Subir mis operaciones pendientes en un documento NUEVO exclusivo de este equipo
+      let pushedOps = 0;
+      const pending = pullOnly ? [] : LDB.getPendingOps();
+      if (pending.length > 0) {
+        const nowIso = new Date().toISOString();
+        const devClean = String(LDB.meta.deviceId || 'dev').replace(/[^a-z0-9-]/gi, '').toUpperCase();
+        const stamp = nowIso.replace(/[-:T.Z]/g, '').slice(0, 14);
+        const rand = Math.random().toString(36).slice(2, 6);
+        const opName = `ops_${devClean}_${stamp}_${rand}.json`;
+        const batchData = {
+          format: 'gestor_ops_v1',
+          epoch: LDB.sync.epoch,
+          deviceId: LDB.meta.deviceId,
+          createdAt: nowIso,
+          count: pending.length,
+          ops: pending
+        };
+        const up = await this.uploadJsonFile({
+          name: opName,
+          data: batchData,
+          folderId,
+          appProperties: {
+            kind: 'oplog',
+            deviceId: String(LDB.meta.deviceId || ''),
+            epoch: String(LDB.sync.epoch || ''),
+            count: String(pending.length),
+            createdAt: nowIso
+          }
+        }, false);
+        await LDB.markOpsFlushed(pending.map(o => o.opId));
+        if (up?.id) {
+          this.state.processedFileIds = [...new Set([...this.state.processedFileIds, up.id])].slice(-600);
+        }
+        pushedOps = pending.length;
+        opFiles.push({id: up?.id, name: opName, createdTime: nowIso, appProperties: {kind: 'oplog', epoch: LDB.sync.epoch}});
       }
 
+      // 3. COMPACTACIÓN / RESPALDO 100% FULL (al conectar, 1 vez al día, si hay >=25 paquetes o si el usuario lo pide)
+      const todayIso = typeof caracasDate === 'function' ? caracasDate() : new Date().toISOString().slice(0, 10);
+      const dailyName = `respaldo_${todayIso}.json`;
+      const hasDailyToday = dailyFiles.some(f => f.name === dailyName);
+      const needFull = !pullOnly && (
+        forceFull ||
+        !snapFile ||
+        !hasDailyToday ||
+        opFiles.length >= this.COMPACT_OPS_THRESHOLD
+      );
+
+      let didFull = false;
+      if (needFull) {
+        const snapshot = await LDB.exportFullJson();
+        const snapProps = {
+          kind: 'snapshot',
+          deviceId: String(LDB.meta.deviceId || ''),
+          rev: String(LDB.meta.rev || 1),
+          epoch: String(LDB.sync.epoch || ''),
+          fecha: snapshot.fecha
+        };
+        await this.uploadJsonFile({
+          name: 'respaldo_actual.json',
+          data: snapshot,
+          folderId,
+          existingFileId: snapFile?.id || null,
+          appProperties: snapProps
+        }, false);
+
+        const existingDaily = dailyFiles.find(f => f.name === dailyName);
+        await this.uploadJsonFile({
+          name: dailyName,
+          data: snapshot,
+          folderId,
+          existingFileId: existingDaily?.id || null,
+          appProperties: {...snapProps, kind: 'daily'}
+        }, false);
+
+        // Mantener los últimos 7 respaldos diarios
+        const sortedDaily = [...dailyFiles].sort((a, b) => String(b.name).localeCompare(String(a.name)));
+        for (const oldD of sortedDaily.slice(7)) {
+          await this.deleteFile(oldD.id, false);
+        }
+
+        // Limpiar paquetes ops_*.json antiguos (> 7 días) ya consolidados dentro de respaldo_actual.json
+        const cutoffMs = Date.now() - 7 * 86400000;
+        for (const oldOp of opFiles) {
+          const ts = new Date(oldOp.createdTime || oldOp.modifiedTime || 0).getTime();
+          if (ts > 0 && ts < cutoffMs && oldOp.id) {
+            await this.deleteFile(oldOp.id, false);
+          }
+        }
+        this.state.lastFullSyncAt = snapshot.fecha;
+        didFull = true;
+      }
+
+      const doneIso = new Date().toISOString();
+      this.state.lastSyncAt = doneIso;
+      LDB.meta.lastDriveSyncAt = doneIso;
+      LDB._syncBarDismissed = false;
       this.remoteNewer = null;
-      LDB.meta.lastDriveSyncAt = snapshot.fecha;
-      LDB.meta.dirtySinceBackup = 0;
-      await LDB.idbPut('kv', LDB.meta, 'meta');
       this.saveState();
-      if (manual) toast('Respaldo guardado en tu Google Drive');
-      return {ok: true, syncedAt: snapshot.fecha};
-    } catch (err) {
-      if (err.message === 'SILENT_TOKEN_EXPIRED' || err.message === 'TOKEN_EXPIRED') {
-        this.clearToken();
-        if (manual) toast('Tu sesión de Google expiró. Toca de nuevo para reconectar.', true);
-      } else if (manual) {
-        toast(err.message || 'No se pudo sincronizar con Google Drive', true);
+      await LDB.idbPut('kv', LDB.meta, 'meta');
+
+      if (pulledOps > 0) {
+        await this.refreshAppAfterPull();
       }
-      return {ok: false, error: err.message};
+
+      if (!silent && typeof toast === 'function') {
+        if (pulledOps > 0 && pushedOps > 0) {
+          toast(`Sincronizado: ${pulledOps} recibido(s) y ${pushedOps} enviado(s)`);
+        } else if (pulledOps > 0) {
+          toast(`Sincronizado: ${pulledOps} ${pulledOps === 1 ? 'cambio recibido' : 'cambios recibidos'} del otro equipo`);
+        } else if (pushedOps > 0) {
+          toast(`Sincronizado: ${pushedOps} ${pushedOps === 1 ? 'cambio enviado' : 'cambios enviados'} a Drive`);
+        } else if (didFull) {
+          toast('Respaldo completo (100% Full) guardado en Google Drive');
+        } else if (manual) {
+          toast('Todo al día · Sin cambios nuevos en Drive');
+        }
+      }
+      return {ok: true, pulledOps, pushedOps, didFull, pulledFiles};
+    } catch (err) {
+      if (manual && typeof toast === 'function') toast(err?.message || 'Error al sincronizar con Google Drive', true);
+      throw err;
     } finally {
       this.syncing = false;
       LDB.paintBar();
     }
   },
 
-  // ---------- Restaurar un archivo específico desde Drive ----------
-  async restoreFromFile(fileId, fromOnboarding = false) {
-    await this.ensureToken(true);
-    toast('Descargando respaldo desde Google Drive...');
-    const data = await this.downloadFileJson(fileId);
-    await LDB.importFullJson(data);
-    const nowIso = new Date().toISOString();
-    this.remoteNewer = null;
-    this.state.lastSyncAt = data.fecha || nowIso;
-    this.state.lastSyncRev = Number(LDB.meta.rev || 1);
-    this.saveState();
-    LDB.meta.lastDriveSyncAt = this.state.lastSyncAt;
-    LDB.meta.dirtySinceBackup = 0;
-    await LDB.idbPut('kv', LDB.meta, 'meta');
-    toast('Negocio restaurado desde Google Drive');
-    if (fromOnboarding) {
-      closeSheet();
-      $('#onboarding')?.classList.add('hidden');
-      await enter();
-    } else {
-      setTimeout(() => location.reload(), 800);
+  async checkRemoteUpdate({interactive = false} = {}) {
+    if (!this.state.connected || !navigator.onLine) return null;
+    if (!interactive && !this.hasValidToken()) return null;
+    try {
+      return await this.syncNow({manual: interactive, silent: !interactive, pullOnly: !interactive});
+    } catch (e) {
+      if (interactive) throw e;
+      return null;
     }
   },
 
-  // ---------- Hoja de conflicto (cuando otro teléfono subió datos más recientes) ----------
-  openConflictSheet(latest, files = []) {
-    const remDate = latest.appProperties?.updatedAt || latest.modifiedTime;
-    const remBiz = latest.appProperties?.businessName || 'Tu negocio';
-    const remRev = latest.appProperties?.rev || '?';
-    openSheet('Respaldo encontrado en Google Drive', `
-      <div class="stack">
-        <p class="mut" style="margin:0">Detectamos un respaldo guardado en tu Google Drive creado desde otro dispositivo. Elige qué datos deseas conservar:</p>
-        <div class="card" style="background:var(--bg);margin:0">
-          <div class="rl"><span>En Google Drive</span><b>${esc(remBiz)}</b></div>
-          <div class="rl"><span>Fecha en Drive</span><b>${remDate ? fdate(remDate) : '-'}</b></div>
-          <div class="rl"><span>Revisión en Drive / Local</span><b>#${esc(remRev)} / #${LDB.meta?.rev || 0}</b></div>
-        </div>
-        <button type="button" class="btn" id="gdUseCloud">Restaurar desde Google Drive (recomendado)</button>
-        <button type="button" class="btn ghost" id="gdKeepLocal">Mantener este teléfono y subir a Drive</button>
-      </div>`);
-    $('#gdUseCloud').onclick = () => run(async () => {
-      if (!confirm('Se reemplazarán los datos actuales de este dispositivo por el respaldo de Google Drive. ¿Continuar?')) return;
-      await this.restoreFromFile(latest.id, false);
-    });
-    $('#gdKeepLocal').onclick = () => run(async () => {
-      closeSheet();
-      await this.syncNow({manual: true, forceUpload: true});
-      render();
-    });
+  // Restaura un respaldo maestro completo y aplica encima cualquier paquete ops_*.json posterior
+  async restoreSnapshotAndLogs(snapFile, allOpFiles = [], fromOnboarding = false) {
+    const data = await this.downloadJsonFile(snapFile.id, false);
+    await LDB.importFullJson(data, {newEpoch: false});
+
+    // Aplicar paquetes ops_*.json del mismo epoch creados después del snapshot
+    const snapTs = new Date(data.fecha || snapFile.modifiedTime || 0).getTime();
+    const myEpoch = LDB.sync.epoch;
+    let extraOps = 0;
+    const processed = new Set(this.state.processedFileIds || []);
+    for (const f of (allOpFiles || [])) {
+      const fEpoch = f.appProperties?.epoch || '';
+      if (fEpoch && myEpoch && fEpoch !== myEpoch) continue;
+      const fTs = new Date(f.createdTime || f.modifiedTime || 0).getTime();
+      if (snapTs > 0 && fTs > 0 && fTs + 60000 < snapTs) {
+        processed.add(f.id);
+        continue;
+      }
+      try {
+        const batch = await this.downloadJsonFile(f.id, false);
+        if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
+          if (!batch.epoch || !myEpoch || batch.epoch === myEpoch) {
+            const res = await LDB.applyRemoteBatch(batch.ops);
+            extraOps += res.applied;
+          }
+        }
+        processed.add(f.id);
+      } catch (e) {}
+    }
+
+    this.state.connected = true;
+    this.state.processedFileIds = [...processed].slice(-600);
+    this.state.lastSyncAt = new Date().toISOString();
+    this.remoteNewer = null;
+    this.saveState();
+    LDB.meta.lastDriveSyncAt = this.state.lastSyncAt;
+    await LDB.idbPut('kv', LDB.meta, 'meta');
+
+    if (fromOnboarding) {
+      const ob = document.querySelector('#onboarding');
+      if (ob) ob.classList.add('hidden');
+      if (typeof enter === 'function') await enter();
+    } else {
+      await this.refreshAppAfterPull();
+    }
+    return {extraOps};
   },
 
-  // ---------- Hoja para elegir cualquiera de las copias guardadas en Drive ----------
   async openRestorePicker(fromOnboarding = false) {
-    const res = await this.connect({forOnboardingRestore: true});
-    if (!res.found || !res.files.length) return;
-    const fmtSize = (sz) => {
-      const n = Number(sz || 0);
-      return n > 1048576 ? (n / 1048576).toFixed(2) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+    await this.requestToken(true);
+    this.state.connected = true;
+    await this.fetchUserEmail(false);
+    const folderId = await this.ensureFolder(false);
+    const files = await this.listFolderFiles(folderId, false);
+    const snaps = files
+      .filter(f => f.name === 'respaldo_actual.json' || /^respaldo_\d{4}-\d{2}-\d{2}\.json$/.test(f.name))
+      .sort((a, b) => (a.name === 'respaldo_actual.json' ? -1 : b.name === 'respaldo_actual.json' ? 1 : String(b.modifiedTime).localeCompare(String(a.modifiedTime))));
+    const opFiles = files.filter(f => f.name.startsWith('ops_') && f.name.endsWith('.json'));
+
+    if (!snaps.length) {
+      toast('No se encontraron respaldos todavía en tu carpeta de Google Drive', true);
+      return;
+    }
+
+    const fmtSize = (b) => {
+      const n = Number(b || 0);
+      if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+      return Math.max(1, Math.round(n / 1024)) + ' KB';
     };
-    openSheet('Respaldos en tu Google Drive', `
+
+    openSheet('Restaurar desde Google Drive', `
       <div class="stack">
-        <p class="mut" style="margin:0">Cuenta: <b>${esc(this.state.email || 'Google Drive')}</b><br>Toca la copia que deseas restaurar en este dispositivo:</p>
+        <p class="mut" style="margin:0">Elige la copia que quieres cargar en este teléfono. Al elegir <b>Respaldo más reciente</b> se restauran productos, fotos, cuentas, PIN, permisos y se aplican automáticamente los <b>${opFiles.length}</b> paquetes de cambios recientes.</p>
         <div class="list" id="gdPickList">
-          ${res.files.map(f => {
-            const isLatest = f.name === 'respaldo_actual.json' || f.appProperties?.kind === 'latest';
-            const biz = f.appProperties?.businessName || '';
-            return `<button type="button" class="item" data-fid="${esc(f.id)}">
-              <span style="flex:1">
-                <b>${isLatest ? 'Último respaldo automático' : esc(f.name.replace('.json', '').replace('respaldo_', 'Copia del '))}</b>
-                <small>${fdate(f.modifiedTime)}${biz ? ' · ' + esc(biz) : ''} · ${fmtSize(f.size)}</small>
+          ${snaps.map((f, i) => `
+            <button type="button" class="item" data-gdsnap="${i}">
+              <span>
+                <b>${f.name === 'respaldo_actual.json' ? 'Respaldo más reciente (Full)' : esc(f.name.replace('respaldo_', 'Copia del ').replace('.json', ''))}</b>
+                <small>${f.modifiedTime ? fdate(f.modifiedTime) : ''} · ${fmtSize(f.size)}</small>
               </span>
-              <span class="badge ${isLatest ? 'ok' : ''}">${isLatest ? 'Más reciente' : 'Diaria'}</span>
-            </button>`;
-          }).join('')}
+              <span class="badge ${i === 0 ? 'ok' : ''}">${i === 0 ? 'Recomendado' : 'Cargar'}</span>
+            </button>`).join('')}
         </div>
       </div>`);
+
     $('#gdPickList').onclick = (e) => {
-      const b = e.target.closest('[data-fid]'); if (!b) return;
+      const b = e.target.closest('[data-gdsnap]'); if (!b) return;
+      const chosen = snaps[+b.dataset.gdsnap];
+      if (!chosen) return;
       run(async () => {
-        if (!fromOnboarding && !confirm('¿Restaurar esta copia en este dispositivo? Reemplazará los datos actuales.')) return;
-        await this.restoreFromFile(b.dataset.fid, fromOnboarding);
+        if (!fromOnboarding && !confirm('¿Restaurar esta copia en este teléfono? Se reemplazarán los datos locales actuales (tu licencia y tu ID de equipo no cambian).')) return;
+        const {extraOps} = await this.restoreSnapshotAndLogs(chosen, chosen.name === 'respaldo_actual.json' ? opFiles : [], fromOnboarding);
+        closeSheet();
+        toast(`Negocio restaurado correctamente${extraOps ? ` (+${extraOps} cambios recientes aplicados)` : ''}`);
       });
     };
   },
 
-  // ---------- Relevo entre 2 dispositivos: revisa si otro equipo subió copia más reciente ----------
-  async checkRemoteUpdate({interactive = false} = {}) {
-    if (!this.state.connected || !navigator.onLine || this.syncing) return null;
-    if (!interactive && !this.hasValidToken()) return null;
-    if (!interactive && (Date.now() - Number(this.lastRemoteCheckAt || 0)) < 120000) return this.remoteNewer;
-    try {
-      this.lastRemoteCheckAt = Date.now();
-      const {files, latest} = await this.listBackups(interactive);
-      if (!latest) {
-        this.remoteNewer = null;
-        if (interactive) toast('No hay copias guardadas todavía en Google Drive');
-        LDB.paintBar();
-        return null;
-      }
-      const remDev = latest.appProperties?.deviceId || '';
-      const remAt = latest.appProperties?.updatedAt || latest.modifiedTime || '';
-      const remRev = Number(latest.appProperties?.rev || 0);
-      const localSync = this.state.lastSyncAt || '';
-      const isOtherDevice = remDev && remDev !== LDB.meta?.deviceId;
-      const isNewer = isOtherDevice && (remAt > localSync || remRev > Number(LDB.meta?.rev || 0));
-
-      if (isNewer) {
-        this.remoteNewer = latest;
-        LDB.paintBar();
-        if (interactive) this.openConflictSheet(latest, files);
-        return latest;
-      }
-      this.remoteNewer = null;
-      LDB.paintBar();
-      if (interactive) toast('Ya tienes la versión más reciente de Google Drive');
-      return null;
-    } catch (err) {
-      if (interactive) toast(err.message || 'No se pudo consultar Google Drive', true);
-      return null;
-    }
-  },
-
-  // ---------- Ayuda amigable si Google bloquea o muestra aviso al conectar Drive ----------
-  openAccessHelpSheet(errCode = '') {
-    if (typeof openSheet !== 'function') return;
-    const cfg = typeof APP_CONFIG !== 'undefined' ? APP_CONFIG : {};
-    const brand = cfg.brandName || 'Gestor Emprendedor';
-    const wa = String(cfg.supportWhatsApp || '').replace(/\D/g, '');
-    const biz = (typeof LDB !== 'undefined' && LDB.mem?.settings?.[0]?.business_name) || 'Mi negocio';
-    const waMsg = `Hola, intenté conectar mi Google Drive en *${brand}* (${biz}) y Google me pidió comunicarme con el desarrollador. Mi correo Gmail es: `;
-    const waUrl = `https://wa.me/${wa}?text=${encodeURIComponent(waMsg)}`;
-
-    openSheet('¿Problemas al conectar Google Drive?', `
+  async openConflictSheet(remoteSnap) {
+    const f = remoteSnap || this.remoteNewer;
+    if (!f) return;
+    const pend = LDB.getPendingOps().length;
+    openSheet('Copia diferente detectada en Drive', `
       <div class="stack">
-        <p class="mut" style="margin:0">Tu aplicación sigue funcionando <b>100% normal sin Google Drive</b>. Si Google mostró un aviso al intentar conectar:</p>
-        <div class="card stack" style="background:var(--bg);margin:0;padding:.85rem">
-          <b>1. Si viste "Esta app no está verificada"</b>
-          <small class="mut">Toca <b>Configuración avanzada</b> (abajo a la izquierda) &rarr; <b>Ir a ${esc(brand)}</b> y luego <b>Continuar</b>. Solo ocurre la primera vez.</small>
+        <div class="card" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--tag)">
+          <b>Otro dispositivo subió un respaldo maestro diferente</b>
+          <small class="mut" style="display:block;margin-top:.2rem">Última fecha en Drive: <b>${f.modifiedTime ? fdate(f.modifiedTime) : 'Reciente'}</b><br>Cambios locales pendientes en este teléfono: <b>${pend}</b></small>
         </div>
-        <div class="card stack" style="background:var(--bg);margin:0;padding:.85rem">
-          <b>2. Si viste "Acceso bloqueado / comunícate con el desarrollador"</b>
-          <small class="mut">Envíanos tu correo Gmail por WhatsApp para habilitar tu respaldo en Drive en 1 minuto.</small>
-          ${wa ? `<a class="btn" href="${waUrl}" target="_blank" rel="noopener" style="text-align:center;text-decoration:none">Solicitar activación de Drive por WhatsApp</a>` : ''}
-        </div>
-        <div class="row" style="margin:0">
-          <button type="button" class="btn ghost" id="gdHelpRetry">Intentar conectar otra vez</button>
-          <button type="button" class="btn ghost" id="gdHelpJson">Guardar respaldo en archivo (.json)</button>
-        </div>
+        <p class="mut" style="margin:0">Esto ocurre si en el otro equipo se restauró una copia anterior o se reinició el negocio. Elige cómo continuar sin perder datos:</p>
+        <button type="button" class="btn ghost" id="gdcRescue" data-nodelay="1">1. Descargar respaldo de seguridad (.json) de este equipo</button>
+        <button type="button" class="btn" id="gdcPull" data-nodelay="1">2. Traer la copia de Google Drive a este teléfono</button>
+        <button type="button" class="btn ghost bad" id="gdcPush" data-nodelay="1">3. Conservar este teléfono y subir copia nueva a Drive</button>
       </div>`);
 
-    if ($('#gdHelpRetry')) $('#gdHelpRetry').onclick = () => { closeSheet(); run(async () => { await this.connect(); render(); }); };
-    if ($('#gdHelpJson')) $('#gdHelpJson').onclick = () => { closeSheet(); if (typeof descargarRespaldo === 'function') run(descargarRespaldo); };
-  },
-
-  disconnect() {
-    this.clearToken();
-    this.remoteNewer = null;
-    this.state.connected = false;
-    this.state.email = '';
-    this.state.name = '';
-    this.state.folderId = null;
-    this.state.latestFileId = null;
-    this.saveState();
-    LDB.paintBar();
-  },
-
-  // ---------- Programador automático de respaldo ----------
-  scheduleAutoSync() {
-    if (!this.state.connected || !this.state.autoSync || !Number(this.state.intervalMin)) return;
-    if (!navigator.onLine || !this.hasValidToken()) return;
-    clearTimeout(this.debounceTimer);
-    const waitMs = Number(this.state.intervalMin) === 1 ? 45000 : 90000;
-    this.debounceTimer = setTimeout(() => {
-      if (Number(LDB.meta?.dirtySinceBackup || 0) > 0 && this.hasValidToken() && navigator.onLine) {
-        this.syncNow({manual: false});
-      }
-    }, waitMs);
-  },
-
-  init() {
-    this.loadState();
-
-    // Escuchar cada escritura en IndexedDB para programar respaldo automático
-    if (typeof LDB !== 'undefined') {
-      LDB.onDirty = () => this.scheduleAutoSync();
-    }
-
-    // Al volver el internet, intentar respaldo silencioso si hay cambios pendientes
-    window.addEventListener('online', () => {
-      if (this.state.connected && this.state.autoSync && Number(LDB.meta?.dirtySinceBackup || 0) > 0) {
-        setTimeout(() => this.syncNow({manual: false}), 2500);
-      }
+    $('#gdcRescue').onclick = () => run(descargarRespaldo);
+    $('#gdcPull').onclick = () => run(async () => {
+      const folderId = await this.ensureFolder(false);
+      const files = await this.listFolderFiles(folderId, false);
+      const opFiles = files.filter(x => x.name.startsWith('ops_') && x.name.endsWith('.json'));
+      const {extraOps} = await this.restoreSnapshotAndLogs(f, opFiles, false);
+      closeSheet();
+      toast(`Copia de Drive cargada${extraOps ? ` (+${extraOps} cambios aplicados)` : ''}`);
     });
-
-    // Al pasar la app a segundo plano respalda; al volver al frente revisa si otro equipo subió copia nueva
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden' && this.state.connected && this.state.autoSync && this.hasValidToken() && navigator.onLine && Number(LDB.meta?.dirtySinceBackup || 0) > 0) {
-        this.syncNow({manual: false});
-      } else if (document.visibilityState === 'visible' && this.state.connected && this.hasValidToken() && navigator.onLine) {
-        setTimeout(() => this.checkRemoteUpdate({interactive: false}), 1500);
-      }
+    $('#gdcPush').onclick = () => run(async () => {
+      if (!confirm('¿Subir la base actual de este teléfono como el nuevo respaldo maestro en Drive?')) return;
+      LDB.sync.epoch = LDB.genUid('ep');
+      LDB.sync.pendingOps = [];
+      await LDB.saveSyncState();
+      this.remoteNewer = null;
+      await this.syncNow({manual: true, forceFull: true});
+      closeSheet();
     });
-
-    // Intervalo periódico de seguridad
-    this.intervalTimer = setInterval(() => {
-      const mins = Number(this.state.intervalMin || 0);
-      if (!this.state.connected || !this.state.autoSync || !mins || !navigator.onLine) return;
-      if (Number(LDB.meta?.dirtySinceBackup || 0) <= 0 || !this.hasValidToken()) return;
-      const lastMs = this.state.lastSyncAt ? new Date(this.state.lastSyncAt).getTime() : 0;
-      if ((Date.now() - lastMs) >= mins * 60000) {
-        this.syncNow({manual: false});
-      }
-    }, 60000);
   }
 };
 

@@ -255,7 +255,21 @@ async function enter() {
   if (typeof applyModsUI === 'function') applyModsUI();
   if (typeof LIC !== "undefined") await LIC.checkOnBoot();
   if (typeof GDRIVE !== "undefined" && GDRIVE.state.connected && GDRIVE.hasValidToken()) {
-    setTimeout(() => GDRIVE.checkRemoteUpdate({interactive: false}), 2000);
+    setTimeout(() => GDRIVE.checkRemoteUpdate({interactive: false}), 1500);
+  }
+  if (!window._gdnSyncListenersWired) {
+    window._gdnSyncListenersWired = true;
+    const maybePull = () => {
+      if (typeof GDRIVE === 'undefined' || !GDRIVE.state.connected) return;
+      LDB.paintBar();
+      if (!navigator.onLine || !GDRIVE.hasValidToken() || GDRIVE.syncing) return;
+      const nowMs = Date.now();
+      if (nowMs - (GDRIVE._lastVisCheck || 0) < 20000) return;
+      GDRIVE._lastVisCheck = nowMs;
+      GDRIVE.checkRemoteUpdate({interactive: false});
+    };
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') maybePull(); });
+    window.addEventListener('online', () => setTimeout(maybePull, 1200));
   }
   LDB.paintBar();
   render();
