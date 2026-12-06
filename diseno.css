@@ -221,12 +221,15 @@ input,select,textarea{max-width:100%}
 .loan-item-foot{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding-top:.45rem;border-top:1px solid var(--line);flex-wrap:wrap}
 
 /* Stock destacado en la lista de productos (Inventario > Productos y Existencias) */
-.pr-stock{display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:4.6rem;max-width:7.5rem;padding:.38rem .6rem;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);text-align:center;flex:none;line-height:1.1}
-.item .pr-stock b{font-size:1.32rem;font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums;color:inherit}
-.item .pr-stock small{font-size:.74rem;font-weight:700;color:inherit;opacity:.88;margin-top:.1rem}
-.item .pr-stock .pr-pk{font-style:normal;font-size:.66rem;font-weight:600;color:inherit;opacity:.82;margin-top:.15rem;line-height:1.15}
-.pr-stock.ok{background:color-mix(in srgb,var(--ok) 13%,var(--bg));border-color:color-mix(in srgb,var(--ok) 35%,var(--line));color:var(--ok)}
-.pr-stock.low{background:color-mix(in srgb,var(--tag) 88%,var(--card));border-color:var(--tag);color:var(--tag-ink)}
-.pr-stock.out{background:color-mix(in srgb,var(--bad) 14%,var(--bg));border-color:color-mix(in srgb,var(--bad) 40%,var(--line));color:var(--bad)}
-.pr-stock.mut{min-width:4.2rem;padding:.35rem .55rem;color:var(--mut)}
+.pr-stock{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.12rem;min-width:5rem;max-width:7.8rem;padding:.42rem .68rem;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);text-align:center;flex:none;line-height:1.1}
+.item .pr-stock .pr-st-lbl{display:block;font-size:.62rem;font-weight:800;text-transform:uppercase;letter-spacing:.07em;color:inherit;opacity:.75;line-height:1}
+.item .pr-stock .pr-st-val{display:inline-flex;align-items:baseline;justify-content:center;gap:.2rem;max-width:100%}
+.item .pr-stock .pr-st-val b{display:inline;font-size:1.34rem;font-weight:800;line-height:1.05;font-variant-numeric:tabular-nums;color:inherit}
+.item .pr-stock .pr-st-unit{font-size:.72rem;font-weight:700;color:inherit;opacity:.84;line-height:1;white-space:nowrap}
+.item .pr-stock small{font-size:.76rem;font-weight:700;color:inherit;opacity:.9;margin-top:.06rem}
+.item .pr-stock .pr-pk{display:block;font-style:normal;font-size:.65rem;font-weight:600;color:inherit;opacity:.82;margin-top:.08rem;line-height:1.15}
+.pr-stock.ok{background:color-mix(in srgb,var(--ok) 12%,var(--card));border-color:color-mix(in srgb,var(--ok) 34%,var(--line));color:var(--ok)}
+.pr-stock.low{background:color-mix(in srgb,var(--tag) 86%,var(--card));border-color:color-mix(in srgb,var(--tag) 95%,var(--line));color:var(--tag-ink)}
+.pr-stock.out{background:color-mix(in srgb,var(--bad) 12%,var(--card));border-color:color-mix(in srgb,var(--bad) 38%,var(--line));color:var(--bad)}
+.pr-stock.mut{min-width:4.6rem;padding:.38rem .58rem;color:var(--mut)}
 .inv-st-num{font-size:1.08rem;font-weight:800;font-variant-numeric:tabular-nums}

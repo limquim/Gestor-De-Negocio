@@ -437,8 +437,8 @@ async function viewProductos2() {
       const stState = stVal <= 0 ? 'out' : (mnVal > 0 && stVal <= mnVal) ? 'low' : 'ok';
       const pkBr = isTracked ? packBreakdown(stVal, p.units_per_pack, p.pack_name, p.unit) : '';
       const stockPill = isTracked
-        ? `<span class="pr-stock ${stState}" title="Existencia actual"><b>${qty(stVal)}</b><small>${esc(p.unit || 'und')}</small>${pkBr ? `<em class="pr-pk">${esc(pkBr)}</em>` : ''}</span>`
-        : `<span class="pr-stock mut"><small>${p.is_service ? 'Servicio' : 'Sin inv.'}</small></span>`;
+        ? `<span class="pr-stock ${stState}" title="Existencia actual"><span class="pr-st-lbl">Stock</span><span class="pr-st-val"><b>${qty(stVal)}</b><span class="pr-st-unit">${esc(p.unit || 'und')}</span></span>${pkBr ? `<em class="pr-pk">${esc(pkBr)}</em>` : ''}</span>`
+        : `<span class="pr-stock mut"><span class="pr-st-lbl">Tipo</span><small>${p.is_service ? 'Servicio' : 'Sin inv.'}</small></span>`;
       const eb = expiryBadge(p.expiry_date, true);
       const priceLine = (isRaw && pr <= 0)
         ? `Costo: <b>${fmtCur(c, 4)}</b>${S.bimoneda !== false && S.rate && c > 0 ? ' (' + fmt(c * S.rate) + ' Bs)' : ''} | <span class="mut">Insumo / uso en producción</span>`
