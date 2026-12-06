@@ -361,7 +361,7 @@ function drawInvTable() {
     const lbl = {out: 'Agotado', low: 'Bajo mínimo', ok: 'Disponible'}[state];
     const eb = expiryBadge(x.expiry_date, true);
     return `<tr><td>${esc(x.name)}<small>${esc(x.sku)}</small>${eb ? `<small class="${eb.cls}">${esc(eb.text)}</small>` : ''}</td><td>${esc(x.category || '-')}</td>
-      <td class="n">${qty(st)} ${esc(x.unit)}${packBreakdown(st, x.units_per_pack, x.pack_name, x.unit) ? `<small>${esc(packBreakdown(st, x.units_per_pack, x.pack_name, x.unit))}</small>` : ''}<div class="bar"><i class="${state}" style="width:${pct}%"></i></div></td>
+      <td class="n"><b class="inv-st-num ${state === 'out' ? 'outq' : state === 'ok' ? 'in' : ''}">${qty(st)}</b> ${esc(x.unit)}${packBreakdown(st, x.units_per_pack, x.pack_name, x.unit) ? `<small>${esc(packBreakdown(st, x.units_per_pack, x.pack_name, x.unit))}</small>` : ''}<div class="bar"><i class="${state}" style="width:${pct}%"></i></div></td>
       <td class="n">${qty(mn)}</td><td class="n">${fmt(x.avg_cost_usd)}</td><td class="n">${fmt(x.valor_usd)}</td>
       <td class="n">${S.rate ? fmt(x.valor_usd * S.rate) : '-'}</td><td><span class="badge ${state === 'ok' ? 'ok' : state}">${lbl}</span></td>
       <td><button class="lnk" data-kx="${x.product_id}">Kardex</button><button class="lnk" data-adj="${x.product_id}">Ajustar</button></td></tr>`;
@@ -431,17 +431,23 @@ async function viewProductos2() {
       const c = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0), pr = Number(p.sale_price_usd || 0);
       const isRaw = isRawMaterialProd(p);
       const mg = pr > 0 && c > 0 ? Math.round((pr - c) / pr * 100) : null;
-      const pkBr = (!p.is_service && p.track_inventory !== false) ? packBreakdown(stMap[p.id] || 0, p.units_per_pack, p.pack_name, p.unit) : '';
-      const stTxt = p.is_service ? 'Servicio' : p.track_inventory === false ? 'Sin inv.' : `Stock: ${qty(stMap[p.id] || 0)} ${esc(p.unit)}${pkBr ? ' (' + pkBr + ')' : ''}`;
+      const isTracked = !p.is_service && p.track_inventory !== false;
+      const stVal = Number(stMap[p.id] || 0);
+      const mnVal = Number(p.min_stock || 0);
+      const stState = stVal <= 0 ? 'out' : (mnVal > 0 && stVal <= mnVal) ? 'low' : 'ok';
+      const pkBr = isTracked ? packBreakdown(stVal, p.units_per_pack, p.pack_name, p.unit) : '';
+      const stockPill = isTracked
+        ? `<span class="pr-stock ${stState}" title="Existencia actual"><b>${qty(stVal)}</b><small>${esc(p.unit || 'und')}</small>${pkBr ? `<em class="pr-pk">${esc(pkBr)}</em>` : ''}</span>`
+        : `<span class="pr-stock mut"><small>${p.is_service ? 'Servicio' : 'Sin inv.'}</small></span>`;
       const eb = expiryBadge(p.expiry_date, true);
       const priceLine = (isRaw && pr <= 0)
         ? `Costo: <b>${fmtCur(c, 4)}</b>${S.bimoneda !== false && S.rate && c > 0 ? ' (' + fmt(c * S.rate) + ' Bs)' : ''} | <span class="mut">Insumo / uso en producción</span>`
         : `Precio: <b>${fmtCur(pr)}</b>${S.bimoneda !== false && S.rate ? ' (' + fmt(pr * S.rate) + ' Bs)' : ''}${c > 0 ? ' | Costo ' + fmt(c) : ''}${mg !== null ? ` | <span class="${mg < 0 ? 'bad' : 'in'}">${mg}% margen</span>` : ''}`;
       return `<button class="item" data-id="${p.id}">
-      <span class="row0">${D.photos && p.image_url ? `<img class="thumb" src="${esc(p.image_url)}" alt="">` : ''}<span><b>${esc(p.name)}</b>
-      <small>${esc(p.sku || 'Sin código')} | ${esc(p.product_categories?.name || 'Sin categoría')} | ${stTxt}${eb ? ` | <span class="${eb.cls}">${esc(eb.text)}</span>` : ''}</small>
+      <span class="row0" style="flex:1;min-width:0">${D.photos && p.image_url ? `<img class="thumb" src="${esc(p.image_url)}" alt="">` : ''}<span style="min-width:0"><b>${esc(p.name)}</b>
+      <small>${esc(p.sku || 'Sin código')} | ${esc(p.product_categories?.name || 'Sin categoría')}${eb ? ` | <span class="${eb.cls}">${esc(eb.text)}</span>` : ''}</small>
       <small>${priceLine}</small></span></span>
-      <span class="mut">&rsaquo;</span></button>`;
+      ${stockPill}</button>`;
     }).join('') || '<p class="mut">No hay productos. Pulsa + para crear el primero.</p>';
   };
   draw();
