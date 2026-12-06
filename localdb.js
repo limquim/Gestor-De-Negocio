@@ -1322,6 +1322,17 @@ const LDB = {
       .filter(p => p.status !== 'anulada' && p.purchase_date >= from && p.purchase_date <= to)
       .reduce((a, p) => a + Number(p.total_usd || 0), 0);
 
+    const payRuns = (this.mem.payroll_runs || [])
+      .filter(r => r.status !== 'anulada' && r.pay_date >= from && r.pay_date <= to);
+    const payAdvs = (this.mem.employee_advances || [])
+      .filter(a => a.advance_date >= from && a.advance_date <= to);
+    const sueldos = payRuns.reduce((a, r) => a + Number(r.net_usd || 0), 0)
+      + payAdvs.reduce((a, x) => a + Number(x.amount_usd || 0), 0);
+
+    const costo_produccion = (this.mem.production_orders || [])
+      .filter(o => o.status === 'completada' && String(o.produced_at || o.created_at || '').slice(0, 10) >= from && String(o.produced_at || o.created_at || '').slice(0, 10) <= to)
+      .reduce((a, o) => a + Number(o.total_cost_usd || 0), 0);
+
     const por_cobrar = this.computeView('ventas_resumen')
       .filter(v => v.status === 'pendiente')
       .reduce((a, v) => a + Math.max(0, Number(v.total_usd || 0) - Number(v.paid_usd || 0)), 0);
@@ -1333,7 +1344,9 @@ const LDB = {
     return {
       ingresos: this.r2(ingresos),
       costo_ventas: this.r2(costo_ventas),
+      costo_produccion: this.r2(costo_produccion),
       gastos: this.r2(gastos),
+      sueldos: this.r2(sueldos),
       iva: this.r2(iva),
       compras: this.r2(compras),
       num_ventas: sales.length,

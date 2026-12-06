@@ -67,7 +67,7 @@ async function viewInicio() {
     loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([])
   ]);
   const stock = stockRaw.filter(x => !untrSet.has(Number(x.product_id)));
-  const U = (n) => fmtCur(n), ut = (r) => r.ingresos - r.costo_ventas - r.gastos;
+  const U = (n) => fmtCur(n), ut = (r) => r.ingresos - r.costo_ventas - r.gastos - Number(r.sueldos || 0);
   const dl = (a, b) => b ? (a - b) / Math.abs(b) * 100 : null, dtxt = (a, b, l) => { const v = dl(a, b); return v === null ? '' : `${v >= 0 ? '+' : ''}${fmt(v, 0)}% ${l}`; };
   const cajaUsdReal = accs.filter(x => x.currency === 'USD').reduce((a, x) => a + Number(x.balance || 0), 0);
   const cajaVesReal = accs.filter(x => x.currency !== 'USD').reduce((a, x) => a + Number(x.balance || 0), 0);
@@ -155,7 +155,7 @@ async function viewInicio() {
   <div class="hero"><span>Ganancia neta del mes</span><b class="${U1 < 0 ? 'neg2' : ''}">${U(U1)}</b>
     ${S.bimoneda !== false ? `<small>${mesBs.ok ? `Bs históricos: <b>${fmt(mesBs.netaBs)} Bs</b>` : (S.rate ? fmt(U1 * S.rate) + ' Bs hoy' : '')}${mesBs.ok && S.rate ? ` · Equiv. hoy: ${fmt(U1 * S.rate)} Bs` : ''}</small>` : ''}
     <small>${dtxt(U1, ut(ant), 'vs el mismo período del mes pasado') || 'después de costos y gastos'}</small>
-    <div class="hero3"><div><span>Ventas</span><b>${U(mes.ingresos)}</b><small>${dtxt(mes.ingresos, ant.ingresos, 'vs mes pasado')}</small></div><div><span>Gastos</span><b>${U(mes.gastos)}</b></div><div><span>Margen neto</span><b>${fmt(mg, 0)}%</b></div></div></div>
+    <div class="hero3"><div><span>Ventas</span><b>${U(mes.ingresos)}</b><small>${dtxt(mes.ingresos, ant.ingresos, 'vs mes pasado')}</small></div><div><span>${Number(mes.sueldos || 0) > 0 ? 'Gastos y nómina' : 'Gastos'}</span><b>${U(Number(mes.gastos || 0) + Number(mes.sueldos || 0))}</b></div><div><span>Margen neto</span><b>${fmt(mg, 0)}%</b></div></div></div>
   ${goalCard}
   <div class="tiles">
     <button class="tile main" data-go="ventas">${ico('<path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/>')}<span>Vender</span><small>Nueva venta</small></button>

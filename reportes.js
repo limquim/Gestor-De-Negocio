@@ -54,11 +54,13 @@ function rpRange() {
 // Calcula resultados en bolívares HISTÓRICOS (a la tasa exacta de cada operación, nunca se infla al subir la tasa)
 async function calcHistoricalBs(from, to) {
   try {
-    const [sales, rets, exps, eTypes] = await Promise.all([
+    const [sales, rets, exps, eTypes, payRuns, payAdvs] = await Promise.all([
       q(db.from('sales').select('id,subtotal_usd,discount_usd,exchange_rate,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
       q(db.from('sale_returns').select('id,sale_id,status').gte('return_date', from).lte('return_date', to).eq('status', 'activa')),
       q(db.from('expenses').select('expense_type_id,currency,amount,amount_usd,exchange_rate,status').gte('expense_date', from).lte('expense_date', to).neq('status', 'anulado')),
-      q(db.from('expense_types').select('id,in_sales_cost'))
+      q(db.from('expense_types').select('id,in_sales_cost')),
+      db.from('payroll_runs').select('net_usd,exchange_rate,status').gte('pay_date', from).lte('pay_date', to).neq('status', 'anulada').then(r => r.error ? [] : (r.data || [])),
+      db.from('employee_advances').select('amount_usd').gte('advance_date', from).lte('advance_date', to).then(r => r.error ? [] : (r.data || []))
     ]);
 
     const saleRate = new Map();
@@ -107,11 +109,15 @@ async function calcHistoricalBs(from, to) {
       else gastosBs += Number(e.amount_usd ?? e.amount ?? 0) * Number(e.exchange_rate || S.rate || 0);
     });
 
+    let sueldosBs = 0;
+    (payRuns || []).forEach(p => { sueldosBs += Number(p.net_usd || 0) * Number(p.exchange_rate || S.rate || 0); });
+    (payAdvs || []).forEach(a => { sueldosBs += Number(a.amount_usd || 0) * Number(S.rate || 0); });
+
     const brutaBs = ingresosBs - costoBs;
-    const netaBs = brutaBs - gastosBs;
-    return {ok: true, ingresosBs, costoBs, brutaBs, gastosBs, netaBs};
+    const netaBs = brutaBs - gastosBs - sueldosBs;
+    return {ok: true, ingresosBs, costoBs, brutaBs, gastosBs, sueldosBs, netaBs};
   } catch (e) {
-    return {ok: false, ingresosBs: 0, costoBs: 0, brutaBs: 0, gastosBs: 0, netaBs: 0};
+    return {ok: false, ingresosBs: 0, costoBs: 0, brutaBs: 0, gastosBs: 0, sueldosBs: 0, netaBs: 0};
   }
 }
 
@@ -196,7 +202,8 @@ async function viewReportes() {
   const byMethod = Object.values(byMethodMap).sort((a, b) => b.usd - a.usd);
   const maxMet = Math.max(0, ...byMethod.map(x => x.usd));
 
-  const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
+  const sueldos = Number(r.sueldos || 0), showSueldos = sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
+  const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos - sueldos, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
   const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
   const cajaVesReal = accs.filter(a => a.currency !== 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
   const cajaVesInUsd = S.rate ? cajaVesReal / S.rate : 0;
@@ -239,6 +246,7 @@ async function viewReportes() {
     ${LB('Costo de lo vendido', '-' + U(r.costo_ventas), -histBs.costoBs)}
     ${LB('Utilidad bruta', U(bruta) + ' (' + fmt(mb, 0) + '%)', histBs.brutaBs, sg(bruta))}
     ${LB('Gastos operativos', '-' + U(r.gastos), -histBs.gastosBs)}
+    ${showSueldos ? LB('Sueldos / Nómina', '-' + U(sueldos), -histBs.sueldosBs) : ''}
     ${LB('Utilidad neta', U(neta), histBs.netaBs, 'tot ' + sg(neta))}
     <p class="mut" style="margin-bottom:0">${r.num_ventas} ventas | Ticket promedio ${U(r.num_ventas ? r.ingresos / r.num_ventas : 0)}<br>
       IVA cobrado (no es ganancia): ${U(r.iva)} | Compras del período: ${U(r.compras)}
@@ -295,6 +303,7 @@ async function viewReportes() {
       `• Costo vendido: -${U(r.costo_ventas)}`,
       `• Utilidad bruta: ${U(bruta)} (${fmt(mb, 0)}%)`,
       `• Gastos: -${U(r.gastos)}`,
+      showSueldos ? `• Sueldos / Nómina: -${U(sueldos)}` : '',
       `*• Utilidad neta: ${U(neta)}*${histBs.ok ? ` (${fmt(histBs.netaBs)} Bs hist.)` : ''}`,
       '',
       '*POSICIÓN HOY*',
@@ -323,6 +332,7 @@ async function viewReportes() {
       ['Costo de lo vendido', Number(r.costo_ventas || 0)],
       ['Utilidad bruta', Number(bruta || 0)],
       ['Gastos operativos', Number(r.gastos || 0)],
+      ...(showSueldos ? [['Sueldos / Nómina', Number(sueldos || 0)]] : []),
       ['Utilidad neta', Number(neta || 0)],
       ['IVA cobrado', Number(r.iva || 0)],
       ['Compras del período', Number(r.compras || 0)],
@@ -381,6 +391,301 @@ async function viewReportes() {
     downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `rentabilidad_productos_${from}_${to}.csv`);
   };
   if ($('#rpGo')) $('#rpGo').onclick = () => { RP.from = $('#rpF').value; RP.to = $('#rpT').value; render(); };
+}
+
+
+// ---------- Evolución mensual (Ventas - Costo - Gastos - Sueldos = Utilidad con gráficas individuales) ----------
+const EV = {months: 6};
+const MES_CORTO = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+
+async function viewEvolucionMensual() {
+  const nMonths = [3, 6, 12].includes(Number(EV.months)) ? Number(EV.months) : 6;
+  const hoy = caracasDate();
+  const baseDate = new Date(hoy + 'T12:00:00');
+  const cy = baseDate.getFullYear(), cm = baseDate.getMonth();
+
+  // Generar los últimos N meses calendario hasta el mes actual
+  const periods = [];
+  for (let i = nMonths - 1; i >= 0; i--) {
+    const d0 = new Date(cy, cm - i, 1);
+    const d1 = i === 0 ? baseDate : new Date(cy, cm - i + 1, 0);
+    const yr = d0.getFullYear(), mo = d0.getMonth();
+    periods.push({
+      ym: `${yr}-${String(mo + 1).padStart(2, '0')}`,
+      short: MES_CORTO[mo],
+      full: `${MES_CORTO[mo]} ${yr}`,
+      from: dstr(d0),
+      to: dstr(d1)
+    });
+  }
+
+  const [reps, set] = await Promise.all([
+    Promise.all(periods.map(p => q(db.rpc('reporte_resumen', {p_from: p.from, p_to: p.to})))),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
+  ]);
+
+  const rows = periods.map((p, idx) => {
+    const r = reps[idx] || {};
+    const ventas = Number(r.ingresos || 0);
+    const costo = Number(r.costo_ventas || 0);
+    const gastos = Number(r.gastos || 0);
+    const sueldos = Number(r.sueldos || 0);
+    const utilidad = Math.round((ventas - costo - gastos - sueldos) * 100) / 100;
+    const margen = ventas > 0 ? (utilidad / ventas * 100) : 0;
+    return {
+      ...p,
+      ventas,
+      costo,
+      gastos,
+      sueldos,
+      utilidad,
+      margen,
+      num_ventas: Number(r.num_ventas || 0)
+    };
+  });
+
+  const sumOf = (k) => Math.round(rows.reduce((a, x) => a + Number(x[k] || 0), 0) * 100) / 100;
+  const tot = {
+    ventas: sumOf('ventas'),
+    costo: sumOf('costo'),
+    gastos: sumOf('gastos'),
+    sueldos: sumOf('sueldos'),
+    utilidad: sumOf('utilidad')
+  };
+  const avgOf = (k) => rows.length ? (tot[k] / rows.length) : 0;
+  const totMargin = tot.ventas > 0 ? (tot.utilidad / tot.ventas * 100) : 0;
+  const showSueldos = tot.sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
+  const hasProdMod = typeof hasMod === 'function' && hasMod('production');
+  const costTitle = hasProdMod ? 'Costo de fabricación / ventas' : 'Costo de lo vendido';
+  const costSub = hasProdMod
+    ? 'Costo real de las unidades vendidas según tus fórmulas y compras'
+    : 'Costo real de la mercancía vendida en cada mes';
+
+  const U = (n) => fmtCur(n);
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+  const pctTrend = (cur, prev) => {
+    if (!prev || Math.abs(prev) < 0.01) return null;
+    return Math.round(((cur - prev) / Math.abs(prev)) * 100);
+  };
+  const curRow = rows[rows.length - 1] || {};
+  const prevRow = rows.length >= 2 ? rows[rows.length - 2] : null;
+
+  const renderEvoCard = ({key, title, sub, tone, signed = false, lowerBetter = false}) => {
+    const vals = rows.map(r => Number(r[key] || 0));
+    const totalVal = tot[key];
+    const avgVal = avgOf(key);
+    const curVal = Number(curRow[key] || 0);
+    const prevVal = prevRow ? Number(prevRow[key] || 0) : null;
+    const tr = prevVal !== null ? pctTrend(curVal, prevVal) : null;
+    const pctSales = (!signed && key !== 'ventas' && tot.ventas > 0) ? Math.round((totalVal / tot.ventas) * 100) : null;
+
+    let badgeHtml = '';
+    if (signed) {
+      badgeHtml = `<span class="badge ${totalVal >= 0 ? 'ok' : 'out'}">Margen ${fmt(totMargin, 0)}%</span>`;
+    } else if (pctSales !== null) {
+      badgeHtml = `<span class="badge">${pctSales}% de ventas</span>`;
+    } else if (tr !== null) {
+      const good = lowerBetter ? tr <= 0 : tr >= 0;
+      badgeHtml = `<span class="badge ${good ? 'ok' : 'low'}">${tr > 0 ? '+' : ''}${tr}% vs ${esc(prevRow.short)}</span>`;
+    }
+
+    const hasNeg = signed && vals.some(v => v < -0.005);
+    const maxAbs = Math.max(0.01, ...vals.map(v => Math.abs(v)));
+    const allZero = vals.every(v => Math.abs(v) < 0.005);
+
+    let chartHtml = '';
+    if (allZero) {
+      chartHtml = `<p class="mut" style="margin:.35rem 0 0;font-size:.84rem">Sin movimientos registrados en estos ${nMonths} meses.</p>`;
+    } else if (hasNeg) {
+      // Gráfica con línea central de cero: verde hacia arriba (ganancia), rojo hacia abajo (pérdida)
+      chartHtml = `<div class="evo-chart split" data-evc="${key}">
+        ${rows.map((r, i) => {
+          const v = Number(r[key] || 0);
+          const h = Math.abs(v) < 0.005 ? 0 : Math.max(8, Math.round((Math.abs(v) / maxAbs) * 100));
+          const isCur = i === rows.length - 1;
+          return `<button type="button" class="evo-col ${isCur ? 'sel' : ''}" data-evi="${i}" title="${esc(r.full)}: ${U(v)}">
+            <span class="evo-half top">${v > 0 ? `<i class="pos" style="height:${h}%"></i>` : ''}</span>
+            <span class="evo-zero"></span>
+            <span class="evo-half bot">${v < 0 ? `<i class="neg" style="height:${h}%"></i>` : ''}</span>
+            <small>${esc(r.short)}</small>
+          </button>`;
+        }).join('')}
+      </div>`;
+    } else {
+      chartHtml = `<div class="evo-chart" data-evc="${key}">
+        ${rows.map((r, i) => {
+          const v = Number(r[key] || 0);
+          const h = v <= 0.005 ? 3 : Math.max(8, Math.round((v / maxAbs) * 100));
+          const isCur = i === rows.length - 1;
+          return `<button type="button" class="evo-col ${isCur ? 'sel' : ''}" data-evi="${i}" title="${esc(r.full)}: ${U(v)}">
+            <span class="evo-track"><i class="${tone} ${v <= 0.005 ? 'zero' : ''}" style="height:${h}%"></i></span>
+            <small>${esc(r.short)}</small>
+          </button>`;
+        }).join('')}
+      </div>`;
+    }
+
+    const defInfo = allZero
+      ? ''
+      : `<div class="evo-foot" data-evinfo="${key}"><span><b>${esc(curRow.full)}</b>: <b>${U(curVal)}</b>${showBs ? ` · ${fmtSec(curVal * S.rate)}` : ''}</span><span class="mut">Prom: ${U(avgVal)}/mes</span></div>`;
+
+    return `<div class="card evo-card evo-${tone}">
+      <div class="title-row" style="gap:.5rem;align-items:flex-start">
+        <div style="flex:1;min-width:0">
+          <div class="evo-kicker">${esc(title)}</div>
+          <div class="evo-big ${signed ? (totalVal >= 0 ? 'pos' : 'neg') : ''}">${U(totalVal)}</div>
+        </div>
+        ${badgeHtml}
+      </div>
+      <small class="mut" style="display:block;margin:.1rem 0 .45rem">${esc(sub)}</small>
+      ${chartHtml}
+      ${defInfo}
+    </div>`;
+  };
+
+  const eqItems = [
+    {lbl: 'Ventas', val: U(tot.ventas), cls: ''},
+    {lbl: '− Costo', val: U(tot.costo), cls: 'mut'},
+    {lbl: '− Gastos', val: U(tot.gastos), cls: 'mut'},
+    ...(showSueldos ? [{lbl: '− Sueldos', val: U(tot.sueldos), cls: 'mut'}] : []),
+    {lbl: '= Utilidad', val: U(tot.utilidad), cls: tot.utilidad >= 0 ? 'pos' : 'neg', bold: true}
+  ];
+
+  $('#view').innerHTML = `
+    <div class="chips sub" id="evRange">
+      ${[3, 6, 12].map(n => `<button type="button" data-m="${n}" class="${n === nMonths ? 'on' : ''}">Últimos ${n} meses</button>`).join('')}
+    </div>
+
+    <div class="card stack" style="padding:.85rem 1rem">
+      <div class="title-row">
+        <span class="mut">Evolución: <b>${esc(rows[0].full)}</b> a <b>${esc(curRow.full)}</b></span>
+        <button type="button" class="lnk" id="evWa" style="padding:0">WhatsApp</button>
+      </div>
+      <div class="evo-eq">
+        ${eqItems.map(x => `<div class="evo-eq-item ${x.bold ? 'res' : ''}"><span>${esc(x.lbl)}</span><b class="${x.cls}">${x.val}</b></div>`).join('')}
+      </div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="evXlsx" style="min-height:40px;font-size:.88rem">Exportar Excel (.xlsx)</button>
+      </div>
+    </div>
+
+    ${renderEvoCard({key: 'ventas', title: 'Ventas (sin IVA)', sub: 'Ingresos netos por ventas de cada mes (toca una barra para ver el detalle)', tone: 'sales'})}
+    ${renderEvoCard({key: 'costo', title: costTitle, sub: costSub, tone: 'cost', lowerBetter: true})}
+    ${renderEvoCard({key: 'gastos', title: 'Gastos operativos', sub: 'Alquiler, servicios, transporte, insumos de oficina y demás gastos', tone: 'exp', lowerBetter: true})}
+    ${showSueldos ? renderEvoCard({key: 'sueldos', title: 'Sueldos / Nómina', sub: 'Pagos de nómina y adelantos entregados al personal en cada mes', tone: 'pay', lowerBetter: true}) : ''}
+    ${renderEvoCard({key: 'utilidad', title: 'Utilidad neta', sub: `Resultado final: Ventas − Costo − Gastos${showSueldos ? ' − Sueldos' : ''}`, tone: 'profit', signed: true})}
+
+    <div class="card">
+      <h2>Comparativo mes a mes</h2>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Mes</th>
+              <th class="n">Ventas</th>
+              <th class="n">Costo</th>
+              <th class="n">Gastos</th>
+              ${showSueldos ? '<th class="n">Sueldos</th>' : ''}
+              <th class="n">Utilidad</th>
+              <th class="n">Margen</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => `<tr>
+              <td><b>${esc(r.full)}</b></td>
+              <td class="n">${U(r.ventas)}</td>
+              <td class="n">${U(r.costo)}</td>
+              <td class="n">${U(r.gastos)}</td>
+              ${showSueldos ? `<td class="n">${U(r.sueldos)}</td>` : ''}
+              <td class="n"><b class="${r.utilidad >= 0 ? 'pos' : 'neg'}">${U(r.utilidad)}</b></td>
+              <td class="n">${r.ventas > 0 ? fmt(r.margen, 0) + '%' : '—'}</td>
+            </tr>`).join('')}
+            <tr style="font-weight:800;border-top:2px solid var(--line)">
+              <td>Total (${nMonths}m)</td>
+              <td class="n">${U(tot.ventas)}</td>
+              <td class="n">${U(tot.costo)}</td>
+              <td class="n">${U(tot.gastos)}</td>
+              ${showSueldos ? `<td class="n">${U(tot.sueldos)}</td>` : ''}
+              <td class="n"><span class="${tot.utilidad >= 0 ? 'pos' : 'neg'}">${U(tot.utilidad)}</span></td>
+              <td class="n">${tot.ventas > 0 ? fmt(totMargin, 0) + '%' : '—'}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  $('#evRange').onclick = (e) => {
+    const b = e.target.closest('[data-m]'); if (!b) return;
+    EV.months = Number(b.dataset.m) || 6;
+    render();
+  };
+
+  // Interacción en cada gráfica individual al tocar una barra
+  document.querySelectorAll('.evo-chart[data-evc]').forEach(chartEl => {
+    chartEl.onclick = (e) => {
+      const col = e.target.closest('.evo-col[data-evi]'); if (!col) return;
+      const key = chartEl.dataset.evc;
+      const idx = +col.dataset.evi;
+      const r = rows[idx]; if (!r) return;
+      chartEl.querySelectorAll('.evo-col').forEach(x => x.classList.toggle('sel', x === col));
+      const v = Number(r[key] || 0);
+      const infoEl = document.querySelector(`[data-evinfo="${key}"]`);
+      if (infoEl) {
+        const extra = key === 'utilidad' && r.ventas > 0
+          ? `Margen: ${fmt(r.margen, 0)}%`
+          : (key !== 'ventas' && r.ventas > 0 ? `${Math.round((v / r.ventas) * 100)}% de ventas` : `${r.num_ventas} ventas`);
+        infoEl.innerHTML = `<span><b>${esc(r.full)}</b>: <b class="${key === 'utilidad' ? (v >= 0 ? 'pos' : 'neg') : ''}">${U(v)}</b>${showBs ? ` · ${fmtSec(v * S.rate)}` : ''}</span><span class="mut">${extra}</span>`;
+      }
+    };
+  });
+
+  $('#evWa').onclick = () => {
+    const lines = [
+      `*EVOLUCIÓN MENSUAL (${nMonths} MESES) — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+      `${rows[0].full} a ${curRow.full}`,
+      '',
+      `• Ventas: ${U(tot.ventas)} (prom. ${U(avgOf('ventas'))}/mes)`,
+      `• ${costTitle}: -${U(tot.costo)}`,
+      `• Gastos operativos: -${U(tot.gastos)}`,
+      showSueldos ? `• Sueldos / Nómina: -${U(tot.sueldos)}` : '',
+      `*• Utilidad neta: ${U(tot.utilidad)}* (${fmt(totMargin, 0)}% margen)`,
+      '',
+      '*Detalle por mes:*',
+      ...rows.map(r => `• ${r.full}: Ventas ${U(r.ventas)} | Utilidad ${U(r.utilidad)}${r.ventas > 0 ? ` (${fmt(r.margen, 0)}%)` : ''}`)
+    ];
+    window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.filter(Boolean).join('\n'))}`, '_blank');
+  };
+
+  $('#evXlsx').onclick = () => run(async () => {
+    const cc = curCode();
+    const headers = ['Mes', `Ventas (${cc})`, `${costTitle} (${cc})`, `Gastos (${cc})`, ...(showSueldos ? [`Sueldos (${cc})`] : []), `Utilidad neta (${cc})`, 'Margen %', 'Nro. ventas'];
+    const dataRows = rows.map(r => [
+      r.full, r.ventas, r.costo, r.gastos,
+      ...(showSueldos ? [r.sueldos] : []),
+      r.utilidad,
+      r.ventas > 0 ? Math.round(r.margen * 10) / 10 : 0,
+      r.num_ventas
+    ]);
+    const totRow = [
+      `TOTAL (${nMonths} meses)`, tot.ventas, tot.costo, tot.gastos,
+      ...(showSueldos ? [tot.sueldos] : []),
+      tot.utilidad,
+      tot.ventas > 0 ? Math.round(totMargin * 10) / 10 : 0,
+      rows.reduce((a, r) => a + r.num_ventas, 0)
+    ];
+    const avgRow = [
+      'PROMEDIO MENSUAL',
+      Math.round(avgOf('ventas') * 100) / 100,
+      Math.round(avgOf('costo') * 100) / 100,
+      Math.round(avgOf('gastos') * 100) / 100,
+      ...(showSueldos ? [Math.round(avgOf('sueldos') * 100) / 100] : []),
+      Math.round(avgOf('utilidad') * 100) / 100,
+      '', ''
+    ];
+    await exportExcelSheets(`evolucion_mensual_${nMonths}m_${hoy}.xlsx`, [
+      {name: 'Evolucion Mensual', rows: [['EVOLUCIÓN MENSUAL DEL NEGOCIO', set?.business_name || 'Mi negocio'], ['Período', `${rows[0].full} a ${curRow.full}`], [], headers, ...dataRows, [], totRow, avgRow]}
+    ]);
+  });
 }
 
 // Tarjeta "Requiere atención" para la pantalla de inicio

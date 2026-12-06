@@ -140,7 +140,7 @@ views.finanzas = page('Finanzas', async () => {
   }
   await withSubs('fin', subs, fns)();
 });
-views.contabilidad = page('Reportes', viewReportes);
+views.contabilidad = page('Reportes', withSubs('rep', {resumen: 'Resumen', evolucion: 'Evolución mensual'}, {resumen: viewReportes, evolucion: viewEvolucionMensual}));
 views.directorios = viewDirectorios;
 views.configuracion = viewConfiguracion;
 
