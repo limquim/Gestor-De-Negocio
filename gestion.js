@@ -501,10 +501,16 @@ async function viewRespaldo() {
           <button type="button" class="btn" id="gdSyncBtn">Sincronizar ahora</button>
           <button type="button" class="btn ghost" id="gdFullBtn">Subir respaldo 100% Full</button>
         </div>
-        <div class="row" style="margin-top:0">
-          <button type="button" class="btn ghost" id="gdRestBtn">Ver historial / Restaurar (7 días)</button>
-          <button type="button" class="lnk bad" id="gdDiscBtn" style="padding:0">Desvincular</button>
-        </div>
+        <details class="pf-adv" style="margin-top:.15rem">
+          <summary>Opciones avanzadas / Recuperación de emergencia</summary>
+          <div class="stack" style="margin-top:.55rem;gap:.55rem">
+            <small class="mut" style="display:block;line-height:1.38">Para traer cambios del otro teléfono usa siempre <b>Sincronizar ahora</b>. Usa <b>Restaurar</b> únicamente si cambiaste de teléfono o necesitas volver a una copia anterior.</small>
+            <div class="row" style="margin:0">
+              <button type="button" class="btn ghost" id="gdRestBtn">Ver historial / Restaurar (7 días)</button>
+              <button type="button" class="lnk bad" id="gdDiscBtn" style="padding:0">Desvincular cuenta</button>
+            </div>
+          </div>
+        </details>
       ` : hasCid ? `
         <div class="row">
           <button type="button" class="btn" id="gdConnBtn">Conectar con Google Drive</button>
@@ -571,7 +577,9 @@ async function viewRespaldo() {
   $('#bkFile').onchange = (e) => {
     const file = e.target.files[0]; if (!file) return;
     run(async () => {
-      if (!confirm('¿Restaurar este respaldo 100% Full? Se reemplazarán los datos actuales de este teléfono con los del archivo.')) { e.target.value = ''; return; }
+      const pendLocal = (LDB.sync?.pendingOps?.length || 0);
+      const warnPend = pendLocal > 0 ? `\n\n⚠️ Tienes ${pendLocal} ${pendLocal === 1 ? 'cambio local sin subir' : 'cambios locales sin subir'} a Drive que se perderán si continúas.` : '';
+      if (!confirm('¿Restaurar este respaldo 100% Full? Se reemplazarán los datos actuales de este teléfono con los del archivo.' + warnPend)) { e.target.value = ''; return; }
       const data = JSON.parse(await file.text());
       await LDB.importFullJson(data);
       toast('Respaldo 100% Full restaurado correctamente');

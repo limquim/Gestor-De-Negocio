@@ -520,34 +520,44 @@ const GDRIVE = {
     }
   },
 
-  // Restaura un respaldo maestro completo y aplica encima cualquier paquete ops_*.json posterior
-  async restoreSnapshotAndLogs(snapFile, allOpFiles = [], fromOnboarding = false) {
+  // Restaura un respaldo maestro completo y aplica encima cualquier paquete ops_*.json posterior (salvo retroceso a copia fechada)
+  async restoreSnapshotAndLogs(snapFile, allOpFiles = [], fromOnboarding = false, opts = {}) {
+    const isRollback = !!opts.isRollback;
     const data = await this.downloadJsonFile(snapFile.id, false);
     await LDB.importFullJson(data, {newEpoch: false});
 
-    // Aplicar paquetes ops_*.json del mismo epoch creados después del snapshot
     const snapTs = new Date(data.fecha || snapFile.modifiedTime || 0).getTime();
     const myEpoch = LDB.sync.epoch;
     let extraOps = 0;
     const processed = new Set(this.state.processedFileIds || []);
-    for (const f of (allOpFiles || [])) {
-      const fEpoch = f.appProperties?.epoch || '';
-      if (fEpoch && myEpoch && fEpoch !== myEpoch) continue;
-      const fTs = new Date(f.createdTime || f.modifiedTime || 0).getTime();
-      if (snapTs > 0 && fTs > 0 && fTs + 60000 < snapTs) {
-        processed.add(f.id);
-        continue;
+
+    if (isRollback) {
+      // Si el usuario eligió retroceder a una copia fechada anterior, marcar los paquetes existentes como ya procesados
+      // para que la siguiente sincronización no deshaga el retroceso automáticamente.
+      for (const f of (allOpFiles || [])) {
+        if (f?.id) processed.add(f.id);
       }
-      try {
-        const batch = await this.downloadJsonFile(f.id, false);
-        if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
-          if (!batch.epoch || !myEpoch || batch.epoch === myEpoch) {
-            const res = await LDB.applyRemoteBatch(batch.ops);
-            extraOps += res.applied;
-          }
+    } else {
+      // Aplicar paquetes ops_*.json del mismo epoch creados después del snapshot
+      for (const f of (allOpFiles || [])) {
+        const fEpoch = f.appProperties?.epoch || '';
+        if (fEpoch && myEpoch && fEpoch !== myEpoch) continue;
+        const fTs = new Date(f.createdTime || f.modifiedTime || 0).getTime();
+        if (snapTs > 0 && fTs > 0 && fTs + 60000 < snapTs) {
+          processed.add(f.id);
+          continue;
         }
-        processed.add(f.id);
-      } catch (e) {}
+        try {
+          const batch = await this.downloadJsonFile(f.id, false);
+          if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
+            if (!batch.epoch || !myEpoch || batch.epoch === myEpoch) {
+              const res = await LDB.applyRemoteBatch(batch.ops);
+              extraOps += res.applied;
+            }
+          }
+          processed.add(f.id);
+        } catch (e) {}
+      }
     }
 
     this.state.connected = true;
@@ -590,30 +600,91 @@ const GDRIVE = {
       return Math.max(1, Math.round(n / 1024)) + ' KB';
     };
 
+    // Calcular paquetes de cambios posteriores que se aplicarán encima de respaldo_actual.json y su fecha real más reciente
+    const mainSnap = snaps.find(f => f.name === 'respaldo_actual.json') || null;
+    const mainEpoch = mainSnap?.appProperties?.epoch || '';
+    const mainTs = new Date(mainSnap?.appProperties?.fecha || mainSnap?.modifiedTime || 0).getTime();
+    const newerOps = mainSnap ? opFiles.filter(f => {
+      const fe = f.appProperties?.epoch || '';
+      if (fe && mainEpoch && fe !== mainEpoch) return false;
+      const ft = new Date(f.createdTime || f.modifiedTime || 0).getTime();
+      return !(mainTs > 0 && ft > 0 && ft + 60000 < mainTs);
+    }) : [];
+    const newerOpsCount = newerOps.reduce((a, f) => a + Math.max(1, Number(f.appProperties?.count || 0)), 0);
+    let latestDriveIso = mainSnap?.modifiedTime || '';
+    newerOps.forEach(f => {
+      const iso = f.createdTime || f.modifiedTime || '';
+      if (iso && (!latestDriveIso || iso > latestDriveIso)) latestDriveIso = iso;
+    });
+
+    const pendOps = !fromOnboarding ? LDB.getPendingOps().length : 0;
+    const pendGuardHtml = pendOps > 0 ? `
+      <div class="card stack" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--bad);gap:.5rem">
+        <b class="bad">¡Atención! Tienes ${pendOps} ${pendOps === 1 ? 'cambio local sin subir' : 'cambios locales sin subir'}</b>
+        <small class="mut" style="display:block;line-height:1.38">Si restauras una copia ahora, esos ${pendOps} ${pendOps === 1 ? 'movimiento' : 'movimientos'} de este teléfono se perderán. Sube tus cambios primero para conservarlos.</small>
+        <button type="button" class="btn" id="gdSyncBeforeRest" data-nodelay="1" style="min-height:40px;font-size:.88rem">Subir mis cambios primero (Sincronizar)</button>
+      </div>` : '';
+
     openSheet('Restaurar desde Google Drive', `
       <div class="stack">
-        <p class="mut" style="margin:0">Elige la copia que quieres cargar en este teléfono. Al elegir <b>Respaldo más reciente</b> se restauran productos, fotos, cuentas, PIN, permisos y se aplican automáticamente los <b>${opFiles.length}</b> paquetes de cambios recientes.</p>
+        ${pendGuardHtml}
+        <p class="mut" style="margin:0">Elige la copia que quieres cargar en este teléfono. La primera opción restaura el respaldo Full <b>más todos los cambios recientes guardados en Drive</b>; las copias fechadas retroceden a ese día exacto.</p>
         <div class="list" id="gdPickList">
-          ${snaps.map((f, i) => `
+          ${snaps.map((f, i) => {
+            const isMain = f.name === 'respaldo_actual.json';
+            const title = isMain
+              ? (newerOps.length ? 'Respaldo más reciente (Full + cambios)' : 'Respaldo más reciente (Full)')
+              : esc(f.name.replace('respaldo_', 'Copia del ').replace('.json', ''));
+            const sub = isMain
+              ? (newerOps.length
+                ? `Al día hasta ${latestDriveIso ? fdate(latestDriveIso) : 'hoy'} · Base Full (${f.modifiedTime ? fdate(f.modifiedTime) : ''}) + ${newerOps.length} ${newerOps.length === 1 ? 'paquete' : 'paquetes'} (~${newerOpsCount} mov.)`
+                : `${f.modifiedTime ? fdate(f.modifiedTime) : ''} · ${fmtSize(f.size)}`)
+              : `${f.modifiedTime ? fdate(f.modifiedTime) : ''} · ${fmtSize(f.size)} · Solo hasta esa hora`;
+            return `
             <button type="button" class="item" data-gdsnap="${i}">
               <span>
-                <b>${f.name === 'respaldo_actual.json' ? 'Respaldo más reciente (Full)' : esc(f.name.replace('respaldo_', 'Copia del ').replace('.json', ''))}</b>
-                <small>${f.modifiedTime ? fdate(f.modifiedTime) : ''} · ${fmtSize(f.size)}</small>
+                <b>${title}</b>
+                <small>${sub}</small>
               </span>
-              <span class="badge ${i === 0 ? 'ok' : ''}">${i === 0 ? 'Recomendado' : 'Cargar'}</span>
-            </button>`).join('')}
+              <span class="badge ${isMain ? 'ok' : 'low'}">${isMain ? 'Al día' : 'Retroceder'}</span>
+            </button>`;
+          }).join('')}
         </div>
       </div>`);
+
+    if ($('#gdSyncBeforeRest')) {
+      $('#gdSyncBeforeRest').onclick = () => run(async () => {
+        await this.syncNow({manual: true});
+        await this.openRestorePicker(false);
+      });
+    }
 
     $('#gdPickList').onclick = (e) => {
       const b = e.target.closest('[data-gdsnap]'); if (!b) return;
       const chosen = snaps[+b.dataset.gdsnap];
       if (!chosen) return;
       run(async () => {
-        if (!fromOnboarding && !confirm('¿Restaurar esta copia en este teléfono? Se reemplazarán los datos locales actuales (tu licencia y tu ID de equipo no cambian).')) return;
-        const {extraOps} = await this.restoreSnapshotAndLogs(chosen, chosen.name === 'respaldo_actual.json' ? opFiles : [], fromOnboarding);
+        const isMain = chosen.name === 'respaldo_actual.json';
+        const curPend = !fromOnboarding ? LDB.getPendingOps().length : 0;
+        if (!fromOnboarding) {
+          let msg = '';
+          if (!isMain) {
+            const dayLbl = chosen.name.replace('respaldo_', '').replace('.json', '');
+            msg = `⚠️ Estás eligiendo una copia fechada (${dayLbl}).\n\nEste teléfono retrocederá a esa fecha exacta y NO incluirá ventas ni movimientos posteriores.`;
+            if (curPend > 0) msg += `\n\nAdemás, tienes ${curPend} ${curPend === 1 ? 'cambio local sin subir' : 'cambios locales sin subir'} que se perderán.`;
+            msg += '\n\n¿Seguro que quieres retroceder a esta copia?';
+          } else if (curPend > 0) {
+            msg = `⚠️ Tienes ${curPend} ${curPend === 1 ? 'cambio local sin subir' : 'cambios locales sin subir'} a Drive.\n\nSi restauras ahora, esos cambios locales se perderán. Si quieres conservarlos, pulsa Cancelar y toca "Subir mis cambios primero".\n\n¿Deseas restaurar y descartar los cambios locales sin subir?`;
+          } else {
+            msg = `¿Restaurar el respaldo más reciente${newerOps.length ? ` (+ ${newerOps.length} ${newerOps.length === 1 ? 'paquete' : 'paquetes'} de cambios posteriores)` : ''} en este teléfono?\n\nTu licencia y el ID de este equipo se conservan intactos.`;
+          }
+          if (!confirm(msg)) return;
+        }
+        const {extraOps} = await this.restoreSnapshotAndLogs(chosen, opFiles, fromOnboarding, {isRollback: !isMain});
         closeSheet();
-        toast(`Negocio restaurado correctamente${extraOps ? ` (+${extraOps} cambios recientes aplicados)` : ''}`);
+        toast(isMain
+          ? `Negocio restaurado al día${extraOps ? ` (+${extraOps} cambios recientes aplicados)` : ''}`
+          : `Copia del ${chosen.name.replace('respaldo_', '').replace('.json', '')} restaurada`);
       });
     };
   },
