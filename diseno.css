@@ -233,3 +233,14 @@ input,select,textarea{max-width:100%}
 .pr-stock.out{background:color-mix(in srgb,var(--bad) 12%,var(--card));border-color:color-mix(in srgb,var(--bad) 38%,var(--line));color:var(--bad)}
 .pr-stock.mut{min-width:4.6rem;padding:.38rem .58rem;color:var(--mut)}
 .inv-st-num{font-size:1.08rem;font-weight:800;font-variant-numeric:tabular-nums}
+
+/* Formulario de productos organizado por secciones */
+.pf-sec{padding:.85rem .9rem;background:var(--bg);border:1px solid var(--line);border-radius:14px;gap:.65rem}
+.pf-sec-title{font-size:.74rem;font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:var(--pri);margin-bottom:.05rem}
+.pf-sec input,.pf-sec select{background:var(--card)}
+.pf-auto-cost{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.5rem .7rem;border-radius:10px;background:var(--card);border:1px solid var(--line);font-size:.84rem}
+.pf-auto-cost span{color:var(--mut);font-weight:600}
+.pf-auto-cost b{color:var(--ink);font-variant-numeric:tabular-nums}
+.pf-adv{padding:.55rem .75rem;border-radius:10px;background:var(--card);border:1px dashed var(--line)}
+.pf-adv summary{cursor:pointer;font-size:.84rem;font-weight:700;color:var(--mut)}
+.pf-adv[open] summary{color:var(--ink)}

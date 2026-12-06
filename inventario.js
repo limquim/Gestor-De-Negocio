@@ -406,19 +406,18 @@ function compressImage(file, max = 800) {
 }
 
 async function viewProductos2() {
-  const [prods, stockRows, catsRaw, units, taxes, set, priceLists] = await Promise.all([
+  const [prods, stockRows, catsRaw, units, taxes, set] = await Promise.all([
     q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
     q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('units').select('symbol,name').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
-    q(db.from('settings').select('enable_product_photos').eq('id', 1).single()),
-    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []))
+    q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
   ]);
   const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const regProds = prods.filter(p => !p.is_combo);
-  const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap, priceLists};
+  const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap};
   $('#view').innerHTML = `<div class="stack" style="gap:.6rem;margin-bottom:.8rem">
       <div class="row0" style="gap:.5rem">
         <button type="button" class="btn" id="prAddTop" style="flex:1">+ Nuevo producto</button>
@@ -481,87 +480,6 @@ async function viewProductos2() {
 
 
 
-// Bloque inline "Precios por lista" dentro del formulario de Producto / Combo
-function buildProdPriceListsHtml(priceLists, srcProdId, basePrice) {
-  if (!Array.isArray(priceLists) || !priceLists.length) return '';
-  const sid = srcProdId != null ? String(srcProdId) : null;
-  let assignedCount = 0;
-  const rows = priceLists.map(l => {
-    const curVal = (sid && l.custom_prices && Number(l.custom_prices[sid]) > 0) ? Number(l.custom_prices[sid]) : '';
-    if (curVal !== '') assignedCount++;
-    const isCustom = l.mode === 'custom';
-    const pct = Number(l.adjust_percent || 0);
-    const autoP = isCustom ? Number(basePrice || 0) : Math.max(0, Math.round(Number(basePrice || 0) * (1 + pct / 100) * 100) / 100);
-    const ph = isCustom ? (autoP > 0 ? `Normal: ${fmt(autoP)}` : 'Precio fijo') : `Auto (${pct > 0 ? '+' : ''}${qty(pct)}%): ${fmt(autoP)}`;
-    const tag = isCustom ? 'Precios fijos' : `${pct > 0 ? '+' : ''}${qty(pct)}%`;
-    return `<label style="margin:0">${esc(l.name)} <span class="mut">(${esc(tag)})</span>
-      <input type="number" step="0.01" min="0" data-plid="${l.id}" value="${curVal !== '' ? curVal : ''}" placeholder="${esc(ph)}">
-      <small class="mut pl-mhint" data-plhint="${l.id}" style="display:block;margin-top:.12rem"></small>
-    </label>`;
-  }).join('');
-  const openAttr = (assignedCount > 0 || priceLists.some(l => l.mode === 'custom')) ? 'open' : '';
-  return `<details class="cat-inline" id="pfPlBox" style="padding:.65rem .8rem" ${openAttr}>
-    <summary style="cursor:pointer;font-weight:700;font-size:.88rem">Precios por lista (${esc(curLabel())}, opcional)${assignedCount ? ` · ${assignedCount} asignado(s)` : ''}</summary>
-    <div class="stack" style="margin-top:.55rem;gap:.5rem">
-      <small class="mut">Asigna un precio individual para cada lista (ej: Mayor). Si lo dejas vacío, usa el precio normal o el % de esa lista.</small>
-      <div class="grid">${rows}</div>
-    </div>
-  </details>`;
-}
-
-function updateProdPriceListsHints(formEl, priceLists, basePrice, costVal) {
-  if (!formEl || !Array.isArray(priceLists) || !priceLists.length) return;
-  const bp = Number(basePrice || 0), c = Number(costVal || 0);
-  priceLists.forEach(l => {
-    const inp = formEl.querySelector(`[data-plid="${l.id}"]`);
-    const hint = formEl.querySelector(`[data-plhint="${l.id}"]`);
-    if (!inp || !hint) return;
-    const v = Number(inp.value || 0);
-    const isCustom = l.mode === 'custom';
-    const pct = Number(l.adjust_percent || 0);
-    const autoP = isCustom ? bp : Math.max(0, Math.round(bp * (1 + pct / 100) * 100) / 100);
-    inp.placeholder = isCustom ? (bp > 0 ? `Normal: ${fmt(bp)}` : 'Precio fijo') : `Auto (${pct > 0 ? '+' : ''}${qty(pct)}%): ${fmt(autoP)}`;
-    if (v > 0) {
-      const parts = [];
-      if (bp > 0) {
-        const diff = Math.round(((v - bp) / bp) * 100);
-        parts.push(`${diff > 0 ? '+' : ''}${diff}% vs normal`);
-      }
-      if (c > 0) {
-        const mg = Math.round(((v - c) / v) * 100);
-        parts.push(`<span class="${v < c ? 'bad' : 'in'}">Margen: <b>${mg}%</b></span>`);
-      }
-      hint.innerHTML = parts.join(' · ') || 'Precio fijo asignado';
-    } else {
-      hint.innerHTML = isCustom
-        ? (bp > 0 ? `Sin fijar (usa normal: ${fmtCur(bp)})` : 'Sin fijar')
-        : `Automático: ${fmtCur(autoP)}`;
-    }
-  });
-}
-
-async function saveProdPriceLists(formEl, priceLists, prodId) {
-  if (!formEl || !Array.isArray(priceLists) || !priceLists.length || !prodId) return;
-  const pid = String(prodId);
-  for (const l of priceLists) {
-    const inp = formEl.querySelector(`[data-plid="${l.id}"]`);
-    if (!inp) continue;
-    const raw = inp.value.trim();
-    const nv = raw === '' ? 0 : Math.round(Math.max(0, Number(raw) || 0) * 10000) / 10000;
-    const curMap = (l.custom_prices && typeof l.custom_prices === 'object') ? {...l.custom_prices} : {};
-    const prevVal = Number(curMap[pid] || 0);
-    if (nv > 0) {
-      if (Math.abs(nv - prevVal) < 0.00005) continue;
-      curMap[pid] = nv;
-    } else {
-      if (!(prevVal > 0)) continue;
-      delete curMap[pid];
-    }
-    await q(db.from('price_lists').update({custom_prices: curMap}).eq('id', l.id));
-    l.custom_prices = curMap;
-  }
-}
-
 // Crea una categoría nueva al vuelo desde el formulario de producto o combo y la selecciona automáticamente
 function wireInlineCategoryCreator({btn, box, nameInp, regChk, saveBtn, cancelBtn, selectEl, catsArr}) {
   if (!btn || !box || !selectEl) return;
@@ -618,7 +536,7 @@ function wireInlineCategoryCreator({btn, box, nameInp, regChk, saveBtn, cancelBt
 }
 
 function prodForm(p, D, preSku = '', copyFrom = null) {
-  const {cats, units, taxes, photos, priceLists = []} = D, defTax = taxes.find(t => t.is_default)?.id;
+  const {cats, units, taxes, photos} = D, defTax = taxes.find(t => t.is_default)?.id;
   const src = p || copyFrom;
   const isCopy = !p && !!copyFrom;
   const v = (k, d = '') => src ? (src[k] ?? d) : d;
@@ -629,52 +547,86 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
   const initSku = isCopy ? '' : v('sku', preSku);
   const initName = isCopy ? (copyFrom.name + ' (copia)') : v('name');
   const initCost = isCopy ? (Number(copyFrom.manual_cost_usd) || Number(copyFrom.auto_cost_usd) || Number(copyFrom.avg_cost_usd) || 0) : v('manual_cost_usd', 0);
+  const isSpecial = !!(src && (src.is_service || (src.track_inventory === false && !src.is_service)));
   const opt = (arr, val, key, label) => arr.map(o => `<option value="${o[key]}" ${String(o[key]) === String(val) ? 'selected' : ''}>${esc(label(o))}</option>`).join('');
+
   openSheet(p ? 'Editar producto' : (isCopy ? 'Duplicar producto' : 'Nuevo producto'), `<form id="pf" class="stack">
     ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando desde <b>${esc(copyFrom.name)}</b>. Cambia el nombre (ej: fragancia o color) y guarda como producto nuevo.</div>` : ''}
-    <label>Código (SKU / barras)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(initSku)}" placeholder="Escanea, escribe o genera"><button type="button" class="btn ghost" id="pfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="pfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
-    <label>Nombre<input name="pname" value="${esc(initName)}" required></label>
-    <div class="row0" style="align-items:flex-end;gap:.45rem">
-      <label style="flex:1;margin:0">Categoría<select name="category_id">${opt(sortedCats, defCatId, 'id', c => c.name)}<option value="" ${String(defCatId) === '' ? 'selected' : ''}>Sin categoría</option></select></label>
-      <button type="button" class="btn ghost" id="pfNewCat" title="Crear nueva categoría" aria-label="Crear nueva categoría" style="min-width:46px;padding:.55rem .75rem">+</button>
-    </div>
-    <div id="pfCatBox" class="cat-inline stack hidden">
-      <b style="font-size:.88rem">Nueva categoría de producto</b>
-      <input id="pfCatName" type="text" placeholder="Ej: Bebidas, Limpieza, Postres..." autocomplete="off">
-      <label class="chk" style="margin:0"><input type="checkbox" id="pfCatReg" checked> Se vende al público (desmarca si es materia prima / insumo)</label>
-      <div class="row" style="margin:0">
-        <button type="button" class="btn" id="pfCatSave" style="min-height:40px;font-size:.9rem">Crear categoría</button>
-        <button type="button" class="btn ghost" id="pfCatCancel" style="min-height:40px;font-size:.9rem">Cancelar</button>
+
+    <div class="pf-sec stack">
+      <div class="pf-sec-title">1. Datos básicos</div>
+      <label>Nombre del producto<input name="pname" value="${esc(initName)}" placeholder="Ej: Desinfectante Lavanda 1L" required></label>
+      <div class="row0" style="align-items:flex-end;gap:.45rem">
+        <label style="flex:1;margin:0">Categoría<select name="category_id">${opt(sortedCats, defCatId, 'id', c => c.name)}<option value="" ${String(defCatId) === '' ? 'selected' : ''}>Sin categoría</option></select></label>
+        <button type="button" class="btn ghost" id="pfNewCat" title="Crear nueva categoría" aria-label="Crear nueva categoría" style="min-width:46px;padding:.55rem .75rem">+</button>
       </div>
+      <div id="pfCatBox" class="cat-inline stack hidden">
+        <b style="font-size:.88rem">Nueva categoría de producto</b>
+        <input id="pfCatName" type="text" placeholder="Ej: Bebidas, Limpieza, Postres..." autocomplete="off">
+        <label class="chk" style="margin:0"><input type="checkbox" id="pfCatReg" checked> Se vende al público (desmarca si es materia prima / insumo)</label>
+        <div class="row" style="margin:0">
+          <button type="button" class="btn" id="pfCatSave" style="min-height:40px;font-size:.9rem">Crear categoría</button>
+          <button type="button" class="btn ghost" id="pfCatCancel" style="min-height:40px;font-size:.9rem">Cancelar</button>
+        </div>
+      </div>
+      <label>Unidad de medida<select name="unit">${opt(units, v('unit', 'und'), 'symbol', u => `${u.name} (${u.symbol})`)}</select></label>
+      <label>Código (SKU / barras, opcional)<div class="scan-row" style="margin-top:.25rem"><input name="sku" value="${esc(initSku)}" placeholder="Escanea, escribe o genera"><button type="button" class="btn ghost" id="pfGenSku" data-nodelay="1" title="Generar código único automático" style="min-height:46px;padding:.35rem .65rem;font-size:.82rem;white-space:nowrap">Generar</button><button type="button" class="icon-btn scan-btn" id="pfScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
     </div>
-    <label>Unidad de medida<select name="unit">${opt(units, v('unit', 'und'), 'symbol', u => `${u.name} (${u.symbol})`)}</select></label>
-    <label>Costo manual (${esc(curLabel())}) — el que tú pones, no cambia solo<input name="cost" type="number" step="0.0001" min="0" value="${initCost}"></label>
-    <label>Precio de venta (${esc(curLabel())})<input name="price" type="number" step="0.0001" min="0" value="${v('sale_price_usd', 0)}"></label>
-    ${buildProdPriceListsHtml(priceLists, src?.id, v('sale_price_usd', 0))}
-    <label>Costo automático (el real, el que usa el sistema)<input value="${p && p.auto_cost_usd != null ? fmtCur(p.auto_cost_usd, 4) : 'Aún sin compras ni fabricaciones: se usa el costo manual'}" disabled></label>
-    <p class="mut">El costo automático se actualiza solo con cada compra, fabricación o ajuste de ingreso con costo. Tu costo manual no cambia: solo se usa mientras no haya movimientos con costo.</p>
-    <label class="chk"><input type="checkbox" name="no_track" ${src && src.track_inventory === false && !src.is_service ? 'checked' : ''}> Insumo sin inventario (consumo libre en fórmulas, ej: agua, gas, hielo). Puede tener costo 0 y nunca genera stock negativo.</label>
-    <label class="chk"><input type="checkbox" name="is_service" ${src?.is_service ? 'checked' : ''}> Es un servicio facturable (ej: delivery). Tu costo es lo que pagas por él.</label>
-    <label>Stock mínimo<input name="min" type="number" step="0.001" min="0" value="${v('min_stock', 0)}"></label>
-    ${typeof hasMod === 'function' && hasMod('packs') ? `
-    <label class="chk" id="pfPkChkW"><input type="checkbox" name="has_pack" ${Number(src?.units_per_pack) > 1 ? 'checked' : ''}> Maneja bulto / caja / empaque (opcional)</label>
-    <div id="pfPkW" class="cat-inline stack ${Number(src?.units_per_pack) > 1 ? '' : 'hidden'}">
+
+    <div class="pf-sec stack">
+      <div class="pf-sec-title">2. Costo y precio</div>
       <div class="grid">
-        <label style="margin:0">Tipo de empaque
-          <select name="pack_name">
-            ${['bulto', 'caja', 'paquete', 'paca', 'docena', 'fardo'].map(n => `<option value="${n}" ${(src?.pack_name || 'bulto') === n ? 'selected' : ''}>${n.charAt(0).toUpperCase() + n.slice(1)}</option>`).join('')}
-          </select>
-        </label>
-        <label style="margin:0">Unidades por empaque<input name="units_per_pack" type="number" step="0.001" min="2" value="${Number(src?.units_per_pack) > 1 ? src.units_per_pack : 12}" placeholder="Ej: 12 ó 24"></label>
+        <label>Costo manual (${esc(curLabel())})<input name="cost" type="number" step="0.0001" min="0" value="${initCost}"></label>
+        <label>Precio de venta (${esc(curLabel())})<input name="price" type="number" step="0.0001" min="0" value="${v('sale_price_usd', 0)}"></label>
       </div>
-      <label style="margin:0">Precio de venta por empaque (${esc(curLabel())}, opcional)<input name="pack_price" type="number" step="0.01" min="0" value="${Number(src?.pack_price_usd) > 0 ? src.pack_price_usd : ''}" placeholder="Déjalo vacío para multiplicar precio unitario × unidades"></label>
+      <div id="pMargin" class="mut" style="font-size:.86rem"></div>
+      <label>Impuesto<select name="tax_id">${opt(taxes, v('tax_id', defTax), 'id', t => `${t.name} (${qty(t.percent)}%)`)}</select></label>
+      ${p && p.auto_cost_usd != null
+        ? `<div class="pf-auto-cost"><span>Costo real automático (compras / lotes)</span><b>${fmtCur(p.auto_cost_usd, 4)}</b></div>`
+        : `<small class="mut" style="display:block;line-height:1.35">Tu costo manual sirve de arranque; al registrar compras o fabricaciones, el sistema calcula automáticamente el costo real.</small>`}
+    </div>
+
+    <div class="pf-sec stack">
+      <div class="pf-sec-title">3. Control de inventario</div>
+      <label>Stock mínimo (aviso para reponer)<input name="min" type="number" step="0.001" min="0" value="${v('min_stock', 0)}"></label>
+      ${typeof hasMod === 'function' && hasMod('packs') ? `
+      <label class="chk" id="pfPkChkW"><input type="checkbox" name="has_pack" ${Number(src?.units_per_pack) > 1 ? 'checked' : ''}> Maneja bulto / caja / empaque (opcional)</label>
+      <div id="pfPkW" class="cat-inline stack ${Number(src?.units_per_pack) > 1 ? '' : 'hidden'}">
+        <div class="grid">
+          <label style="margin:0">Tipo de empaque
+            <select name="pack_name">
+              ${['bulto', 'caja', 'paquete', 'paca', 'docena', 'fardo'].map(n => `<option value="${n}" ${(src?.pack_name || 'bulto') === n ? 'selected' : ''}>${n.charAt(0).toUpperCase() + n.slice(1)}</option>`).join('')}
+            </select>
+          </label>
+          <label style="margin:0">Unidades por empaque<input name="units_per_pack" type="number" step="0.001" min="2" value="${Number(src?.units_per_pack) > 1 ? src.units_per_pack : 12}" placeholder="Ej: 12 ó 24"></label>
+        </div>
+        <label style="margin:0">Precio de venta por empaque (${esc(curLabel())}, opcional)<input name="pack_price" type="number" step="0.01" min="0" value="${Number(src?.pack_price_usd) > 0 ? src.pack_price_usd : ''}" placeholder="Déjalo vacío para multiplicar precio unitario × unidades"></label>
+      </div>` : ''}
+      <label class="chk" id="pfExpChkW"><input type="checkbox" name="has_expiry" ${src?.expiry_date ? 'checked' : ''}> Maneja fecha de vencimiento (opcional)</label>
+      <label id="pfExpW" class="${src?.expiry_date ? '' : 'hidden'}">Fecha de vencimiento<input name="expiry_date" type="date" value="${esc(v('expiry_date'))}"></label>
+      <details class="pf-adv" ${isSpecial ? 'open' : ''}>
+        <summary>Tipo especial (servicio o insumo sin inventario)</summary>
+        <div class="stack" style="margin-top:.55rem;gap:.5rem">
+          <label class="chk"><input type="checkbox" name="no_track" ${src && src.track_inventory === false && !src.is_service ? 'checked' : ''}> Insumo sin inventario (consumo libre en fórmulas, ej: agua, gas, hielo). Puede tener costo 0 y nunca genera stock negativo.</label>
+          <label class="chk"><input type="checkbox" name="is_service" ${src?.is_service ? 'checked' : ''}> Es un servicio facturable (ej: delivery). Tu costo es lo que pagas por él.</label>
+        </div>
+      </details>
+    </div>
+
+    ${photos ? `<div class="pf-sec stack">
+      <div class="pf-sec-title">4. Foto (opcional)</div>
+      <label>Imagen del producto<input name="photo" type="file" accept="image/*"></label>
+      ${src?.image_url ? `<img class="thumb big" src="${esc(src.image_url)}" alt=""><label class="chk"><input type="checkbox" name="rmphoto"> Quitar la foto actual</label>` : ''}
     </div>` : ''}
-    <label class="chk" id="pfExpChkW"><input type="checkbox" name="has_expiry" ${src?.expiry_date ? 'checked' : ''}> Maneja fecha de vencimiento (opcional)</label>
-    <label id="pfExpW" class="${src?.expiry_date ? '' : 'hidden'}">Fecha de vencimiento<input name="expiry_date" type="date" value="${esc(v('expiry_date'))}"></label>
-    <label>Impuesto<select name="tax_id">${opt(taxes, v('tax_id', defTax), 'id', t => `${t.name} (${qty(t.percent)}%)`)}</select></label>
-    ${photos ? `<label>Foto<input name="photo" type="file" accept="image/*"></label>${src?.image_url ? `<img class="thumb big" src="${esc(src.image_url)}" alt=""><label class="chk"><input type="checkbox" name="rmphoto"> Quitar la foto actual</label>` : ''}` : ''}
-    <p id="pMargin" class="mut"></p>
-    <div class="row"><button class="btn" type="submit">${isCopy ? 'Guardar copia como nuevo' : 'Guardar producto'}</button>${p ? '<button type="button" class="btn ghost" id="pfDup" data-nodelay="1">Duplicar</button>' : ''}${p && !p.is_service && typeof hasMod === 'function' && hasMod('labels') ? '<button type="button" class="btn ghost" id="pfEtq">Etiqueta / Código</button>' : ''}${p ? '<button type="button" class="btn ghost" id="pfDel">Desactivar</button>' : ''}</div></form>`);
+
+    <div class="row">
+      <button class="btn" type="submit">${isCopy ? 'Guardar copia como nuevo' : 'Guardar producto'}</button>
+      ${p ? '<button type="button" class="btn ghost" id="pfDup" data-nodelay="1">Duplicar</button>' : ''}
+      ${p && !p.is_service && typeof hasMod === 'function' && hasMod('labels') ? '<button type="button" class="btn ghost" id="pfEtq">Etiqueta / Código</button>' : ''}
+      ${p ? '<button type="button" class="btn ghost" id="pfDel">Desactivar</button>' : ''}
+    </div>
+  </form>`);
+
   const f = $('#pf'), el = f.elements;
   wireInlineCategoryCreator({
     btn: $('#pfNewCat'),
@@ -721,7 +673,6 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
     }
     $('#pMargin').innerHTML = parts.join('<br>');
     if ($('#pApplySug')) $('#pApplySug').onclick = () => { el.price.value = sug.toFixed(2); mg(); };
-    updateProdPriceListsHints(f, priceLists, pr, c);
   };
   const syncPackUI = () => {
     if (!el.has_pack) return;
@@ -756,9 +707,9 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
     if (!show) el.expiry_date.value = '';
     syncPackUI();
   };
-  const syncInvFlags = (src) => {
-    if (src === 'svc' && el.is_service.checked) el.no_track.checked = false;
-    if (src === 'nt' && el.no_track.checked) el.is_service.checked = false;
+  const syncInvFlags = (srcFlag) => {
+    if (srcFlag === 'svc' && el.is_service.checked) el.no_track.checked = false;
+    if (srcFlag === 'nt' && el.no_track.checked) el.is_service.checked = false;
     const noInv = el.is_service.checked || el.no_track.checked;
     el.min.disabled = noInv;
     if (noInv) el.min.value = 0;
@@ -806,28 +757,16 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
         is_service: isSvc, track_inventory: trackInv, expiry_date: expVal || null,
         units_per_pack: upkVal, pack_name: packNameVal, pack_price_usd: packPriceVal,
         tax_id: +el.tax_id.value || null, image_url};
-      let savedId = p?.id || null;
       try {
-        if (p) {
-          await q(db.from('products').update(row).eq('id', p.id));
-        } else {
-          const ins = await q(db.from('products').insert(row).select('id').single());
-          savedId = ins?.id || null;
-        }
+        await q(p ? db.from('products').update(row).eq('id', p.id) : db.from('products').insert(row));
       } catch (err) {
         if (/track_inventory/i.test(err.message || '')) {
           delete row.track_inventory;
-          if (p) {
-            await q(db.from('products').update(row).eq('id', p.id));
-          } else {
-            const ins = await q(db.from('products').insert(row).select('id').single());
-            savedId = ins?.id || null;
-          }
+          await q(p ? db.from('products').update(row).eq('id', p.id) : db.from('products').insert(row));
         } else {
           throw err;
         }
       }
-      if (savedId) await saveProdPriceLists(f, priceLists, savedId);
       closeSheet(); toast(isCopy ? 'Producto duplicado y guardado' : 'Producto guardado'); render();
     });
   };
@@ -845,27 +784,23 @@ function prodForm(p, D, preSku = '', copyFrom = null) {
   });
 }
 
-
-
-
 // ---------- Combos / Paquetes promocionales (descuentan automáticamente el stock de cada producto) ----------
 const CMB = {q: ''};
 
 async function viewCombos() {
-  const [prods, stockRows, catsRaw, taxes, set, priceLists] = await Promise.all([
+  const [prods, stockRows, catsRaw, taxes, set] = await Promise.all([
     q(db.from('products').select('*, product_categories(name,sells_regularly), taxes(name)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
     q(db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name')),
     q(db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('name')),
-    q(db.from('settings').select('enable_product_photos').eq('id', 1).single()),
-    db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? [] : (r.data || []))
+    q(db.from('settings').select('enable_product_photos').eq('id', 1).single())
   ]);
   const cats = sortProductCategories(catsRaw);
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const allProds = prods.filter(p => !p.is_combo);
   const prodMap = Object.fromEntries(allProds.map(p => [p.id, p]));
   const combos = prods.filter(p => p.is_combo);
-  const D = {cats, taxes, photos: !!set.enable_product_photos, allProds, prodMap, stMap, priceLists};
+  const D = {cats, taxes, photos: !!set.enable_product_photos, allProds, prodMap, stMap};
 
   $('#view').innerHTML = `
     <div class="card stack" style="margin-bottom:.8rem">
@@ -928,7 +863,7 @@ async function viewCombos() {
 }
 
 function comboForm(combo, D, preSku = '', copyFrom = null) {
-  const {cats, taxes, photos, allProds = [], stMap = {}, priceLists = []} = D;
+  const {cats, taxes, photos, allProds = [], stMap = {}} = D;
   const prodMap = D.prodMap || Object.fromEntries(allProds.map(p => [p.id, p]));
   if (!allProds.length) { toast('Primero crea los productos individuales antes de armar un combo', true); return; }
   const src = combo || copyFrom;
@@ -963,7 +898,6 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
     </div>
     <div id="cbSum" class="card" style="margin:0;padding:.7rem .85rem;background:var(--bg)"></div>
     <label>Precio fijo de venta del combo (${esc(curLabel())})<input name="price" type="number" step="0.01" min="0" value="${v('sale_price_usd', 0)}" required></label>
-    ${buildProdPriceListsHtml(priceLists, src?.id, v('sale_price_usd', 0))}
     <label>Impuesto<select name="tax_id">${opt(taxes, v('tax_id', defTax), 'id', t => `${t.name} (${qty(t.percent)}%)`)}</select></label>
     ${photos ? `<label>Foto del combo<input name="photo" type="file" accept="image/*"></label>${src?.image_url ? `<img class="thumb big" src="${esc(src.image_url)}" alt=""><label class="chk"><input type="checkbox" name="rmphoto"> Quitar la foto actual</label>` : ''}` : ''}
     <div class="row"><button class="btn" type="submit">${isCopy ? 'Guardar copia como nuevo' : 'Guardar combo'}</button>${combo ? '<button type="button" class="btn ghost" id="cbfDup" data-nodelay="1">Duplicar</button>' : ''}${combo && typeof hasMod === 'function' && hasMod('labels') ? '<button type="button" class="btn ghost" id="cbfEtq">Etiqueta / Código</button>' : ''}${combo ? '<button type="button" class="btn ghost" id="cbfDel">Desactivar</button>' : ''}</div>
@@ -1015,7 +949,6 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
       <div class="rl" style="border:0;padding:.15rem 0"><span>Disponibilidad con stock actual</span><b class="${avail === 0 ? 'bad' : 'in'}">${avail === null ? 'Sin límite de stock' : qty(avail) + ' combos armables'}</b></div>
       ${pr > 0 ? `<div class="rl" style="border:0;padding:.15rem 0"><span>Margen del combo</span><b class="${mg < 0 ? 'bad' : lowM ? 'warn' : 'in'}">${fmt(mg, 0)}% (${fmtCur(pr - cost)}/combo)</b></div>` : ''}
       ${save > 0.005 ? `<small class="in">El cliente ahorra <b>${fmtCur(save)}</b> (${Math.round(save / sumReg * 100)}%) comprando el combo.</small>` : ''}`;
-    updateProdPriceListsHints(f, priceLists, pr, cost);
   };
 
   const drawRows = () => {
@@ -1055,7 +988,6 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
     }
   });
   el.price.addEventListener('input', paintSummary);
-  f.addEventListener('input', (e) => { if (e.target.dataset.plid) paintSummary(); });
 
   f.onsubmit = (e) => {
     e.preventDefault();
@@ -1104,14 +1036,7 @@ function comboForm(combo, D, preSku = '', copyFrom = null) {
         tax_id: +el.tax_id.value || null,
         image_url
       };
-      let savedCid = combo?.id || null;
-      if (combo) {
-        await q(db.from('products').update(row).eq('id', combo.id));
-      } else {
-        const ins = await q(db.from('products').insert(row).select('id').single());
-        savedCid = ins?.id || null;
-      }
-      if (savedCid) await saveProdPriceLists(f, priceLists, savedCid);
+      await q(combo ? db.from('products').update(row).eq('id', combo.id) : db.from('products').insert(row));
       closeSheet(); toast(combo ? 'Combo actualizado' : (isCopy ? 'Combo duplicado y creado' : 'Combo creado')); render();
     });
   };
