@@ -137,7 +137,7 @@ function toast(msg, err) {
 const run = async (fn) => { try { await fn(); } catch (e) { console.error(e); if (e instanceof TypeError && /null/.test(e.message)) return; toast(e.message || 'Ocurrió un error inesperado', true); } };
 const q = async (p) => { const {data, error} = await p; if (error) throw error; return data; };
 
-// ---------- Tasa (USD y EUR BCV · fuente principal datos.cromstudio.com.ve/dolar + respaldo DolarApi) ----------
+// ---------- Tasa (USD y EUR BCV · fuente principal datos.cromstudio.com.ve/tasa + /dolar + respaldo DolarApi) ----------
 const activeRateCur = () => String(S.curCode || S.baseCurrency || 'USD').toUpperCase();
 const TS = {viewCur: null};
 
@@ -207,16 +207,17 @@ function extractRateFromPayload(data, cur = 'USD', depth = 0) {
         if (v > 0) return v;
       }
     }
-    const genericKeys = ['promedio', 'venta', 'price', 'precio', 'valor', 'rate', 'tasa', 'monto', 'value', 'change'];
-    for (const k of genericKeys) {
-      if (lcMap[k] !== undefined) {
-        const v = parseRateNum(lcMap[k]);
+    // Revisar primero contenedores estructurados (CromStudio /tasa -> "tasas", /dolar -> "current", etc.)
+    for (const nest of ['current', 'actual', 'today', 'hoy', 'tasas', 'tasa', 'rates', 'data', 'monitors', 'divisas', 'monedas', 'bcv', 'oficial', 'result']) {
+      if (lcMap[nest] && typeof lcMap[nest] === 'object') {
+        const v = extractRateFromPayload(lcMap[nest], c, depth + 1);
         if (v > 0) return v;
       }
     }
-    for (const nest of ['data', 'rates', 'tasas', 'monitors', 'divisas', 'monedas', 'bcv', 'oficial', 'result']) {
-      if (lcMap[nest] && typeof lcMap[nest] === 'object') {
-        const v = extractRateFromPayload(lcMap[nest], c, depth + 1);
+    const genericKeys = ['promedio', 'venta', 'price', 'precio', 'valor', 'rate', 'tasa', 'monto', 'value'];
+    for (const k of genericKeys) {
+      if (lcMap[k] !== undefined) {
+        const v = parseRateNum(lcMap[k]);
         if (v > 0) return v;
       }
     }
@@ -224,7 +225,7 @@ function extractRateFromPayload(data, cur = 'USD', depth = 0) {
   return 0;
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
   const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const tm = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
   try {
@@ -250,22 +251,23 @@ async function fetchBCVRateOnly(targetCur = activeRateCur()) {
   if (!['USD', 'EUR'].includes(cur)) {
     throw new Error(`La tasa BCV automática solo aplica para Dólar (USD) y Euro (EUR). Ingresa la tasa manual para ${cur}.`);
   }
-  // Fuente principal: datos.cromstudio.com.ve/dolar (actualización más oportuna) · Respaldo automático: DolarApi BCV
+  // 1) Principal: datos.cromstudio.com.ve/tasa (USD y EUR) · 2) Respaldo CromStudio: /dolar ("current") · 3) Respaldo externo: DolarApi BCV
   const sources = cur === 'EUR'
     ? [
-        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'cromstudio', label: 'CromStudio', requireEurKey: true},
-        {url: 'https://datos.cromstudio.com.ve/euro', src: 'cromstudio', label: 'CromStudio', requireEurKey: false},
-        {url: 'https://ve.dolarapi.com/v1/euros/oficial', src: 'bcv_auto', label: 'DolarApi (respaldo)', requireEurKey: false}
+        {url: 'https://datos.cromstudio.com.ve/tasa', src: 'cromstudio', label: 'CromStudio (/tasa)', requireEurKey: true, timeout: 4800},
+        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'cromstudio', label: 'CromStudio (/dolar)', requireEurKey: true, timeout: 4800},
+        {url: 'https://ve.dolarapi.com/v1/euros/oficial', src: 'bcv_auto', label: 'DolarApi (respaldo)', requireEurKey: false, timeout: 5500}
       ]
     : [
-        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'cromstudio', label: 'CromStudio', requireEurKey: false},
-        {url: 'https://ve.dolarapi.com/v1/dolares/oficial', src: 'bcv_auto', label: 'DolarApi (respaldo)', requireEurKey: false}
+        {url: 'https://datos.cromstudio.com.ve/tasa', src: 'cromstudio', label: 'CromStudio (/tasa)', requireEurKey: false, timeout: 4800},
+        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'cromstudio', label: 'CromStudio (/dolar)', requireEurKey: false, timeout: 4800},
+        {url: 'https://ve.dolarapi.com/v1/dolares/oficial', src: 'bcv_auto', label: 'DolarApi (respaldo)', requireEurKey: false, timeout: 5500}
       ];
 
   let lastErr = null;
   for (const s of sources) {
     try {
-      const payload = await fetchJsonWithTimeout(s.url, 6000);
+      const payload = await fetchJsonWithTimeout(s.url, s.timeout || 5000);
       if (s.requireEurKey && !payloadHasCurrencyKey(payload, /eur/i)) continue;
       const rate = extractRateFromPayload(payload, cur);
       if (rate > 0) return {rate, currency: cur, source: s.src, provider: s.label};
@@ -385,7 +387,7 @@ async function viewTasa() {
       <label><input type="radio" name="mode" value="manual" ${S.mode === 'manual' ? 'checked' : ''}> Manual</label></div>` : ''}
 
     ${bcvSupported ? `<div class="row" style="margin:0"><button class="btn ghost" data-act="bcv" data-bcv-cur="${esc(viewCur)}">Traer tasa BCV (${esc(viewCur)}) ahora</button></div>
-    <small class="mut" style="display:block">Fuente principal: <b>datos.cromstudio.com.ve/dolar</b> · Respaldo automático: DolarApi BCV</small>` : `<p class="mut" style="margin:0">Para <b>${esc(viewCur)}</b> ingresa la tasa manual abajo.</p>`}
+    <small class="mut" style="display:block">Fuente principal: <b>datos.cromstudio.com.ve/tasa</b> (y <code>/dolar</code>) · Respaldo automático: DolarApi BCV</small>` : `<p class="mut" style="margin:0">Para <b>${esc(viewCur)}</b> ingresa la tasa manual abajo.</p>`}
 
     <form id="rForm" class="row" style="margin:0"><input name="rate" type="number" step="0.0001" min="0.0001" placeholder="Tasa manual (${esc(secSym())} por 1 ${esc(viewSym)})" required><button class="btn" type="submit">Guardar tasa manual</button></form>
     <p class="mut" style="margin:0">${isDefault ? 'Al guardar una tasa manual, el sistema pasa a modo manual y la usa en todo.' : `Guarda una tasa manual solo para el historial de ${esc(viewCur)} (sin cambiar tu moneda predeterminada).`}</p>
