@@ -137,47 +137,157 @@ function toast(msg, err) {
 const run = async (fn) => { try { await fn(); } catch (e) { console.error(e); if (e instanceof TypeError && /null/.test(e.message)) return; toast(e.message || 'Ocurrió un error inesperado', true); } };
 const q = async (p) => { const {data, error} = await p; if (error) throw error; return data; };
 
-// ---------- Tasa ----------
-function paintRateChip() {
-  if (S.bimoneda === false) { $('#rateChip').innerHTML = ''; return; }
-  $('#rateChip').innerHTML = S.rate
-    ? `<span class="price-tag">1 ${esc(curLabel())} = <b>${fmt(S.rate, 4)} ${esc(secSym())}</b><small>${S.mode === 'auto' ? 'BCV auto' : 'manual'}</small></span>`
-    : '<span class="bad">Sin tasa</span>';
-}
-async function loadRate() {
-  const [set, rate, hist] = await Promise.all([
-    q(db.from('settings').select('rate_mode,bimoneda').eq('id', 1).single()),
-    q(db.rpc('current_rate', {p_currency: 'USD'})),
-    q(db.from('exchange_rates').select('*').eq('currency', 'USD').order('rate_date', {ascending: false}).order('created_at', {ascending: false}).limit(10))
-  ]);
-  S.bimoneda = set?.bimoneda !== false;
-  S.mode = set?.rate_mode || 'auto';
-  S.rate = S.bimoneda ? (rate ? Number(rate) : null) : 0;
-  S.rates = hist || [];
-  paintRateChip();
+// ---------- Tasa (USD y EUR BCV con fuente principal + respaldo datos.cromstudio.com.ve/dolar) ----------
+const activeRateCur = () => String(S.curCode || S.baseCurrency || 'USD').toUpperCase();
+
+function parseRateNum(v) {
+  if (typeof v === 'number') return (Number.isFinite(v) && v > 0) ? v : 0;
+  if (typeof v !== 'string') return 0;
+  let s = v.trim().replace(/[^\d.,-]/g, '');
+  if (!s) return 0;
+  if (s.includes(',') && s.includes('.')) {
+    s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  } else if (s.includes(',')) {
+    s = s.replace(',', '.');
+  }
+  const n = Number(s);
+  return (Number.isFinite(n) && n > 0) ? n : 0;
 }
 
-async function fetchBCV() {
+function extractRateFromPayload(data, cur = 'USD') {
+  const c = String(cur || 'USD').toUpperCase();
+  const tryVal = (x) => {
+    const n = parseRateNum(x);
+    if (n > 0) return n;
+    if (x && typeof x === 'object' && !Array.isArray(x)) {
+      for (const k of ['promedio', 'venta', 'price', 'precio', 'valor', 'rate', 'tasa', 'bcv', 'oficial', 'monto', 'value']) {
+        const sub = parseRateNum(x[k]);
+        if (sub > 0) return sub;
+      }
+    }
+    return 0;
+  };
+  if (data == null) return 0;
+  if (typeof data === 'number' || typeof data === 'string') return parseRateNum(data);
+  if (Array.isArray(data)) {
+    const rx = c === 'EUR' ? /(eur|euro|oficial|bcv)/i : /(oficial|bcv|usd|dolar|dólar)/i;
+    const hit = data.find(it => it && typeof it === 'object' && rx.test(`${it.fuente || ''} ${it.nombre || ''} ${it.currency || ''} ${it.moneda || ''} ${it.code || ''} ${it.slug || ''}`));
+    if (hit) { const v = tryVal(hit); if (v > 0) return v; }
+    for (const it of data) { const v = tryVal(it); if (v > 0) return v; }
+    return 0;
+  }
+  if (typeof data === 'object') {
+    const keys = c === 'EUR'
+      ? ['euro', 'eur', 'EUR', 'bcv_eur', 'euro_bcv', 'tasa_eur', 'oficial_eur', 'promedio', 'venta', 'price', 'precio', 'valor', 'rate', 'tasa']
+      : ['dolar', 'usd', 'USD', 'bcv', 'oficial', 'bcv_usd', 'dolar_bcv', 'tasa_usd', 'promedio', 'venta', 'price', 'precio', 'valor', 'rate', 'tasa'];
+    for (const k of keys) {
+      if (data[k] !== undefined) {
+        const v = tryVal(data[k]);
+        if (v > 0) return v;
+      }
+    }
+    for (const nest of ['data', 'rates', 'tasas', 'monitors', 'bcv', 'oficial', 'result']) {
+      if (data[nest] && typeof data[nest] === 'object') {
+        const v = extractRateFromPayload(data[nest], c);
+        if (v > 0) return v;
+      }
+    }
+  }
+  return 0;
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
   const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const tm = ac ? setTimeout(() => ac.abort(), 5000) : null;
+  const tm = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
   try {
-    const res = await fetch('https://ve.dolarapi.com/v1/dolares/oficial', ac ? {signal: ac.signal} : {});
-    if (!res.ok) throw new Error('La fuente de la tasa BCV no respondió');
-    const j = await res.json();
-    const rate = Number(j.promedio ?? j.venta);
-    if (!(rate > 0)) throw new Error('La fuente devolvió una tasa inválida');
-    await q(db.from('exchange_rates').insert({currency: 'USD', rate, rate_date: caracasDate(), source: 'bcv_auto'}));
-    return rate;
+    const res = await fetch(url, ac ? {signal: ac.signal, cache: 'no-store'} : {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    const raw = await res.text();
+    try { return JSON.parse(raw); }
+    catch (e) {
+      if (ct.includes('text')) {
+        const m = raw.match(/\d+[.,]\d{2,}/);
+        if (m) return parseRateNum(m[0]);
+      }
+      throw new Error('Respuesta inválida');
+    }
   } finally {
     if (tm) clearTimeout(tm);
   }
 }
 
+async function fetchBCVRateOnly(targetCur = activeRateCur()) {
+  const cur = String(targetCur || 'USD').toUpperCase();
+  if (!['USD', 'EUR'].includes(cur)) {
+    throw new Error(`La tasa BCV automática solo aplica para Dólar (USD) y Euro (EUR). Ingresa la tasa manual para ${cur}.`);
+  }
+  const sources = cur === 'EUR'
+    ? [
+        {url: 'https://ve.dolarapi.com/v1/euros/oficial', src: 'bcv_auto', label: 'DolarApi BCV'},
+        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'bcv_backup', label: 'CromStudio (respaldo)'},
+        {url: 'https://datos.cromstudio.com.ve/euro', src: 'bcv_backup', label: 'CromStudio (respaldo)'}
+      ]
+    : [
+        {url: 'https://ve.dolarapi.com/v1/dolares/oficial', src: 'bcv_auto', label: 'DolarApi BCV'},
+        {url: 'https://datos.cromstudio.com.ve/dolar', src: 'bcv_backup', label: 'CromStudio (respaldo)'}
+      ];
+
+  let lastErr = null;
+  for (const s of sources) {
+    try {
+      const payload = await fetchJsonWithTimeout(s.url, 5500);
+      // En datos.cromstudio.com.ve/dolar para EUR, solo aceptar si trae clave explícita de euro/eur (no confundir con USD)
+      if (cur === 'EUR' && s.url.endsWith('/dolar') && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const hasEurKey = Object.keys(payload).some(k => /eur/i.test(k))
+          || (payload.data && typeof payload.data === 'object' && Object.keys(payload.data).some(k => /eur/i.test(k)))
+          || (payload.rates && typeof payload.rates === 'object' && Object.keys(payload.rates).some(k => /eur/i.test(k)));
+        if (!hasEurKey) continue;
+      }
+      const rate = extractRateFromPayload(payload, cur);
+      if (rate > 0) return {rate, currency: cur, source: s.src, provider: s.label};
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(`No se pudo obtener la tasa BCV (${cur}) desde la fuente principal ni el respaldo.${lastErr?.message ? ' (' + lastErr.message + ')' : ''}`);
+}
+
+function paintRateChip() {
+  if (S.bimoneda === false) { $('#rateChip').innerHTML = ''; return; }
+  $('#rateChip').innerHTML = S.rate
+    ? `<span class="price-tag">1 ${esc(curLabel())} = <b>${fmt(S.rate, 4)} ${esc(secSym())}</b><small>${S.mode === 'auto' ? 'BCV auto' : 'manual'}</small></span>`
+    : `<span class="bad">Sin tasa (${esc(curCode())})</span>`;
+}
+
+async function loadRate() {
+  const cur = activeRateCur();
+  const [set, rate, hist] = await Promise.all([
+    q(db.from('settings').select('rate_mode,bimoneda,base_currency,currency_symbol').eq('id', 1).single()),
+    q(db.rpc('current_rate', {p_currency: cur})),
+    q(db.from('exchange_rates').select('*').eq('currency', cur).order('rate_date', {ascending: false}).order('created_at', {ascending: false}).limit(10))
+  ]);
+  S.bimoneda = set?.bimoneda !== false;
+  S.mode = set?.rate_mode || 'auto';
+  S.rate = S.bimoneda ? (rate && Number(rate) > 0 ? Number(rate) : null) : 0;
+  S.rates = hist || [];
+  paintRateChip();
+}
+
+async function fetchBCV(targetCur = activeRateCur()) {
+  const res = await fetchBCVRateOnly(targetCur);
+  await q(db.from('exchange_rates').insert({currency: res.currency, rate: res.rate, rate_date: caracasDate(), source: res.source}));
+  return res;
+}
+
 async function autoRate() {
+  const cur = activeRateCur();
   if (S.bimoneda === false || S.mode !== 'auto' || !navigator.onLine) return;
-  const last = await q(db.from('exchange_rates').select('rate_date').eq('currency', 'USD').eq('source', 'bcv_auto').order('rate_date', {ascending: false}).limit(1));
-  if (last[0]?.rate_date === caracasDate()) return;
-  try { await fetchBCV(); await loadRate(); }
+  if (!['USD', 'EUR'].includes(cur)) return;
+  const last = await q(db.from('exchange_rates').select('rate_date,source').eq('currency', cur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(5));
+  const hasTodayAuto = (last || []).some(r => r.rate_date === caracasDate() && (r.source === 'bcv_auto' || r.source === 'bcv_backup'));
+  if (hasTodayAuto && S.rate > 0) return;
+  try { await fetchBCV(cur); await loadRate(); }
   catch (e) {}
 }
 
@@ -190,24 +300,58 @@ async function viewTasa() {
     $('#tsModBtn').onclick = () => { SUB.cfg = 'modulos'; go('configuracion'); };
     return;
   }
-  const rows = S.rates.map(r => `<tr><td>${r.rate_date}</td><td class="n">${fmt(r.rate, 4)}</td><td>${r.source === 'bcv_auto' ? 'BCV automática' : 'Manual'}</td></tr>`).join('');
+  const cur = activeRateCur();
+  const currs = await db.from('currencies').select('*').eq('active', true).order('id').then(r => r.error ? [] : (r.data || []));
+  const pickCurrs = currs.filter(c => String(c.code || '').toUpperCase() !== 'VES');
+  const bcvSupported = ['USD', 'EUR'].includes(cur);
+  const srcLabel = (s) => s === 'bcv_auto' ? 'BCV automática' : s === 'bcv_backup' ? 'BCV respaldo' : 'Manual';
+  const rows = S.rates.map(r => `<tr><td>${r.rate_date}</td><td class="n">${fmt(r.rate, 4)}</td><td>${srcLabel(r.source)}</td></tr>`).join('');
   $('#view').innerHTML = `
-  <div class="card"><h2>Tasa de cambio (${esc(secSym())} por 1 ${esc(curLabel())})</h2>
-    <p class="big">${S.rate ? fmtSec(S.rate, 4) : 'Sin tasa'}</p>
+  <div class="card stack">
+    <div>
+      <h2 style="margin-bottom:.25rem">Tasa predeterminada (${esc(secSym())} por 1 ${esc(curLabel())})</h2>
+      <small class="mut">La moneda que elijas como predeterminada es la que siempre se visualiza en la barra superior.</small>
+    </div>
+    ${pickCurrs.length > 1 ? `<div class="chips" id="tsCurPick">
+      ${pickCurrs.map(c => {
+        const code = String(c.code || '').toUpperCase();
+        const isOn = code === cur;
+        return `<button type="button" data-tcur="${esc(code)}" data-tsym="${esc(c.symbol || code)}" data-tname="${esc(c.name || code)}" class="${isOn ? 'on' : ''}">${esc(c.name || code)} (${esc(c.symbol || code)})${isOn ? ' · Activa' : ''}</button>`;
+      }).join('')}
+    </div>` : ''}
+    <p class="big" style="margin:.1rem 0">${S.rate ? fmtSec(S.rate, 4) : 'Sin tasa registrada'}</p>
     <div class="radios">
       <label><input type="radio" name="mode" value="auto" ${S.mode === 'auto' ? 'checked' : ''}> Automática (BCV)</label>
       <label><input type="radio" name="mode" value="manual" ${S.mode === 'manual' ? 'checked' : ''}> Manual</label></div>
-    <div class="row"><button class="btn ghost" data-act="bcv">Traer tasa BCV ahora</button></div>
-    <form id="rForm" class="row"><input name="rate" type="number" step="0.0001" min="0.0001" placeholder="Escribe la tasa manual" required><button class="btn" type="submit">Guardar tasa manual</button></form>
-    <p class="mut">Al guardar una tasa manual, el sistema pasa a modo manual y la usa en todo.</p></div>
-  <div class="card"><h2>Historial</h2>
-    ${rows ? `<div class="scroll"><table><thead><tr><th>Fecha</th><th class="n">Tasa</th><th>Origen</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="mut">Aún no hay tasas guardadas.</p>'}</div>`;
+    ${bcvSupported ? `<div class="row" style="margin:0"><button class="btn ghost" data-act="bcv">Traer tasa BCV (${esc(cur)}) ahora</button></div>
+    <small class="mut" style="display:block">Fuente principal: DolarApi BCV · Respaldo automático: datos.cromstudio.com.ve/dolar</small>` : `<p class="mut" style="margin:0">Para <b>${esc(cur)}</b> ingresa la tasa manual abajo.</p>`}
+    <form id="rForm" class="row" style="margin:0"><input name="rate" type="number" step="0.0001" min="0.0001" placeholder="Escribe la tasa manual (${esc(secSym())} por 1 ${esc(curLabel())})" required><button class="btn" type="submit">Guardar tasa manual</button></form>
+    <p class="mut" style="margin:0">Al guardar una tasa manual, el sistema pasa a modo manual y la usa en todo.</p>
+  </div>
+  <div class="card"><h2>Historial (${esc(cur)})</h2>
+    ${rows ? `<div class="scroll"><table><thead><tr><th>Fecha</th><th class="n">Tasa</th><th>Origen</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="mut">Aún no hay tasas guardadas para esta moneda.</p>'}</div>`;
+
+  if ($('#tsCurPick')) {
+    $('#tsCurPick').onclick = (e) => {
+      const b = e.target.closest('[data-tcur]'); if (!b) return;
+      const nextCode = b.dataset.tcur;
+      if (nextCode === cur) return;
+      run(async () => {
+        if (typeof setDefaultBaseCurrency === 'function') {
+          await setDefaultBaseCurrency({code: nextCode, symbol: b.dataset.tsym, name: b.dataset.tname});
+        }
+        toast(`Moneda y tasa predeterminada: ${b.dataset.tname} (${b.dataset.tsym})`);
+        render();
+      });
+    };
+  }
   $('#rForm').onsubmit = (e) => {
     e.preventDefault();
     const rate = +new FormData(e.target).get('rate');
     run(async () => {
-      await q(db.from('exchange_rates').insert({currency: 'USD', rate, rate_date: caracasDate(), source: 'manual'}));
+      await q(db.from('exchange_rates').insert({currency: activeRateCur(), rate, rate_date: caracasDate(), source: 'manual'}));
       await q(db.from('settings').update({rate_mode: 'manual', updated_at: new Date().toISOString()}).eq('id', 1));
+      await loadRate();
       toast('Tasa manual guardada y activada'); render();
     });
   };
@@ -232,7 +376,7 @@ $('#view').addEventListener('click', (e) => {
   const t = e.target.closest('[data-act]'); if (!t) return;
   const {act} = t.dataset;
   run(async () => {
-    if (act === 'bcv') { const r = await fetchBCV(); await loadRate(); toast('Tasa BCV guardada: ' + fmt(r, 4) + ' Bs'); render(); }
+    if (act === 'bcv') { const res = await fetchBCV(); await loadRate(); toast(`Tasa BCV (${res.currency}) guardada: ${fmt(res.rate, 4)} ${secSym()}${res.source === 'bcv_backup' ? ' · vía respaldo' : ''}`); render(); }
   });
 });
 $('#view').addEventListener('change', (e) => {

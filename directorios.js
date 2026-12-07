@@ -46,9 +46,10 @@ const DIRS = {
   impuestos: {label: 'Impuestos', desc: 'Alícuotas de IVA y valor por defecto en facturas', table: 'taxes', order: 'name', fields: [
     {k: 'name', l: 'Nombre', req: 1}, {k: 'percent', l: 'Porcentaje', type: 'number', req: 1}, {k: 'is_default', l: 'Aplicar por defecto', type: 'check'}],
     title: r => r.name, sub: r => `${qty(r.percent)}%${r.is_default ? ' | por defecto' : ''}`},
-  monedas: {label: 'Monedas', desc: 'Divisas configuradas en el sistema', table: 'currencies', order: 'code', fields: [
-    {k: 'code', l: 'Código (USD)', req: 1}, {k: 'name', l: 'Nombre', req: 1}, {k: 'symbol', l: 'Símbolo'}],
-    title: r => `${r.code} - ${r.name}`, sub: r => r.is_base ? 'Moneda base' : ''}
+  monedas: {label: 'Monedas', desc: 'Divisas del sistema (Dólar, Euro, Bolívar) y moneda predeterminada', table: 'currencies', order: 'code', fields: [
+    {k: 'code', l: 'Código (ej: USD, EUR)', req: 1}, {k: 'name', l: 'Nombre', req: 1}, {k: 'symbol', l: 'Símbolo (ej: $, €)'},
+    {k: 'is_base', l: 'Usar como moneda y tasa predeterminada (barra superior)', type: 'check'}],
+    title: r => `${r.code} - ${r.name}${r.symbol ? ' (' + r.symbol + ')' : ''}`, sub: r => r.is_base ? 'Predeterminada · Tasa superior activa' : (String(r.code || '').toUpperCase() === 'VES' ? 'Moneda secundaria (Bs)' : 'Disponible')}
 };
 const DIR_LABELS = Object.fromEntries(Object.entries(DIRS).map(([k, c]) => [k, c.label]));
 const DIR_STATE = {hubQ: '', q: '', pType: 'all'};
@@ -150,6 +151,7 @@ async function viewDir(key) {
   const rows = await q(qb.order(c.order));
   const isParties = key === 'terceros';
   const isLists = key === 'listas';
+  const isCurrs = key === 'monedas';
 
   let debtMap = {};
   if (isParties) {
@@ -215,6 +217,23 @@ async function viewDir(key) {
           </div>
         </div>`;
       }
+      if (isCurrs) {
+        const codeUp = String(r.code || '').toUpperCase();
+        const isVes = codeUp === 'VES';
+        return `<div class="loan-item">
+          <button type="button" class="loan-item-main" data-id="${r.id}">
+            <span style="flex:1;min-width:140px">
+              <b>${esc(c.title(r))}</b>
+              <small style="display:block;color:var(--mut)">${esc(c.sub(r))}</small>
+            </span>
+            <span class="badge ${r.is_base ? 'ok' : (isVes ? '' : 'prep')}" style="flex:none">${r.is_base ? 'Predeterminada' : (isVes ? 'Secundaria' : 'Activa')}</span>
+          </button>
+          <div class="loan-item-foot">
+            <button type="button" class="lnk" data-id="${r.id}" style="font-size:.82rem;padding:0">Editar</button>
+            ${!r.is_base && !(isVes && S.bimoneda !== false) ? `<button type="button" class="btn ghost" data-curbase="${r.id}" data-nodelay="1" style="min-height:34px;padding:.2rem .75rem;font-size:.82rem">Usar como predeterminada</button>` : ''}
+          </div>
+        </div>`;
+      }
       const dm = isParties ? debtMap[r.id] : null;
       const right = dm && (dm.cxc || dm.cxp)
         ? `<span class="n" style="flex:none">
@@ -238,6 +257,20 @@ async function viewDir(key) {
   }
   if (!c.noAdd) $('#dAdd').onclick = () => run(() => isLists ? priceListForm(null) : dirForm(c, null));
   $('#dList').onclick = (e) => {
+    if (isCurrs) {
+      const cb = e.target.closest('[data-curbase]');
+      if (cb) {
+        const row = rows.find(r => String(r.id) === cb.dataset.curbase);
+        if (row) run(async () => {
+          if (typeof setDefaultBaseCurrency === 'function') {
+            await setDefaultBaseCurrency({code: row.code, symbol: row.symbol, name: row.name});
+          }
+          toast(`Moneda y tasa predeterminada: ${row.name} (${row.symbol || row.code})`);
+          render();
+        });
+        return;
+      }
+    }
     if (isLists) {
       const edB = e.target.closest('[data-pledit]');
       if (edB) {
@@ -393,13 +426,26 @@ async function dirForm(c, row) {
         }
       }
       if (c.table === 'payment_methods') await loadMethods();
-      if (c.table === 'currencies' && typeof loadModulesConfig === 'function') await loadModulesConfig();
+      if (c.table === 'currencies') {
+        const codeUp = String(obj.code || '').toUpperCase();
+        if (obj.is_base && typeof setDefaultBaseCurrency === 'function') {
+          await setDefaultBaseCurrency({code: codeUp, symbol: obj.symbol, name: obj.name});
+        } else {
+          if (typeof loadModulesConfig === 'function') await loadModulesConfig();
+          if (typeof loadRate === 'function') await loadRate();
+        }
+      }
       closeSheet(); toast('Guardado'); render();
     });
   };
   if (row && !c.noDel) $('#dDel').onclick = () => run(async () => {
+    if (c.table === 'currencies' && row.is_base) throw new Error('No puedes desactivar la moneda predeterminada. Elige otra como predeterminada primero.');
+    if (c.table === 'currencies' && String(row.code || '').toUpperCase() === 'VES' && S.bimoneda !== false) throw new Error('VES es la moneda secundaria del modo Bimoneda.');
     if (!confirm('¿Desactivar este registro?')) return;
-    await q(db.from(c.table).update({active: false}).eq('id', row.id)); if (c.table === 'payment_methods') await loadMethods(); closeSheet(); toast('Desactivado'); render();
+    await q(db.from(c.table).update({active: false}).eq('id', row.id));
+    if (c.table === 'payment_methods') await loadMethods();
+    if (c.table === 'currencies' && typeof loadModulesConfig === 'function') await loadModulesConfig();
+    closeSheet(); toast('Desactivado'); render();
   });
 }
 

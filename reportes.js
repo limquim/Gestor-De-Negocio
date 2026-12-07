@@ -697,7 +697,7 @@ async function alertasHtml() {
     q(db.from('ventas_resumen').select('id').eq('status', 'pendiente').lt('due_date', hoy)),
     db.from('products').select('id,category_id,sale_price_usd,avg_cost_usd,track_inventory,is_combo,expiry_date,product_categories(name,sells_regularly)').eq('active', true).eq('is_service', false).then(r => r.error ? q(db.from('products').select('id,sale_price_usd,avg_cost_usd').eq('active', true).eq('is_service', false)) : r.data),
     q(db.from('stock_actual').select('product_id,bajo_minimo')),
-    q(db.from('exchange_rates').select('rate_date').eq('currency', 'USD').order('rate_date', {ascending: false}).limit(1)),
+    q(db.from('exchange_rates').select('rate_date').eq('currency', typeof activeRateCur === 'function' ? activeRateCur() : curCode()).order('rate_date', {ascending: false}).limit(1)),
     q(db.from('cuentas_saldo').select('name,balance').eq('active', true)),
     q(db.from('production_orders').select('id').eq('status', 'en_proceso')),
     db.from('recurring_expenses').select('id,name,due_day,last_paid_ym').eq('active', true).then(r => r.error ? [] : (r.data || [])),

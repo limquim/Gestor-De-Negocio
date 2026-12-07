@@ -1,5 +1,5 @@
-// Service Worker — Gestor Emprendedor v38 (100% Local-First)
-const CACHE_NAME = 'gestor-emprendedor-v38';
+// Service Worker — Gestor Emprendedor v39 (100% Local-First)
+const CACHE_NAME = 'gestor-emprendedor-v39';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -69,7 +69,7 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.pathname.startsWith('/api/') || url.hostname.includes('dolarapi.com') || url.hostname.includes('googleapis.com') || url.hostname.includes('accounts.google.com') || url.hostname.includes('gstatic.com/gsi')) return;
+  if (url.pathname.startsWith('/api/') || url.hostname.includes('dolarapi.com') || url.hostname.includes('cromstudio.com.ve') || url.hostname.includes('googleapis.com') || url.hostname.includes('accounts.google.com') || url.hostname.includes('gstatic.com/gsi')) return;
 
   if (CDN_HOSTS.some(h => url.hostname.includes(h))) {
     event.respondWith((async () => {

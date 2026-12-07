@@ -220,6 +220,30 @@ const LDB = {
           await this.idbPut('kv', this.seqs, 'seqs');
         }
       }
+      // Migración única y no destructiva: incluir Euro (EUR) en la lista de monedas sin alterar la moneda predeterminada actual
+      if ((this.mem.settings || []).length > 0 && !this.meta.euroCurV415) {
+        const currs = this.mem.currencies || (this.mem.currencies = []);
+        const isBi = this.mem.settings[0]?.bimoneda !== false;
+        const hasCode = (cd) => currs.some(c => String(c.code || '').toUpperCase() === cd);
+        let changedCur = false;
+        if (!hasCode('EUR')) {
+          currs.push({id: this.nextId('currencies'), _uid: 'base_currencies_eur', code: 'EUR', name: 'Euro', symbol: '€', is_base: false, active: true});
+          changedCur = true;
+        }
+        if (isBi && !hasCode('USD')) {
+          currs.push({id: this.nextId('currencies'), _uid: 'base_currencies_usd', code: 'USD', name: 'Dólar estadounidense', symbol: '$', is_base: false, active: true});
+          changedCur = true;
+        }
+        if (isBi && !hasCode('VES')) {
+          currs.push({id: this.nextId('currencies'), _uid: 'base_currencies_ves', code: 'VES', name: 'Bolívar', symbol: 'Bs', is_base: false, active: true});
+          changedCur = true;
+        }
+        this.meta.euroCurV415 = true;
+        if (changedCur) {
+          await this.idbPut('tables', currs, 'currencies');
+          await this.idbPut('kv', this.seqs, 'seqs');
+        }
+      }
       // Cargar estado del motor Append-Only Log (epoch, cola pendiente, opIds aplicados y mapa de IDs)
       const savedSync = kv?.sync_state && typeof kv.sync_state === 'object' ? kv.sync_state : {};
       this.sync = {
@@ -731,15 +755,21 @@ const LDB = {
       id: 1, full_name: ownerName, role: 'admin', active: true, created_at: now
     }];
 
+    const baseCodeUp = String(baseCur || 'USD').toUpperCase();
     this.mem.currencies = bimoneda
       ? [
-          {id: 1, code: 'USD', name: 'Dólar estadounidense', symbol: '$', is_base: true, active: true},
-          {id: 2, code: 'VES', name: 'Bolívar', symbol: 'Bs', is_base: false, active: true}
+          {id: 1, code: 'USD', name: 'Dólar estadounidense', symbol: '$', is_base: baseCodeUp === 'USD', active: true},
+          {id: 2, code: 'EUR', name: 'Euro', symbol: '€', is_base: baseCodeUp === 'EUR', active: true},
+          {id: 3, code: 'VES', name: 'Bolívar', symbol: 'Bs', is_base: false, active: true},
+          ...(!['USD', 'EUR', 'VES'].includes(baseCodeUp) ? [{id: 4, code: baseCodeUp, name: opts.baseCurrencyName || baseCodeUp, symbol: opts.baseCurrencySymbol || '$', is_base: true, active: true}] : [])
         ]
-      : [{id: 1, code: baseCur, name: opts.baseCurrencyName || baseCur, symbol: opts.baseCurrencySymbol || '$', is_base: true, active: true}];
+      : [
+          {id: 1, code: baseCodeUp, name: opts.baseCurrencyName || baseCodeUp, symbol: opts.baseCurrencySymbol || '$', is_base: true, active: true},
+          ...(baseCodeUp !== 'EUR' ? [{id: 2, code: 'EUR', name: 'Euro', symbol: '€', is_base: false, active: true}] : [{id: 2, code: 'USD', name: 'Dólar estadounidense', symbol: '$', is_base: false, active: true}])
+        ];
 
     this.mem.exchange_rates = [{
-      id: 1, currency: 'USD', rate, rate_date: today, source: bimoneda ? (opts.rateSource || 'manual') : 'fixed', created_at: now
+      id: 1, currency: baseCodeUp, rate, rate_date: today, source: bimoneda ? (opts.rateSource || 'manual') : 'fixed', created_at: now
     }];
 
     this.mem.units = [
@@ -1987,8 +2017,9 @@ const LDB = {
     const taxes = this.mem.taxes || [];
 
     if (fnName === 'current_rate') {
-      const rates = (this.mem.exchange_rates || []).filter(r => r.currency === (P.p_currency || 'USD'));
-      if (!rates.length) return {data: 1, error: null};
+      const target = String(P.p_currency || this.mem.settings?.[0]?.base_currency || 'USD').toUpperCase();
+      const rates = (this.mem.exchange_rates || []).filter(r => String(r.currency || 'USD').toUpperCase() === target);
+      if (!rates.length) return {data: null, error: null};
       const sorted = [...rates].sort((a, b) => String(b.rate_date).localeCompare(String(a.rate_date)) || Number(b.id) - Number(a.id));
       return {data: Number(sorted[0].rate), error: null};
     }

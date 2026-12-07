@@ -74,9 +74,13 @@ async function loadModulesConfig() {
     S.flags = {planning: !!S.mods.planning, payroll: !!S.mods.payroll};
     S.bimoneda = s.bimoneda !== false;
 
-    const baseC = currs.find(c => c.is_base) || currs[0] || null;
-    const secC = currs.find(c => !c.is_base) || null;
-    S.baseCurrency = (baseC?.code || s.base_currency || 'USD').trim();
+    const baseC = currs.find(c => c.is_base)
+      || currs.find(c => String(c.code || '').toUpperCase() === String(s.base_currency || 'USD').toUpperCase())
+      || currs[0] || null;
+    const secC = currs.find(c => !c.is_base && String(c.code || '').toUpperCase() === 'VES')
+      || currs.find(c => !c.is_base && !['USD', 'EUR'].includes(String(c.code || '').toUpperCase()))
+      || currs.find(c => !c.is_base) || null;
+    S.baseCurrency = String(baseC?.code || s.base_currency || 'USD').trim().toUpperCase();
     S.curCode = S.baseCurrency;
     S.curSym = (baseC?.symbol || s.currency_symbol || '$').trim() || '$';
     S.curPos = s.currency_display || 'prefix';
@@ -96,6 +100,55 @@ async function loadModulesConfig() {
     S.secSym = 'Bs';
   }
   applyModsUI();
+  if (typeof paintRateChip === 'function') paintRateChip();
+}
+
+
+// Cambia la moneda/tasa predeterminada en settings y currencies sin duplicar filas y actualiza la barra superior
+async function setDefaultBaseCurrency({code, symbol, name = null, displayPos = null}) {
+  const nextCode = String(code || 'USD').trim().toUpperCase();
+  const preset = (typeof CUR_PRESETS !== 'undefined' ? CUR_PRESETS.find(p => p.code === nextCode) : null);
+  const nextSym = String(symbol || preset?.sym || (nextCode === 'EUR' ? '€' : nextCode === 'USD' ? '$' : nextCode)).trim();
+  const nextName = String(name || preset?.name?.replace(/\s*\([^)]*\)\s*$/, '') || (nextCode === 'EUR' ? 'Euro' : nextCode === 'USD' ? 'Dólar estadounidense' : nextCode)).trim();
+
+  const currs = await db.from('currencies').select('*').order('id').then(r => r.error ? [] : (r.data || []));
+  const existing = currs.find(c => String(c.code || '').toUpperCase() === nextCode);
+  for (const c of currs) {
+    if (c.is_base && (!existing || Number(c.id) !== Number(existing.id))) {
+      await q(db.from('currencies').update({is_base: false}).eq('id', c.id));
+    }
+  }
+  if (existing) {
+    await q(db.from('currencies').update({
+      code: nextCode,
+      symbol: nextSym,
+      ...(name ? {name: nextName} : {}),
+      is_base: true,
+      active: true
+    }).eq('id', existing.id));
+  } else {
+    await q(db.from('currencies').insert({
+      code: nextCode,
+      name: nextName,
+      symbol: nextSym,
+      is_base: true,
+      active: true
+    }));
+  }
+
+  const patch = {
+    base_currency: nextCode,
+    currency_symbol: nextSym,
+    updated_at: new Date().toISOString()
+  };
+  if (displayPos) patch.currency_display = displayPos;
+  await q(db.from('settings').update(patch).eq('id', 1));
+
+  await loadModulesConfig();
+  if (typeof loadRate === 'function') await loadRate();
+  if (S.bimoneda !== false && S.mode === 'auto' && navigator.onLine && typeof autoRate === 'function') {
+    await autoRate();
+  }
   if (typeof paintRateChip === 'function') paintRateChip();
 }
 
@@ -238,11 +291,7 @@ async function viewModulos() {
         ticket_show_rate: isBi,
         updated_at: new Date().toISOString()
       }).eq('id', 1));
-      if (baseC && baseC.id != null) {
-        await q(db.from('currencies').update({code: nextCode, symbol: nextSym}).eq('id', baseC.id));
-      }
-      await loadModulesConfig();
-      if (typeof loadRate === 'function') await loadRate();
+      await setDefaultBaseCurrency({code: nextCode, symbol: nextSym, displayPos: nextPos});
       toast('Módulos y moneda actualizados');
       render();
     });
@@ -306,6 +355,7 @@ function showOnboarding() {
     profile: 'tienda',
     mods: {...BIZ_PROFILES.tienda.mods},
     bimoneda: true,
+    baseCur: 'USD',
     rate: '',
     loadDemo: false
   };
@@ -364,16 +414,23 @@ function showOnboarding() {
         <p class="mut" style="margin:0">Tus datos se guardan de forma privada en este dispositivo y trabajan 100% sin internet.</p>
         <div class="stack" id="obCurMode" style="gap:.55rem">
           <button type="button" class="ob-pick ${ST.bimoneda ? 'on' : ''}" data-bi="1">
-            <b>Venezuela · USD + Bolívares (Bimoneda)</b>
-            <small>Precios en dólares, cobros en Bs o USD y tasa BCV automática o manual.</small>
+            <b>Venezuela · Divisa (USD o EUR) + Bolívares (Bimoneda)</b>
+            <small>Precios en dólares o euros, cobros en Bs o divisa y tasa BCV automática o manual.</small>
           </button>
           <button type="button" class="ob-pick ${!ST.bimoneda ? 'on' : ''}" data-bi="0">
             <b>Una sola moneda ($, €, S/, etc.)</b>
             <small>Ideal si cobras y llevas todo en una sola moneda sin conversión a Bs.</small>
           </button>
         </div>
-        ${ST.bimoneda ? `<label>Tasa inicial (Bs por 1 USD) — opcional
-          <input id="obRate" type="number" step="0.0001" min="0.0001" value="${esc(ST.rate)}" placeholder="Dejar vacío para traer tasa BCV automática">
+        ${ST.bimoneda ? `<div class="stack" style="gap:.4rem">
+          <small class="mut" style="font-weight:700">Moneda y tasa BCV predeterminada:</small>
+          <div class="chips" id="obBaseCur">
+            <button type="button" data-bc="USD" class="${ST.baseCur === 'USD' ? 'on' : ''}">Dólar ($ · USD)</button>
+            <button type="button" data-bc="EUR" class="${ST.baseCur === 'EUR' ? 'on' : ''}">Euro (€ · EUR)</button>
+          </div>
+        </div>
+        <label>Tasa inicial (Bs por 1 ${ST.baseCur === 'EUR' ? '€' : '$'}) — opcional
+          <input id="obRate" type="number" step="0.0001" min="0.0001" value="${esc(ST.rate)}" placeholder="Dejar vacío para traer tasa BCV (${ST.baseCur}) automática">
         </label>` : ''}
         <label class="chk">
           <input type="checkbox" id="obDemo" ${ST.loadDemo ? 'checked' : ''}>
@@ -429,10 +486,20 @@ function showOnboarding() {
         ST.bimoneda = b.dataset.bi === '1';
         drawStep();
       };
+      if ($('#obBaseCur')) {
+        $('#obBaseCur').onclick = (e) => {
+          const b = e.target.closest('[data-bc]'); if (!b) return;
+          ST.baseCur = b.dataset.bc;
+          drawStep();
+        };
+      }
       if ($('#obRate')) $('#obRate').oninput = (e) => { ST.rate = e.target.value; };
       $('#obDemo').onchange = (e) => { ST.loadDemo = e.target.checked; };
       $('#obPrev').onclick = () => { ST.step = 2; drawStep(); };
       $('#obFinish').onclick = () => run(async () => {
+        const chosenCur = ST.bimoneda ? (ST.baseCur || 'USD') : 'USD';
+        const chosenSym = chosenCur === 'EUR' ? '€' : '$';
+        const chosenName = chosenCur === 'EUR' ? 'Euro' : 'Dólar estadounidense';
         const manualRate = Number(ST.rate || 0);
         let initRate = ST.bimoneda ? (manualRate > 0 ? manualRate : 0) : 1;
         let rateSource = manualRate > 0 ? 'manual' : 'bcv_auto';
@@ -440,12 +507,10 @@ function showOnboarding() {
 
         if (ST.bimoneda && !(initRate > 0) && navigator.onLine) {
           try {
-            toast('Obteniendo tasa BCV del día...');
-            const res = await fetch('https://ve.dolarapi.com/v1/dolares/oficial');
-            if (res.ok) {
-              const j = await res.json();
-              const r = Number(j.promedio ?? j.venta);
-              if (r > 0) initRate = r;
+            toast(`Obteniendo tasa BCV (${chosenCur}) del día...`);
+            if (typeof fetchBCVRateOnly === 'function') {
+              const got = await fetchBCVRateOnly(chosenCur);
+              if (got?.rate > 0) { initRate = got.rate; rateSource = got.source || 'bcv_auto'; }
             }
           } catch (e) {}
         }
@@ -458,6 +523,9 @@ function showOnboarding() {
           profile: ST.profile,
           modules: ST.mods,
           bimoneda: ST.bimoneda,
+          baseCurrency: chosenCur,
+          baseCurrencySymbol: chosenSym,
+          baseCurrencyName: chosenName,
           rate: initRate,
           rateMode,
           rateSource,
