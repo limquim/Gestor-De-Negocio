@@ -152,6 +152,124 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
 }
 
 
+
+// Buscador compacto de fórmulas guardadas (sin listas desplegables largas)
+function mountRecipePicker({wrapEl, hiddenInput, recipes, pm, initialId = null, placeholder = 'Escribe para buscar fórmula o producto...', onChange}) {
+  if (!wrapEl || !hiddenInput) return {setSelected() {}, refresh() {}, focus() {}};
+  const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const findRec = (id) => (id != null && id !== '') ? (recipes.find(r => String(r.id) === String(id)) || null) : null;
+  const subOf = (r) => {
+    if (!r) return '';
+    const fp = pm[r.product_id];
+    const tot = (r.recipe_items || []).reduce((a, i) => a + Number(i.quantity || 0) * costOf(pm, i.product_id), 0);
+    const uCost = Number(r.yield_qty) > 0 ? tot / Number(r.yield_qty) : 0;
+    return [
+      fp ? `Fabrica: ${fp.name}` : '',
+      `Rinde ${qty(r.yield_qty)} ${fp?.unit || 'und'}`,
+      `${(r.recipe_items || []).length} mat.`,
+      uCost > 0 ? `${fmtCur(uCost)}/${fp?.unit || 'und'}` : ''
+    ].filter(Boolean).join(' · ');
+  };
+
+  let openSearch = !findRec(initialId);
+
+  const setVal = (id, opts = {}) => {
+    const found = findRec(id);
+    hiddenInput.value = found ? String(found.id) : '';
+    openSearch = !found;
+    paint();
+    if (!opts.silent && typeof onChange === 'function') onChange(found);
+  };
+
+  const paintResults = (rawQuery = '') => {
+    const resEl = wrapEl.querySelector('.fp-res');
+    if (!resEl) return;
+    const t = norm(rawQuery);
+    if (!t) {
+      resEl.innerHTML = '';
+      return;
+    }
+    const hits = recipes.filter(r => {
+      const fp = pm[r.product_id];
+      return norm(`${r.name || ''} ${fp?.name || ''} ${fp?.sku || ''} ${r.notes || ''}`).includes(t);
+    });
+    const shown = hits.slice(0, 6);
+    if (!shown.length) {
+      resEl.innerHTML = '<small class="mut" style="display:block;padding:.35rem .2rem">Sin fórmulas que coincidan con esa búsqueda.</small>';
+      return;
+    }
+    resEl.innerHTML = shown.map(r => `<button type="button" class="item fp-opt" data-frid="${r.id}">
+        <span><b>${esc(r.name)}</b><small>${esc(subOf(r))}</small></span>
+        <span class="mut">Elegir</span>
+      </button>`).join('') + (hits.length > shown.length
+      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${hits.length - shown.length} más · escribe más letras para afinar</small>`
+      : '');
+  };
+
+  const paint = () => {
+    const selR = findRec(hiddenInput.value);
+    if (selR && !openSearch) {
+      wrapEl.innerHTML = `<div class="fp-sel">
+        <div style="flex:1;min-width:130px">
+          <b>${esc(selR.name)}</b>
+          <small class="mut" style="display:block">${esc(subOf(selR))}</small>
+        </div>
+        <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+      </div>`;
+      const chg = wrapEl.querySelector('.fp-chg');
+      if (chg) chg.onclick = () => {
+        openSearch = true;
+        paint();
+        setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30);
+      };
+    } else {
+      wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.4rem">
+        <div class="row0" style="gap:.4rem">
+          <input type="search" class="fp-q" placeholder="${esc(placeholder)}" autocomplete="off" style="flex:1;margin:0">
+          ${selR ? '<button type="button" class="lnk fp-cancel" style="padding:0 .25rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
+        </div>
+        <div class="list fp-res" style="gap:.35rem"></div>
+      </div>`;
+      const qInp = wrapEl.querySelector('.fp-q');
+      const cancelB = wrapEl.querySelector('.fp-cancel');
+      if (qInp) {
+        qInp.oninput = (e) => paintResults(e.target.value);
+        qInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const first = wrapEl.querySelector('.fp-opt');
+            if (first) setVal(+first.dataset.frid);
+          } else if (e.key === 'Escape' && selR) {
+            e.preventDefault();
+            openSearch = false;
+            paint();
+          }
+        });
+      }
+      if (cancelB) cancelB.onclick = () => { openSearch = false; paint(); };
+      wrapEl.querySelector('.fp-res').onclick = (e) => {
+        const b = e.target.closest('.fp-opt');
+        if (b) setVal(+b.dataset.frid);
+      };
+    }
+  };
+
+  if (initialId && findRec(initialId)) {
+    hiddenInput.value = String(initialId);
+    openSearch = false;
+  } else {
+    hiddenInput.value = '';
+    openSearch = true;
+  }
+  paint();
+
+  return {
+    setSelected: setVal,
+    refresh: paint,
+    focus: () => setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 40)
+  };
+}
+
 function compatibleUnits(units, um, baseSym) {
   const base = um?.[baseSym];
   if (!base || !base.kind || !(Number(base.factor_to_base) > 0)) return [{symbol: baseSym || 'und', factor_to_base: 1}];
@@ -556,147 +674,586 @@ function formulaForm(r, D, copyFrom = null) {
   });
 }
 
-// ---------- Producir ----------
+// ---------- Producir (buscador de fórmulas sin desplegable + insumos flexibles, sustitución y subunidades) ----------
 async function viewProducir() {
-  const {products, recipes, pm, st} = await prData();
-  $('#view').innerHTML = `<div class="card stack">
-    <label>Tipo de producción<select id="pRec"><option value="">Selecciona una opción</option><option value="free">Fórmula de una sola vez</option>${recipes.map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></label>
-    <div id="pProdW" class="stack hidden" style="gap:.35rem">
-      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Producto que se fabrica</span>
-      <input type="hidden" id="pProd" value="">
-      <div id="pProdPicker"></div>
+  const {products, recipes, units, pm, um, st} = await prData();
+  const hasRecipes = recipes.length > 0;
+  let mode = hasRecipes ? 'formula' : 'free'; // 'formula' | 'free'
+  let curRec = null;
+  let rows = []; // {uid, pid, baseRecipeQty, planned, rawQty, unit, isExtra, touched}
+  let rowSeq = 1;
+
+  $('#view').innerHTML = `
+    <div class="card stack">
+      <div class="stack" style="gap:.35rem">
+        <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Tipo de producción</span>
+        <div class="chips" id="pModeChips">
+          <button type="button" data-pmode="formula" class="${mode === 'formula' ? 'on' : ''}">Usar fórmula guardada (${recipes.length})</button>
+          <button type="button" data-pmode="free" class="${mode === 'free' ? 'on' : ''}">Fórmula de una sola vez</button>
+        </div>
+      </div>
+
+      <div id="pRecW" class="stack ${mode === 'formula' ? '' : 'hidden'}" style="gap:.35rem">
+        <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Fórmula a fabricar</span>
+        <input type="hidden" id="pRec" value="">
+        ${hasRecipes
+          ? '<div id="pRecPicker"></div>'
+          : '<p class="mut" style="margin:0;font-size:.86rem">Aún no tienes fórmulas guardadas. Crea una en la pestaña <b>Fórmulas</b> o usa <b>Fórmula de una sola vez</b>.</p>'}
+      </div>
+
+      <div id="pProdW" class="stack ${mode === 'free' ? '' : 'hidden'}" style="gap:.35rem">
+        <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Producto que se fabrica</span>
+        <input type="hidden" id="pProd" value="">
+        <div id="pProdPicker"></div>
+      </div>
+
+      <div class="stack" style="gap:.35rem">
+        <label style="margin:0">Cantidad a producir <span id="pUnit" class="mut"></span>
+          <input id="pQty" type="number" step="0.001" min="0.001" placeholder="Ej: 10">
+        </label>
+        <div class="chips hidden" id="pBatchChips"></div>
+        <small class="mut hidden" id="pFinStock" style="display:block"></small>
+      </div>
     </div>
-    <label>Cantidad a producir <span id="pUnit" class="mut"></span><input id="pQty" type="number" step="0.001" min="0.001"></label></div>
-    <div class="card hidden" id="pBox"><h2>Materiales</h2><p class="mut" id="pHint"></p>
-      <div id="pMatSearchW" class="stack hidden" style="gap:.35rem;margin-bottom:.6rem">
-        <input id="pMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
+
+    <div class="card stack hidden" id="pBox">
+      <div class="title-row">
+        <h2 style="margin:0">Materiales del lote</h2>
+        <small class="mut" id="pMatCount">0 materiales</small>
+      </div>
+      <p class="mut" id="pHint" style="margin:0;font-size:.85rem"></p>
+
+      <div id="pMatSearchW" class="stack" style="gap:.35rem">
+        <input id="pMatQ" type="search" placeholder="Buscar material para agregar a este lote..." autocomplete="off" style="margin:0">
         <div class="list fp-res" id="pMatRes" style="gap:.35rem"></div>
       </div>
-      <div id="pLines" class="stack" style="gap:.5rem"></div><p id="pSum"></p>
-      <div id="pSaveW" class="stack hidden"><label class="chk"><input type="checkbox" id="pSave"> Guardar como fórmula para usarla otra vez</label>
-        <label id="pNameW" class="hidden">Nombre de la fórmula<input id="pName"></label></div>
-      <label>Nota<input id="pNotes" placeholder="Ej: lote 12"></label>
-      <div class="row"><button class="btn" id="pDraft">Crear orden (en proceso)</button><button class="btn ghost" id="pGo">Producir y finalizar</button></div></div>`;
-  let cur = null, free = false;
-  const fin = () => pm[free ? +$('#pProd').value : cur?.product_id];
-  const items = () => [...document.querySelectorAll('#pLines > div')].map(l => free
-    ? {product_id: +l.querySelector('[name=mp]')?.value || 0, planned: +l.querySelector('[name=mq]')?.value || 0, actual: +l.querySelector('[name=mq]')?.value || 0}
-    : {product_id: +l.dataset.pid, planned: +l.dataset.plan, actual: +l.querySelector('input')?.value || 0}).filter(i => i.product_id > 0 && (i.actual > 0 || !free));
-  const addFreeMat = (pid) => {
-    const p = pm[+pid];
-    if (!p) return;
-    const existing = [...document.querySelectorAll('#pLines .fm-card')].find(l => +l.querySelector('[name=mp]')?.value === Number(pid));
-    if (existing) {
-      const inp = existing.querySelector('[name=mq]');
-      if (inp) { inp.focus(); inp.select(); }
-      toast(`"${p.name}" ya está agregado`);
-      return;
-    }
-    const d = document.createElement('div');
-    d.className = 'fm-card stack';
-    d.innerHTML = `
-      <input type="hidden" name="mp" value="${p.id}">
-      <div class="fm-head">
-        <div style="flex:1;min-width:120px">
-          <b>${esc(p.name)}</b>
-          <small class="mut" style="display:block">${esc(formatPickerSub(p, 'material', st))}</small>
-        </div>
-        <button type="button" class="lnk bad" data-rm="1" title="Quitar" style="padding:0 .25rem;font-size:1.05rem;line-height:1">&times;</button>
+
+      <div id="pLines" class="stack" style="gap:.5rem"></div>
+      <div id="pResetW" class="hidden" style="text-align:right">
+        <button type="button" class="lnk" id="pResetBtn" style="padding:0;font-size:.82rem">Restablecer insumos según la fórmula</button>
       </div>
-      <label style="margin:0">Cantidad usada (${esc(p.unit || 'und')})<input name="mq" type="number" step="0.0001" min="0" placeholder="Ej: 1"></label>`;
-    $('#pLines').appendChild(d);
-    setTimeout(() => d.querySelector('[name=mq]')?.focus(), 30);
-    calc();
+
+      <div id="pSum" class="pf-auto-cost" style="display:block;line-height:1.45"></div>
+
+      <div id="pUpdRecW" class="hidden">
+        <label class="chk" style="margin:0">
+          <input type="checkbox" id="pUpdRec">
+          <span><b>Actualizar también la fórmula guardada</b><br><small class="mut">Guarda estos materiales y proporciones para futuras producciones (si lo dejas sin marcar, solo aplica a este lote).</small></span>
+        </label>
+      </div>
+
+      <div id="pSaveW" class="stack hidden" style="gap:.45rem">
+        <label class="chk" style="margin:0"><input type="checkbox" id="pSave"> Guardar como fórmula para usarla otra vez</label>
+        <label id="pNameW" class="hidden" style="margin:0">Nombre de la fórmula<input id="pName" placeholder="Ej: Desinfectante Pino 20L"></label>
+      </div>
+
+      <label style="margin:0">Nota / N.° de lote (opcional)<input id="pNotes" placeholder="Ej: lote 12"></label>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="pDraft">Crear orden (en proceso)</button>
+        <button type="button" class="btn ghost" id="pGo">Producir y finalizar</button>
+      </div>
+    </div>`;
+
+  const fin = () => pm[mode === 'free' ? +$('#pProd').value : curRec?.product_id];
+
+  const baseQtyOfRow = (row) => {
+    const p = pm[row.pid];
+    const baseU = p?.unit || row.unit || 'und';
+    return Math.round(convertQtyUnit(Number(row.rawQty || 0), row.unit || baseU, baseU, um) * 1000000) / 1000000;
   };
+
+  const hasRecipeDiff = () => {
+    if (mode !== 'formula' || !curRec) return false;
+    const n = +$('#pQty').value || 0;
+    if (!(n > 0)) return false;
+    const orig = curRec.recipe_items || [];
+    const activeRows = rows.filter(r => baseQtyOfRow(r) > 0.000001);
+    if (rows.some(r => r.isExtra) || activeRows.length !== orig.length) return true;
+    const factor = n / (Number(curRec.yield_qty) || 1);
+    return orig.some((oi, idx) => {
+      const r = rows[idx];
+      if (!r || Number(r.pid) !== Number(oi.product_id)) return true;
+      const expected = Math.round(Number(oi.quantity || 0) * factor * 10000) / 10000;
+      return Math.abs(baseQtyOfRow(r) - expected) > 0.0005;
+    });
+  };
+
+  const paintHeaderPreview = () => {
+    const fp = fin();
+    const n = +$('#pQty').value || 0;
+    $('#pUnit').textContent = fp ? `(${fp.unit})` : '';
+
+    // Chips rápidos de multiplicador de lote (×1, ×2, ×3, ×5) cuando hay fórmula elegida
+    const bc = $('#pBatchChips');
+    if (mode === 'formula' && curRec && Number(curRec.yield_qty) > 0) {
+      const y = Number(curRec.yield_qty);
+      const mults = [1, 2, 3, 5];
+      bc.classList.remove('hidden');
+      bc.innerHTML = mults.map(m => {
+        const val = Math.round(y * m * 1000) / 1000;
+        const isOn = Math.abs(n - val) < 0.0005;
+        return `<button type="button" data-bqty="${val}" class="${isOn ? 'on' : ''}">${m}× (${qty(val)} ${esc(fp?.unit || 'und')})</button>`;
+      }).join('');
+    } else {
+      bc.classList.add('hidden');
+      bc.innerHTML = '';
+    }
+
+    // Vista previa de stock del producto terminado
+    const fs = $('#pFinStock');
+    if (fp) {
+      fs.classList.remove('hidden');
+      if (isUntracked(fp)) {
+        fs.innerHTML = `Producto sin control de inventario`;
+      } else {
+        const curSt = Number(st[fp.id] || 0);
+        const nextSt = Math.round((curSt + Math.max(0, n)) * 1000) / 1000;
+        fs.innerHTML = n > 0
+          ? `Stock actual de <b>${esc(fp.name)}</b>: <b>${qty(curSt)} ${esc(fp.unit)}</b> → quedará en <b class="in">${qty(nextSt)} ${esc(fp.unit)}</b>`
+          : `Stock actual de <b>${esc(fp.name)}</b>: <b>${qty(curSt)} ${esc(fp.unit)}</b>`;
+      }
+    } else {
+      fs.classList.add('hidden');
+      fs.innerHTML = '';
+    }
+  };
+
   const calc = () => {
-    if (!fin()) return 0;
-    let tot = 0, theo = 0, miss = false; const lack = [];
-    items().forEach(i => {
-      const p = pm[i.product_id], untracked = isUntracked(p), c = costOf(pm, i.product_id);
-      tot += i.actual * c; theo += i.planned * c;
-      if (!c && !untracked && i.actual > 0) miss = true;
+    const fp = fin();
+    if (!fp) return 0;
+    let tot = 0, theo = 0, miss = false;
+    const lack = [];
+    const n = +$('#pQty').value || 1;
+
+    rows.forEach(r => {
+      const p = pm[r.pid];
+      const untracked = isUntracked(p);
+      const c = costOf(pm, r.pid);
+      const actualBase = baseQtyOfRow(r);
+      const planBase = Number(r.planned || 0);
+      tot += actualBase * c;
+      theo += planBase * c;
+      if (!c && !untracked && actualBase > 0) miss = true;
+
+      let sh = 0;
       if (!untracked) {
-        const sh = i.actual - (st[i.product_id] || 0);
-        if (sh > 0.0005) lack.push(`${p?.name} (faltan ${qty(sh)})`);
+        sh = actualBase - (st[r.pid] || 0);
+        if (sh > 0.0005) lack.push(`${p?.name} (faltan ${qty(sh)} ${p?.unit || ''})`);
+      }
+
+      // Actualizar texto en vivo de la tarjeta sin destruir el foco del input
+      const card = document.querySelector(`#pLines .fm-card[data-ruid="${r.uid}"]`);
+      if (card) {
+        const convEl = card.querySelector('.fconv');
+        const dispEl = card.querySelector('.pm-disp');
+        const baseU = p?.unit || 'und';
+        if (dispEl) {
+          if (untracked) {
+            dispEl.innerHTML = 'Insumo sin inventario';
+          } else if (sh > 0.0005) {
+            dispEl.innerHTML = `Disp: ${qty(st[r.pid] || 0)} ${esc(baseU)} · <span class="bad"><b>Faltan ${qty(sh)} ${esc(baseU)}</b></span>`;
+          } else {
+            dispEl.innerHTML = `Disp: <b>${qty(st[r.pid] || 0)} ${esc(baseU)}</b>`;
+          }
+        }
+        if (convEl) {
+          const parts = [];
+          if ((r.unit || baseU) !== baseU && Number(r.rawQty || 0) > 0) parts.push(`= ${qty(actualBase)} ${baseU}`);
+          if (mode === 'formula' && !r.isExtra) parts.push(`Teórico: ${qty(planBase)} ${baseU}`);
+          const subCost = actualBase * c;
+          if (subCost > 0) parts.push(`Subtotal: ${fmtCur(subCost, 4)}`);
+          convEl.textContent = parts.join(' · ');
+        }
       }
     });
-    const n = +$('#pQty').value || 1, diff = tot - theo;
-    $('#pSum').innerHTML = costLine(tot, tot / n, fin(), pm)
-      + (free ? '' : `<br><span class="mut">Según la fórmula: ${fmtCur(theo)} | Diferencia: ${diff >= 0 ? '+' : ''}${fmtCur(diff)}</span>`)
+
+    const cntEl = $('#pMatCount');
+    if (cntEl) {
+      const extras = rows.filter(r => r.isExtra).length;
+      cntEl.textContent = `${rows.length} ${rows.length === 1 ? 'material' : 'materiales'}${extras ? ` (${extras} extra)` : ''}`;
+    }
+
+    const diff = tot - theo;
+    const isDiff = hasRecipeDiff();
+    $('#pResetW').classList.toggle('hidden', !(mode === 'formula' && curRec && isDiff));
+    $('#pUpdRecW').classList.toggle('hidden', !(mode === 'formula' && curRec && isDiff));
+    if (!isDiff && $('#pUpdRec')) $('#pUpdRec').checked = false;
+
+    $('#pSum').innerHTML = costLine(tot, tot / n, fp, pm)
+      + (mode === 'free' ? '' : `<br><span class="mut">Según la fórmula: ${fmtCur(theo)} | Diferencia: ${diff >= 0 ? '+' : ''}${fmtCur(diff)}</span>`)
       + (miss ? '<br><span class="warn">Algún material con inventario no tiene costo: el costo puede estar incompleto.</span>' : '')
       + (lack.length ? `<br><span class="warn">Inventario insuficiente: ${esc(lack.join(', '))}</span>` : '');
     return lack.length;
   };
-  const build = () => {
-    const v = $('#pRec').value, n = +$('#pQty').value;
-    free = v === 'free'; cur = free ? null : recipes.find(x => String(x.id) === v) || null;
-    $('#pProdW').classList.toggle('hidden', !free); $('#pSaveW').classList.toggle('hidden', !free); $('#pMatSearchW').classList.toggle('hidden', !free);
-    $('#pUnit').textContent = fin() ? '(' + fin().unit + ')' : '';
-    const ok = (cur || (free && !!fin())) && n > 0;
-    $('#pBox').classList.toggle('hidden', !ok);
-    if (!ok) return;
-    $('#pHint').textContent = free ? 'Busca los materiales arriba y escribe la cantidad que usas de cada uno.' : 'Si usaste más o menos que lo teórico, corrige la cantidad real.';
-    if (free) { if (!document.querySelector('#pLines .fm-card')) $('#pLines').innerHTML = ''; }
-    else $('#pLines').innerHTML = cur.recipe_items.map(i => {
-      const p = pm[i.product_id], plan = Math.round(i.quantity * (n / cur.yield_qty) * 10000) / 10000;
-      const dispTxt = isUntracked(p) ? 'Insumo sin inventario' : `Disponible: ${qty(st[i.product_id] || 0)}`;
-      return `<div class="pl" data-pid="${i.product_id}" data-plan="${plan}"><div><b>${esc(p?.name)}</b><small>Teórico: ${qty(plan)} ${esc(p?.unit)} | ${dispTxt}</small></div>
-        <label>Real usado<input type="number" step="0.0001" min="0" value="${plan}"></label></div>`;
+
+  const closeSwapBox = (cardEl) => {
+    const box = cardEl?.querySelector('.fm-swap');
+    if (!box) return;
+    box.classList.add('hidden');
+    box.innerHTML = '';
+  };
+
+  const openSwapBox = (cardEl, row) => {
+    const box = cardEl?.querySelector('.fm-swap');
+    if (!box) return;
+    if (!box.classList.contains('hidden')) { closeSwapBox(cardEl); return; }
+    document.querySelectorAll('#pLines .fm-card').forEach(x => { if (x !== cardEl) closeSwapBox(x); });
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="row0" style="gap:.4rem">
+        <input type="search" class="fm-swap-q" placeholder="Buscar insumo de reemplazo para este lote..." autocomplete="off" style="flex:1;margin:0">
+        <button type="button" class="lnk fm-swap-cancel" style="padding:0 .25rem;font-size:.82rem">Cancelar</button>
+      </div>
+      <div class="list fp-res fm-swap-res" style="gap:.3rem"></div>`;
+    const qInp = box.querySelector('.fm-swap-q');
+    const resEl = box.querySelector('.fm-swap-res');
+    const paintSwap = (query) => {
+      const t = String(query || '').trim();
+      if (!t) { resEl.innerHTML = ''; return; }
+      const {shown, total} = searchProdMatches(products, t, 'material', 6);
+      if (!shown.length) {
+        resEl.innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+        return;
+      }
+      resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-swpid="${p.id}">
+          <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
+          <span class="mut">Usar</span>
+        </button>`).join('') + (total > shown.length
+        ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>`
+        : '');
+    };
+    const applySwap = (newPid) => {
+      const np = pm[newPid];
+      if (!np) return;
+      row.pid = newPid;
+      row.touched = true;
+      const opts = compatibleUnits(units, um, np.unit || 'und');
+      if (!opts.some(u => u.symbol === row.unit)) row.unit = np.unit || 'und';
+      drawRows();
+      toast(`Material sustituido por "${np.name}" en este lote`);
+    };
+    qInp.oninput = (e) => paintSwap(e.target.value);
+    qInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const first = resEl.querySelector('[data-swpid]');
+        if (first) applySwap(+first.dataset.swpid);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSwapBox(cardEl);
+      }
+    });
+    box.querySelector('.fm-swap-cancel').onclick = () => closeSwapBox(cardEl);
+    resEl.onclick = (e) => {
+      const b = e.target.closest('[data-swpid]');
+      if (b) applySwap(+b.dataset.swpid);
+    };
+    setTimeout(() => qInp.focus(), 30);
+  };
+
+  const drawRows = (focusUid = null) => {
+    const wrap = $('#pLines');
+    if (!rows.length) {
+      wrap.innerHTML = '<p class="mut" style="margin:.1rem 0;font-size:.86rem">Busca un material arriba y tócalo para agregarlo a este lote.</p>';
+      calc();
+      return;
+    }
+    wrap.innerHTML = rows.map(r => {
+      const p = pm[r.pid];
+      const baseU = p?.unit || 'und';
+      const opts = compatibleUnits(units, um, baseU);
+      const chosenU = opts.some(u => u.symbol === r.unit) ? r.unit : baseU;
+      r.unit = chosenU;
+      const tag = mode === 'formula'
+        ? (r.isExtra ? '<span class="badge prep" style="font-size:.68rem;margin-left:.35rem">Extra</span>' : '<span class="badge ok" style="font-size:.68rem;margin-left:.35rem">Fórmula</span>')
+        : '';
+      return `<div class="fm-card stack" data-ruid="${r.uid}">
+        <div class="fm-head">
+          <div style="flex:1;min-width:120px">
+            <b>${esc(p?.name || ('Material #' + r.pid))}</b>${tag}
+            <small class="mut pm-disp" style="display:block"></small>
+          </div>
+          <div class="row0" style="gap:.35rem;flex:none">
+            <button type="button" class="lnk pm-chg" data-nodelay="1" style="padding:0 .2rem;font-size:.8rem">Cambiar</button>
+            <button type="button" class="lnk bad" data-rm="1" title="Quitar del lote" style="padding:0 .25rem;font-size:1.05rem;line-height:1">&times;</button>
+          </div>
+        </div>
+        <div class="fm-swap stack hidden" style="gap:.35rem"></div>
+        <div class="fm-qty-row">
+          <label style="margin:0">Real usado<input name="mq" type="number" step="0.0001" min="0" value="${r.rawQty !== '' && r.rawQty != null ? r.rawQty : ''}" placeholder="Ej: 1"></label>
+          <label style="margin:0">Unidad<select name="mu" ${opts.length <= 1 ? 'disabled' : ''}>${opts.map(u => `<option value="${esc(u.symbol)}" ${u.symbol === chosenU ? 'selected' : ''}>${esc(u.symbol)}</option>`).join('')}</select></label>
+        </div>
+        <small class="mut fconv"></small>
+      </div>`;
     }).join('');
     calc();
+    if (focusUid != null) {
+      setTimeout(() => {
+        const inp = document.querySelector(`#pLines .fm-card[data-ruid="${focusUid}"] [name=mq]`);
+        if (inp) { inp.focus(); inp.select(); }
+      }, 30);
+    }
   };
+
+  const loadRowsFromRecipe = (n) => {
+    if (!curRec) { rows = []; return; }
+    const factor = n / (Number(curRec.yield_qty) || 1);
+    rows = (curRec.recipe_items || []).map(i => {
+      const p = pm[i.product_id];
+      const plan = Math.round(Number(i.quantity || 0) * factor * 10000) / 10000;
+      return {
+        uid: rowSeq++,
+        pid: Number(i.product_id),
+        baseRecipeQty: Number(i.quantity || 0),
+        planned: plan,
+        rawQty: plan,
+        unit: p?.unit || 'und',
+        isExtra: false,
+        touched: false
+      };
+    });
+  };
+
+  const rescaleRecipeRows = (n) => {
+    if (mode !== 'formula' || !curRec) return;
+    const factor = n / (Number(curRec.yield_qty) || 1);
+    rows.forEach(r => {
+      if (r.isExtra || r.baseRecipeQty == null) return;
+      const plan = Math.round(r.baseRecipeQty * factor * 10000) / 10000;
+      r.planned = plan;
+      if (!r.touched) {
+        const p = pm[r.pid];
+        const baseU = p?.unit || 'und';
+        r.rawQty = Math.round(convertQtyUnit(plan, baseU, r.unit || baseU, um) * 10000) / 10000;
+      }
+    });
+  };
+
+  const addMatToBatch = (pid) => {
+    const p = pm[+pid];
+    if (!p) return;
+    const existing = rows.find(r => Number(r.pid) === Number(pid));
+    if (existing) {
+      const inp = document.querySelector(`#pLines .fm-card[data-ruid="${existing.uid}"] [name=mq]`);
+      if (inp) { inp.focus(); inp.select(); }
+      toast(`"${p.name}" ya está en este lote`);
+      return;
+    }
+    const nr = {
+      uid: rowSeq++,
+      pid: Number(p.id),
+      baseRecipeQty: null,
+      planned: 0,
+      rawQty: '',
+      unit: p.unit || 'und',
+      isExtra: mode === 'formula',
+      touched: true
+    };
+    rows.push(nr);
+    drawRows(nr.uid);
+  };
+
+  const syncView = ({reloadRecipe = false} = {}) => {
+    const n = +$('#pQty').value || 0;
+    $('#pRecW').classList.toggle('hidden', mode !== 'formula');
+    $('#pProdW').classList.toggle('hidden', mode !== 'free');
+    $('#pSaveW').classList.toggle('hidden', mode !== 'free');
+    paintHeaderPreview();
+
+    const ok = (mode === 'formula' ? !!curRec : !!fin()) && n > 0;
+    $('#pBox').classList.toggle('hidden', !ok);
+    if (!ok) return;
+
+    $('#pHint').textContent = mode === 'free'
+      ? 'Busca los materiales arriba y escribe la cantidad usada (acepta g/kg y ml/L).'
+      : 'Puedes corregir las cantidades reales, cambiar un insumo o agregar materiales extra arriba solo para este lote.';
+
+    if (mode === 'formula') {
+      if (reloadRecipe || (!rows.length && curRec)) loadRowsFromRecipe(n);
+      else rescaleRecipeRows(n);
+    }
+    drawRows();
+  };
+
+  if (hasRecipes) {
+    mountRecipePicker({
+      wrapEl: $('#pRecPicker'),
+      hiddenInput: $('#pRec'),
+      recipes,
+      pm,
+      initialId: null,
+      placeholder: 'Escribe para buscar la fórmula o producto...',
+      onChange: (picked) => {
+        curRec = picked;
+        rows = [];
+        if (picked) {
+          $('#pQty').value = Number(picked.yield_qty || 1);
+        }
+        syncView({reloadRecipe: true});
+      }
+    });
+  }
+
   mountProductPicker({
     wrapEl: $('#pProdPicker'),
     hiddenInput: $('#pProd'),
     products,
     pm,
+    st,
+    mode: 'manufacture',
     initialId: null,
-    onChange: () => build()
+    placeholder: 'Escribe para buscar el producto que se fabrica...',
+    onChange: (picked) => {
+      if (picked && !$('#pQty').value) $('#pQty').value = '1';
+      syncView();
+    }
   });
-  $('#pRec').onchange = build; $('#pQty').oninput = build;
+
+  $('#pModeChips').onclick = (e) => {
+    const b = e.target.closest('[data-pmode]'); if (!b) return;
+    const next = b.dataset.pmode;
+    if (next === mode) return;
+    mode = next;
+    rows = [];
+    document.querySelectorAll('#pModeChips button').forEach(x => x.classList.toggle('on', x === b));
+    if (mode === 'formula' && curRec && !$('#pQty').value) $('#pQty').value = Number(curRec.yield_qty || 1);
+    syncView({reloadRecipe: mode === 'formula'});
+  };
+
+  $('#pBatchChips').onclick = (e) => {
+    const b = e.target.closest('[data-bqty]'); if (!b) return;
+    $('#pQty').value = b.dataset.bqty;
+    syncView();
+  };
+
+  $('#pQty').oninput = () => syncView();
+
   $('#pMatQ').oninput = (e) => {
     const t = e.target.value.trim();
     if (!t) { $('#pMatRes').innerHTML = ''; return; }
     const {shown, total} = searchProdMatches(products, t, 'material', 6);
-    $('#pMatRes').innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-paddm="${p.id}">
+    if (!shown.length) {
+      $('#pMatRes').innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+      return;
+    }
+    const existingIds = new Set(rows.map(r => Number(r.pid)));
+    $('#pMatRes').innerHTML = shown.map(p => {
+      const added = existingIds.has(Number(p.id));
+      return `<button type="button" class="item fp-opt" data-paddm="${p.id}">
         <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
-        <span class="mut">+ Agregar</span>
-      </button>`).join('') + (total > shown.length ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>` : '')
-      || '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+        <span class="${added ? 'badge ok' : 'mut'}" style="${added ? 'font-size:.7rem' : ''}">${added ? 'En lote' : '+ Agregar'}</span>
+      </button>`;
+    }).join('') + (total > shown.length ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>` : '');
   };
   $('#pMatQ').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       const first = $('#pMatRes')?.querySelector('[data-paddm]');
-      if (first) { addFreeMat(+first.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
+      if (first) { addMatToBatch(+first.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
     }
   });
   $('#pMatRes').onclick = (e) => {
     const b = e.target.closest('[data-paddm]');
-    if (b) { addFreeMat(+b.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
+    if (b) { addMatToBatch(+b.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
   };
-  $('#pLines').addEventListener('input', calc); $('#pLines').addEventListener('change', calc);
-  $('#pLines').addEventListener('click', (e) => {
-    const rm = e.target.closest('[data-rm]');
-    if (rm) { rm.closest('.fm-card')?.remove(); calc(); }
+
+  $('#pLines').addEventListener('input', (e) => {
+    if (e.target.name !== 'mq') return;
+    const card = e.target.closest('.fm-card');
+    const r = rows.find(x => String(x.uid) === card?.dataset.ruid);
+    if (!r) return;
+    r.rawQty = e.target.value;
+    r.touched = true;
+    calc();
   });
+  $('#pLines').addEventListener('change', (e) => {
+    if (e.target.name !== 'mu') return;
+    const card = e.target.closest('.fm-card');
+    const r = rows.find(x => String(x.uid) === card?.dataset.ruid);
+    if (!r) return;
+    r.unit = e.target.value;
+    calc();
+  });
+  $('#pLines').addEventListener('click', (e) => {
+    const card = e.target.closest('.fm-card');
+    if (!card) return;
+    const r = rows.find(x => String(x.uid) === card.dataset.ruid);
+    if (!r) return;
+    if (e.target.closest('.pm-chg')) { openSwapBox(card, r); return; }
+    if (e.target.closest('[data-rm]')) {
+      rows = rows.filter(x => x.uid !== r.uid);
+      drawRows();
+    }
+  });
+
+  $('#pResetBtn').onclick = () => {
+    const n = +$('#pQty').value || Number(curRec?.yield_qty || 1);
+    loadRowsFromRecipe(n);
+    drawRows();
+    toast('Insumos restablecidos según la fórmula');
+  };
+
   $('#pSave').onchange = () => $('#pNameW').classList.toggle('hidden', !$('#pSave').checked);
+
   const goProd = (finish) => run(async () => {
-    const it = items(), n = +$('#pQty').value, saveF = free && $('#pSave').checked;
-    if (!it.length) throw new Error('Agrega al menos un material con su cantidad');
+    const n = +$('#pQty').value || 0;
+    if (!(n > 0)) throw new Error('Indica una cantidad a producir mayor que cero');
+    const it = rows
+      .map(r => {
+        const act = baseQtyOfRow(r);
+        return {product_id: Number(r.pid), planned: mode === 'free' ? act : Number(r.planned || 0), actual: act};
+      })
+      .filter(i => i.product_id > 0 && (i.actual > 0.000001 || (mode === 'formula' && i.planned > 0.000001)));
+
+    if (!it.some(i => i.actual > 0.000001)) throw new Error('Agrega al menos un material con cantidad usada mayor que cero');
+    const saveF = mode === 'free' && $('#pSave').checked;
     if (saveF && !$('#pName').value.trim()) throw new Error('Escribe un nombre para la fórmula');
     if (calc() && !confirm('Hay materiales con inventario insuficiente. ¿Registrar la producción de todos modos?')) return;
-    let rid = cur?.id;
-    if (free) {   // la fórmula de una sola vez se guarda oculta, solo para el historial
+
+    let rid = curRec?.id;
+    if (mode === 'free') {
       if (!(+$('#pProd').value)) throw new Error('Busca y selecciona el producto que se fabrica');
-      rid = await q(db.rpc('guardar_formula', {p_id: null, p_product_id: +$('#pProd').value, p_name: saveF ? $('#pName').value.trim() : 'Una sola vez ' + new Date().toLocaleDateString('es-VE'),
-        p_yield: n, p_notes: null, p_items: it.map(i => ({product_id: i.product_id, quantity: i.actual}))}));
+      const freeItems = it.filter(i => i.actual > 0.000001).map(i => ({product_id: i.product_id, quantity: i.actual}));
+      rid = await q(db.rpc('guardar_formula', {
+        p_id: null,
+        p_product_id: +$('#pProd').value,
+        p_name: saveF ? $('#pName').value.trim() : 'Una sola vez ' + new Date().toLocaleDateString('es-VE'),
+        p_yield: n,
+        p_notes: null,
+        p_items: freeItems
+      }));
       if (!saveF) await q(db.from('recipes').update({active: false}).eq('id', rid));
+    } else if (curRec && $('#pUpdRec')?.checked) {
+      // Actualizar la fórmula guardada escalando los consumos reales al rendimiento original de la receta
+      const y = Number(curRec.yield_qty || 1);
+      const scaleBack = y / n;
+      const updItems = it
+        .filter(i => i.actual > 0.000001)
+        .map(i => ({product_id: i.product_id, quantity: Math.round(i.actual * scaleBack * 1000000) / 1000000}));
+      if (updItems.length) {
+        await q(db.rpc('guardar_formula', {
+          p_id: curRec.id,
+          p_product_id: curRec.product_id,
+          p_name: curRec.name,
+          p_yield: y,
+          p_notes: curRec.notes || null,
+          p_items: updItems
+        }));
+      }
     }
-    const id = await q(db.rpc('crear_orden_produccion', {p_recipe_id: rid, p_qty: n, p_notes: $('#pNotes').value.trim() || null, p_items: it, p_finish: finish}));
-    toast(finish ? 'Producción #' + id + ' finalizada. Inventario y costos actualizados.' : 'Orden #' + id + ' creada en proceso. Puedes modificarla en Historial.'); render();
+
+    const id = await q(db.rpc('crear_orden_produccion', {
+      p_recipe_id: rid,
+      p_qty: n,
+      p_notes: $('#pNotes').value.trim() || null,
+      p_items: it,
+      p_finish: finish
+    }));
+    toast(finish ? 'Producción #' + id + ' finalizada. Inventario y costos actualizados.' : 'Orden #' + id + ' creada en proceso. Puedes modificarla en Historial.');
+    render();
   });
-  $('#pGo').onclick = () => goProd(true); $('#pDraft').onclick = () => goProd(false);
+
+  $('#pGo').onclick = () => goProd(true);
+  $('#pDraft').onclick = () => goProd(false);
 }
 
 // ---------- Hoja de lote en foto (WhatsApp / Descargar / Imprimir) ----------

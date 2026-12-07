@@ -2574,6 +2574,7 @@ const LDB = {
       const finish = !!P.p_finish;
       if (finish) {
         for (const it of pItems) {
+          if (!(Number(it.actual_qty) > 0.000001)) continue;
           const pr = prodById(it.product_id);
           await this.addInvMove(it.product_id, -it.actual_qty, Number(pr?.avg_cost_usd || 0), 'produccion_consumo', 'production', oid, P.p_notes || null);
         }
@@ -2598,7 +2599,10 @@ const LDB = {
         o.qty_produced = Number(P.p_qty); o.notes = P.p_notes || null; o.total_cost_usd = this.r2(tot);
         if (o.status === 'completada') {
           await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'production' && Number(m.ref_id) === oid)), false);
-          for (const it of pItems) await this.addInvMove(it.product_id, -it.actual_qty, Number(prodById(it.product_id)?.avg_cost_usd || 0), 'produccion_consumo', 'production', oid, o.notes);
+          for (const it of pItems) {
+            if (!(Number(it.actual_qty) > 0.000001)) continue;
+            await this.addInvMove(it.product_id, -it.actual_qty, Number(prodById(it.product_id)?.avg_cost_usd || 0), 'produccion_consumo', 'production', oid, o.notes);
+          }
           await this.addInvMove(o.product_id, o.qty_produced, o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, true);
         }
         await this.saveTable('production_orders', this.mem.production_orders);
@@ -2613,9 +2617,10 @@ const LDB = {
         const items = (this.mem.production_items || []).filter(x => Number(x.production_id) === oid);
         let tot = 0;
         for (const it of items) {
+          const aq = Number(it.actual_qty || 0);
           const uc = Number(prodById(it.product_id)?.avg_cost_usd || 0);
-          tot += Number(it.actual_qty) * uc;
-          await this.addInvMove(it.product_id, -Number(it.actual_qty), uc, 'produccion_consumo', 'production', oid, o.notes);
+          tot += aq * uc;
+          if (aq > 0.000001) await this.addInvMove(it.product_id, -aq, uc, 'produccion_consumo', 'production', oid, o.notes);
         }
         await this.addInvMove(o.product_id, Number(o.qty_produced), o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, true);
         o.status = 'completada'; o.total_cost_usd = this.r2(tot); o.produced_at = now;
@@ -2629,6 +2634,7 @@ const LDB = {
       if (o && o.status !== 'anulada') {
         if (o.status === 'completada') {
           for (const it of (this.mem.production_items || []).filter(x => Number(x.production_id) === oid)) {
+            if (!(Number(it.actual_qty) > 0.000001)) continue;
             await this.addInvMove(it.product_id, Number(it.actual_qty), null, 'ajuste', 'production', oid, 'Anulación producción #' + oid);
           }
           await this.addInvMove(o.product_id, -Number(o.qty_produced), null, 'ajuste', 'production', oid, 'Anulación producción #' + oid);
