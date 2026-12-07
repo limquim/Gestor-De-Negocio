@@ -283,3 +283,23 @@ input,select,textarea{max-width:100%}
 .evo-zero{display:block;width:100%;height:1px;background:var(--line)}
 .evo-col.sel .evo-half i{outline:2px solid color-mix(in srgb,var(--ink) 35%,transparent)}
 .evo-foot{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.35rem;margin-top:.45rem;padding-top:.4rem;border-top:1px solid var(--line);font-size:.82rem}
+
+/* Ficha de distribución del capital y filas de Saldos iniciales (Apertura) */
+.cap-hero{padding:.9rem 1rem;border-radius:14px;background:var(--bg);border:1px solid var(--line);border-left:5px solid var(--pri);display:grid;gap:.15rem}
+.cap-hero > small{color:var(--mut);font-weight:700;font-size:.78rem}
+.cap-hero > b{font-size:1.65rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums}
+.cap-growth{margin-top:.3rem;padding-top:.35rem;border-top:1px solid var(--line);font-size:.82rem}
+.cap-bar{display:flex;width:100%;height:14px;border-radius:99px;overflow:hidden;background:var(--line);gap:2px}
+.cap-bar i{display:block;height:100%;transition:width .25s ease}
+.cap-bar i.c-cash,.cap-dot.c-cash{background:var(--ok)}
+.cap-bar i.c-inv,.cap-dot.c-inv{background:var(--pri)}
+.cap-bar i.c-cxc,.cap-dot.c-cxc{background:var(--tag)}
+.cap-bar i.c-loan,.cap-dot.c-loan{background:#6366f1}
+.cap-leg{display:flex;flex-wrap:wrap;gap:.35rem .85rem;font-size:.8rem;color:var(--mut)}
+.cap-leg span{display:inline-flex;align-items:center;gap:.3rem}
+.cap-leg b{color:var(--ink)}
+.cap-dot{display:inline-block;width:9px;height:9px;border-radius:99px;flex:none}
+.ap-row{padding:.75rem .8rem;background:var(--bg);border:1px solid var(--line);border-radius:12px}
+.ap-row input{background:var(--card)}
+.ap-inv-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem}
+@media(max-width:440px){.ap-inv-grid{grid-template-columns:1fr 1fr}}

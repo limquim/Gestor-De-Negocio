@@ -352,6 +352,8 @@ const LDB = {
     else if (fnName === 'guardar_apertura_negocio') {
       (p.p_cuentas || []).forEach(c => add('accounts', c.id));
       (p.p_inventario || []).forEach(inv => add('products', inv.product_id));
+      (p.p_por_cobrar || p.p_cxc || []).forEach(x => { add('parties', x.customer_id); add('parties', x.party_id); });
+      (p.p_por_pagar || p.p_cxp || []).forEach(x => { add('parties', x.supplier_id); add('parties', x.party_id); });
     }
     else if (fnName === 'registrar_prestamo') { add('accounts', p.p_account_id); }
     else if (fnName === 'registrar_cuota_prestamo') { add('loans', p.p_loan_id); add('accounts', p.p_account_id); }
@@ -432,6 +434,14 @@ const LDB = {
     else if (fnName === 'guardar_apertura_negocio') {
       (p.p_cuentas || []).forEach(c => { if (c.id != null) c.id = mapId('accounts', c.id); });
       (p.p_inventario || []).forEach(inv => { if (inv.product_id != null) inv.product_id = mapId('products', inv.product_id); });
+      (p.p_por_cobrar || p.p_cxc || []).forEach(x => {
+        if (x.customer_id != null) x.customer_id = mapId('parties', x.customer_id);
+        if (x.party_id != null) x.party_id = mapId('parties', x.party_id);
+      });
+      (p.p_por_pagar || p.p_cxp || []).forEach(x => {
+        if (x.supplier_id != null) x.supplier_id = mapId('parties', x.supplier_id);
+        if (x.party_id != null) x.party_id = mapId('parties', x.party_id);
+      });
     }
     else if (fnName === 'registrar_prestamo') { if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id); }
     else if (fnName === 'registrar_cuota_prestamo') { p.p_loan_id = mapId('loans', p.p_loan_id); p.p_account_id = mapId('accounts', p.p_account_id); }
@@ -2598,19 +2608,30 @@ const LDB = {
       return {data: true, error: null};
     }
 
-    // ---- APERTURA DE NEGOCIO ----
+    // ---- APERTURA DE NEGOCIO (edición directa de saldos iniciales sin generar movimientos de ajuste extra) ----
     if (fnName === 'guardar_apertura_negocio') {
-      const fecha = P.p_fecha || today;
+      const fecha = P.p_fecha || this.mem.settings?.[0]?.fecha_apertura || today;
       for (const c of (P.p_cuentas || [])) {
         const a = accById(c.id);
         if (a) a.opening_balance = this.r2(c.opening_balance);
       }
-      await this.saveTable('accounts', this.mem.accounts || []);
+      await this.saveTable('accounts', this.mem.accounts || [], false);
 
       const curStock = this.computeView('stock_actual');
       let prodsDirty = false;
+      let invDirty = false;
+      const recalcPids = new Set();
+      let moves = this.mem.inventory_movements || [];
+      const apAnchorIso = (() => {
+        try {
+          const d = new Date(fecha + 'T00:05:00-04:00');
+          return isNaN(d.getTime()) ? now : d.toISOString();
+        } catch (e) { return now; }
+      })();
+
       for (const inv of (P.p_inventario || [])) {
-        const pr = prodById(inv.product_id);
+        const pid = Number(inv.product_id);
+        const pr = prodById(pid);
         if (pr) {
           if (inv.sale_price_usd != null && Number(inv.sale_price_usd) >= 0) {
             pr.sale_price_usd = this.r4(inv.sale_price_usd);
@@ -2622,22 +2643,86 @@ const LDB = {
             prodsDirty = true;
           }
         }
-        const st = curStock.find(s => Number(s.product_id) === Number(inv.product_id));
-        if (inv.stock != null) {
+        if (pr && (pr.track_inventory === false || pr.is_service || pr.is_combo)) continue;
+
+        const hasDirectInit = inv.initial_stock !== undefined && inv.initial_stock !== null;
+        if (hasDirectInit || P.p_replace_initial) {
+          // Modo edición directa: modifica el registro de apertura existente in-place (sin crear un movimiento adicional)
+          const targetInit = this.r3(Math.max(0, Number(hasDirectInit ? inv.initial_stock : inv.stock) || 0));
+          const hasCost = inv.unit_cost_usd != null && Number(inv.unit_cost_usd) >= 0;
+          const targetCost = hasCost ? this.r4(Number(inv.unit_cost_usd)) : Number(pr?.manual_cost_usd ?? pr?.avg_cost_usd ?? 0);
+
+          const apRows = moves
+            .filter(m => Number(m.product_id) === pid && m.ref_type === 'apertura')
+            .sort((a, b) => Number(a.id) - Number(b.id));
+
+          if (targetInit < 0.0004) {
+            if (apRows.length) {
+              const delIds = new Set(apRows.map(m => Number(m.id)));
+              moves = moves.filter(m => !delIds.has(Number(m.id)));
+              invDirty = true;
+              recalcPids.add(pid);
+            }
+          } else if (apRows.length) {
+            // Actualizar el registro original de apertura in-place y colapsar cualquier ajuste de apertura duplicado antiguo
+            const keep = apRows[0];
+            const extraIds = new Set(apRows.slice(1).map(m => Number(m.id)));
+            if (extraIds.size) {
+              moves = moves.filter(m => !extraIds.has(Number(m.id)));
+              invDirty = true;
+            }
+            if (Math.abs(Number(keep.quantity) - targetInit) >= 0.0004) {
+              keep.quantity = targetInit;
+              invDirty = true;
+            }
+            if (hasCost && Math.abs(Number(keep.unit_cost_usd ?? -1) - targetCost) >= 0.00005) {
+              keep.unit_cost_usd = targetCost;
+              invDirty = true;
+            }
+            keep.notes = 'Inventario inicial';
+            if (invDirty) recalcPids.add(pid);
+          } else {
+            // Primer dato de inventario inicial para este producto: crear un único registro de apertura
+            moves.push({
+              id: this.nextId('inventory_movements'),
+              _uid: this.genUid('inventory_movements'),
+              product_id: pid,
+              movement_type: 'ajuste',
+              quantity: targetInit,
+              unit_cost_usd: targetCost,
+              ref_type: 'apertura',
+              ref_id: null,
+              notes: 'Inventario inicial',
+              created_at: apAnchorIso
+            });
+            invDirty = true;
+            recalcPids.add(pid);
+          }
+        } else if (inv.stock != null) {
+          // Compatibilidad hacia atrás con sincronizaciones previas
+          const st = curStock.find(s => Number(s.product_id) === pid);
           const delta = this.r3(Number(inv.stock) - Number(st?.stock || 0));
           if (Math.abs(delta) >= 0.0004) {
-            await this.addInvMove(inv.product_id, delta, inv.unit_cost_usd, 'ajuste', 'apertura', null, 'Inventario inicial', inv.unit_cost_usd != null);
+            await this.addInvMove(pid, delta, inv.unit_cost_usd, 'ajuste', 'apertura', null, 'Inventario inicial', inv.unit_cost_usd != null);
+            moves = this.mem.inventory_movements || [];
           }
         }
       }
+      if (invDirty) {
+        this.mem.inventory_movements = moves;
+        await this.saveTable('inventory_movements', moves, false);
+      }
       if (prodsDirty) await this.saveTable('products', this.mem.products || [], false);
+      for (const pid of recalcPids) {
+        await this.recalcularCostos(pid);
+      }
 
       const findOrCreateParty = async (name, isCust, isSup) => {
         const nm = String(name || '').trim();
         if (!nm) return null;
         let p = (this.mem.parties || []).find(x => x.name.toLowerCase() === nm.toLowerCase());
         if (!p) {
-          p = {id: this.nextId('parties'), name: nm, is_customer: isCust, is_supplier: isSup, active: true, created_at: now};
+          p = {id: this.nextId('parties'), _uid: this.genUid('parties'), name: nm, is_customer: isCust, is_supplier: isSup, active: true, created_at: now};
           this.mem.parties.push(p);
           await this.saveTable('parties', this.mem.parties, false);
         } else {
@@ -2648,30 +2733,50 @@ const LDB = {
       };
 
       const cxcList = P.p_por_cobrar || P.p_cxc || [];
+      let salesAdded = false;
       for (const cxc of cxcList) {
         const amt = this.r2(cxc.amount_usd); if (!(amt > 0)) continue;
         const cid = cxc.customer_id || cxc.party_id || await findOrCreateParty(cxc.customer_name || cxc.party_name, true, false);
-        this.mem.sales.unshift({id: this.nextId('sales'), customer_id: cid, sale_date: fecha, doc_type: 'nota_entrega', iva_percent: 0, exchange_rate: rate, subtotal_usd: amt, discount_usd: 0, tax_usd: 0, total_usd: amt, status: 'pendiente', due_date: cxc.due_date || null, notes: 'Saldo inicial por cobrar' + (cxc.note ? ': ' + cxc.note : ''), created_at: now});
+        this.mem.sales.unshift({id: this.nextId('sales'), _uid: this.genUid('sales'), customer_id: cid, sale_date: fecha, doc_type: 'nota_entrega', iva_percent: 0, exchange_rate: rate, subtotal_usd: amt, discount_usd: 0, tax_usd: 0, total_usd: amt, status: 'pendiente', due_date: cxc.due_date || null, notes: 'Saldo inicial por cobrar' + (cxc.note ? ': ' + cxc.note : ''), created_at: now});
+        salesAdded = true;
       }
       const cxpList = P.p_por_pagar || P.p_cxp || [];
+      let pursAdded = false;
       for (const cxp of cxpList) {
         const amt = this.r2(cxp.amount_usd); if (!(amt > 0)) continue;
         const sid = cxp.supplier_id || cxp.party_id || await findOrCreateParty(cxp.supplier_name || cxp.party_name, false, true);
-        this.mem.purchases.unshift({id: this.nextId('purchases'), supplier_id: sid, purchase_date: fecha, currency: 'USD', exchange_rate: rate, subtotal_usd: amt, tax_usd: 0, apply_iva: false, iva_percent: 0, total_usd: amt, status: 'registrada', due_date: cxp.due_date || null, notes: 'Saldo inicial por pagar' + (cxp.note ? ': ' + cxp.note : ''), created_at: now});
+        this.mem.purchases.unshift({id: this.nextId('purchases'), _uid: this.genUid('purchases'), supplier_id: sid, purchase_date: fecha, currency: 'USD', exchange_rate: rate, subtotal_usd: amt, tax_usd: 0, apply_iva: false, iva_percent: 0, total_usd: amt, status: 'registrada', due_date: cxp.due_date || null, notes: 'Saldo inicial por pagar' + (cxp.note ? ': ' + cxp.note : ''), created_at: now});
+        pursAdded = true;
       }
-      await this.saveTable('sales', this.mem.sales || [], false);
-      await this.saveTable('purchases', this.mem.purchases || [], false);
+      if (salesAdded) await this.saveTable('sales', this.mem.sales || [], false);
+      if (pursAdded) await this.saveTable('purchases', this.mem.purchases || [], false);
 
-      const cajaUsd = this.computeView('cuentas_saldo').filter(a => a.active).reduce((s, a) => s + this.toUsdLocal(a.balance, a.currency, rate), 0);
-      const invUsd = this.computeView('stock_actual').reduce((s, x) => s + Number(x.valor_usd || 0), 0);
-      const cxcUsd = this.computeView('ventas_resumen').filter(v => v.status === 'pendiente').reduce((s, v) => s + Math.max(0, v.total_usd - v.paid_usd), 0);
-      const cxpUsd = this.computeView('compras_resumen').filter(c => c.status === 'registrada').reduce((s, c) => s + Math.max(0, c.total_usd - c.paid_usd), 0);
-      const cap = this.r2(cajaUsd + invUsd + cxcUsd - cxpUsd);
+      // Calcular el Capital Inicial REAL usando solo datos de apertura (sin mezclar ventas/ganancias posteriores)
+      const initCajaUsd = (this.mem.accounts || [])
+        .filter(a => a.active !== false)
+        .reduce((s, a) => s + this.toUsdLocal(Number(a.opening_balance || 0), a.currency, rate), 0);
+      const prodMapAp = new Map((this.mem.products || []).map(p => [Number(p.id), p]));
+      const initInvUsd = (this.mem.inventory_movements || [])
+        .filter(m => m.ref_type === 'apertura')
+        .reduce((s, m) => {
+          const pr = prodMapAp.get(Number(m.product_id));
+          if (!pr || pr.active === false || pr.is_service || pr.is_combo || pr.track_inventory === false) return s;
+          const uc = Number(m.unit_cost_usd ?? pr.manual_cost_usd ?? pr.avg_cost_usd ?? 0);
+          return s + Number(m.quantity || 0) * uc;
+        }, 0);
+      const initCxcUsd = (this.mem.sales || [])
+        .filter(v => v.status !== 'anulada' && /^saldo inicial por cobrar/i.test(String(v.notes || '')))
+        .reduce((s, v) => s + Number(v.total_usd || 0), 0);
+      const initCxpUsd = (this.mem.purchases || [])
+        .filter(b => b.status !== 'anulada' && /^saldo inicial por pagar/i.test(String(b.notes || '')))
+        .reduce((s, b) => s + Number(b.total_usd || 0), 0);
+
+      const cap = this.r2(initCajaUsd + initInvUsd + initCxcUsd - initCxpUsd);
       if (this.mem.settings?.[0]) {
         Object.assign(this.mem.settings[0], {apertura_completada: true, fecha_apertura: fecha, capital_inicial_usd: cap, updated_at: now});
         await this.saveTable('settings', this.mem.settings);
       }
-      return {data: {capital_inicial_usd: cap, caja_usd: this.r2(cajaUsd), inv_usd: this.r2(invUsd), cxc_usd: this.r2(cxcUsd), cxp_usd: this.r2(cxpUsd)}, error: null};
+      return {data: {capital_inicial_usd: cap, caja_usd: this.r2(initCajaUsd), inv_usd: this.r2(initInvUsd), cxc_usd: this.r2(initCxcUsd), cxp_usd: this.r2(initCxpUsd)}, error: null};
     }
 
 

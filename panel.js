@@ -174,7 +174,7 @@ async function viewInicio() {
     <button class="stat warn" id="pPend"><span>Te deben (por cobrar)</span><b>${U(mes.por_cobrar)}</b><span>${S.rate ? fmt(mes.por_cobrar * S.rate) + ' Bs a la tasa de hoy' : ''}</span></button>
     ${hasMod('purchases') ? `<button class="stat" id="pPag"><span>Debes (por pagar)</span><b>${U(mes.por_pagar)}</b><span>${S.rate ? fmt(mes.por_pagar * S.rate) + ' Bs a la tasa de hoy' : ''}</span></button>` : ''}
     ${loansOn && loansPay > 0.01 ? `<button class="stat bad" data-go="finanzas" onclick="SUB.fin='prestamos'"><span>Préstamos por pagar</span><b>${U(loansPay)}</b><span>${S.bimoneda !== false && S.rate ? fmtSec(loansPay * S.rate) + ' hoy' : 'Ver cuotas en Finanzas'}</span></button>` : ''}
-    <button class="stat" data-go="apertura"><span>Capital del negocio</span><b>${U(cap)}</b><span>${Number(set.capital_inicial_usd || 0) > 0 ? 'Inicial: ' + U(set.capital_inicial_usd) + ' | ' : ''}Toca para editar saldos iniciales</span></button></div>
+    <button class="stat" id="pCap"><span>Capital del negocio</span><b>${U(cap)}</b><span>${Number(set.capital_inicial_usd || 0) > 0 ? 'Inicial: ' + U(set.capital_inicial_usd) + ' · ' : ''}Ver distribución</span></button></div>
   <div class="card"><h2>Ventas de los últimos 14 días</h2><div class="dayb" id="pDayChart">${days.map(x => `<i data-day="${x}" data-val="${byDay[x] || 0}" style="height:${Math.max(3, (byDay[x] || 0) / (maxD || 1) * 100)}%" title="${dmy(x)}: ${fmtCur(byDay[x] || 0)}"></i>`).join('')}</div>
     <p class="mut" id="pDayInfo">${dmy(days[0])} a ${dmy(days[13])} · Total: <b>${U(quin.ingresos)}</b> · <small>Toca una barra para ver ese día</small></p></div>
   <div class="card"><h2>Lo que más ganancia te deja este mes</h2>${top.map(x => bar(x.name, +x.utilidad, maxP, U(+x.utilidad))).join('') || '<p class="mut">Aún no hay ventas este mes.</p>'}</div>
@@ -223,6 +223,78 @@ async function viewInicio() {
   });
   if ($('#pOpenTut')) $('#pOpenTut').onclick = () => { if (typeof openTutorial === 'function') openTutorial(0); };
   if ($('#pHideTut')) $('#pHideTut').onclick = () => { if (typeof markTutorialSeen === 'function') markTutorialSeen(); render(); };
+  if ($('#pCap')) $('#pCap').onclick = () => {
+    const capInit = Number(set.capital_inicial_usd || 0);
+    const diffCap = cap - capInit;
+    const diffPct = capInit > 0.01 ? Math.round((diffCap / capInit) * 100) : null;
+    const activosTot = caja + inv + Number(mes.por_cobrar || 0) + loansRec;
+    const pasivosTot = Number(mes.por_pagar || 0) + loansPay;
+
+    const segs = [
+      {lbl: 'Dinero en cuentas', val: Math.max(0, caja), cls: 'c-cash'},
+      {lbl: 'Inventario (a costo)', val: Math.max(0, inv), cls: 'c-inv'},
+      {lbl: 'Por cobrar a clientes', val: Math.max(0, Number(mes.por_cobrar || 0)), cls: 'c-cxc'},
+      ...(loansRec > 0.01 ? [{lbl: 'Préstamos otorgados', val: Math.max(0, loansRec), cls: 'c-loan'}] : [])
+    ];
+    const segSum = segs.reduce((a, x) => a + x.val, 0);
+
+    const barHtml = segSum > 0.01 ? `
+      <div class="stack" style="gap:.45rem">
+        <b style="font-size:.86rem">¿Dónde está invertido tu capital?</b>
+        <div class="cap-bar">
+          ${segs.filter(s => s.val > 0.005).map(s => {
+            const pct = Math.max(2, (s.val / segSum) * 100);
+            return `<i class="${s.cls}" style="width:${pct.toFixed(1)}%" title="${esc(s.lbl)}: ${U(s.val)}"></i>`;
+          }).join('')}
+        </div>
+        <div class="cap-leg">
+          ${segs.map(s => {
+            const pct = segSum > 0 ? Math.round((s.val / segSum) * 100) : 0;
+            return `<span><i class="cap-dot ${s.cls}"></i>${esc(s.lbl)}: <b>${pct}%</b></span>`;
+          }).join('')}
+        </div>
+      </div>` : '';
+
+    openSheet('Distribución del Capital', `
+      <div class="stack">
+        <div class="cap-hero">
+          <small>Capital neto actual del negocio</small>
+          <b class="${cap < 0 ? 'neg' : 'pos'}">${U(cap)}</b>
+          ${S.bimoneda !== false && S.rate ? `<small class="mut">Equiv. hoy: ${fmtSec(cap * S.rate)}</small>` : ''}
+          ${capInit > 0.01 ? `<div class="cap-growth ${diffCap >= 0 ? 'pos' : 'neg'}">
+            Capital inicial${set.fecha_apertura ? ' (' + dmy(set.fecha_apertura) + ')' : ''}: <b>${U(capInit)}</b> ·
+            ${diffCap >= 0 ? 'Crecimiento' : 'Variación'}: <b>${diffCap >= 0 ? '+' : ''}${U(diffCap)}${diffPct !== null ? ` (${diffCap >= 0 ? '+' : ''}${diffPct}%)` : ''}</b>
+          </div>` : ''}
+        </div>
+
+        ${barHtml}
+
+        <div class="pf-sec stack" style="gap:.25rem">
+          <div class="pf-sec-title">Lo que tienes (Activos)</div>
+          <div class="rl"><span>Dinero en cuentas${S.bimoneda !== false ? `<small class="mut" style="display:block">${fmtCur(cajaUsdReal)} + ${fmt(cajaVesReal)} Bs</small>` : ''}</span><b>${U(caja)}</b></div>
+          ${hasMod('inventory') ? `<div class="rl"><span>Inventario (a costo)</span><b>${U(inv)}</b></div>` : ''}
+          <div class="rl"><span>Por cobrar a clientes</span><b>${U(mes.por_cobrar)}</b></div>
+          ${loansRec > 0.01 ? `<div class="rl"><span>Préstamos otorgados</span><b>${U(loansRec)}</b></div>` : ''}
+          <div class="rl tot"><span>Total activos</span><b>${U(activosTot)}</b></div>
+        </div>
+
+        <div class="pf-sec stack" style="gap:.25rem">
+          <div class="pf-sec-title">Lo que debes (Pasivos)</div>
+          <div class="rl"><span>Por pagar a proveedores</span><b class="${Number(mes.por_pagar || 0) > 0.01 ? 'bad' : ''}">${Number(mes.por_pagar || 0) > 0.01 ? '-' : ''}${U(mes.por_pagar)}</b></div>
+          ${loansPay > 0.01 ? `<div class="rl"><span>Préstamos por pagar</span><b class="bad">-${U(loansPay)}</b></div>` : ''}
+          <div class="rl tot"><span>Total deudas</span><b class="${pasivosTot > 0.01 ? 'bad' : ''}">${pasivosTot > 0.01 ? '-' : ''}${U(pasivosTot)}</b></div>
+        </div>
+
+        <div class="row" style="margin:0">
+          <button type="button" class="btn" id="capGoRep" data-nodelay="1">Ver reportes completos</button>
+          <button type="button" class="btn ghost" id="capGoAp" data-nodelay="1">Saldos iniciales</button>
+        </div>
+      </div>`);
+
+    $('#capGoRep').onclick = () => { closeSheet(); SUB.rep = 'resumen'; go('contabilidad'); };
+    $('#capGoAp').onclick = () => { closeSheet(); go('apertura'); };
+  };
+
   $('#pPend').onclick = () => { SUB.ven = 'cobrar'; go('ventas'); };
   if ($('#pPag')) $('#pPag').onclick = () => { SUB.com = 'pagar'; go('compras'); };
   if ($('#pSkipAp')) $('#pSkipAp').onclick = () => run(async () => {

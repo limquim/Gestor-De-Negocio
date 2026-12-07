@@ -1,416 +1,368 @@
-// Panel de Saldos Iniciales / Arranque del Negocio
-const AP = {
-  fecha: '',
-  accs: {},      // { [id]: balance }
-  inv: {},       // { [pid]: { stock: '', cost: '', price: '' } }
-  cxc: [],       // [{ cid: '', name: '', amount: '', due: '', note: '' }]
-  cxp: [],       // [{ sid: '', name: '', amount: '', due: '', note: '' }]
-  q: '',
-  onlyFilled: false
-};
+// Saldos iniciales (Apertura de negocio):
+// - Permite editar dinero inicial en cuentas e inventario inicial las veces que necesites SIN crear movimientos extra de ajuste.
+// - Muestra las deudas iniciales ya registradas (en Por cobrar / Por pagar) para que sepas que nunca se borran al ajustar inventario.
+// - Recalcula el Capital Inicial real usando únicamente datos de apertura (sin mezclarlo con ventas o ganancias posteriores).
+
+const AP_STATE = {q: '', flt: 'all'};
 
 async function viewApertura() {
-  const [set, accs, types, prods, stock, parties] = await Promise.all([
+  const [set, accsSaldo, accsRaw, prods, stockRows, apMoves, allSales, allPurs, parties] = await Promise.all([
     q(db.from('settings').select('*').eq('id', 1).single()),
-    q(db.from('cuentas_saldo').select('*').eq('active', true).order('id')),
-    q(db.from('account_types').select('id,name').eq('active', true).order('name')),
-    q(db.from('products').select('id,sku,name,unit,avg_cost_usd,manual_cost_usd,sale_price_usd,is_service,product_categories(name)').eq('active', true).eq('is_service', false).order('name')),
-    q(db.from('stock_actual').select('product_id,stock,avg_cost_usd')),
+    q(db.from('cuentas_saldo').select('id,name,currency,balance').eq('active', true).order('id')),
+    q(db.from('accounts').select('id,name,currency,opening_balance').eq('active', true).order('id')),
+    db.from('products').select('id,sku,name,unit,manual_cost_usd,avg_cost_usd,auto_cost_usd,sale_price_usd,is_service,is_combo,track_inventory,product_categories(name)').eq('active', true).order('name')
+      .then(r => r.error ? q(db.from('products').select('id,sku,name,unit,manual_cost_usd,avg_cost_usd,sale_price_usd,is_service').eq('active', true).order('name')) : (r.data || [])),
+    q(db.from('stock_actual').select('product_id,stock')),
+    q(db.from('inventory_movements').select('id,product_id,quantity,unit_cost_usd,ref_type').eq('ref_type', 'apertura').order('id')),
+    q(db.from('ventas_resumen').select('id,customer,sale_date,total_usd,paid_usd,status').order('id', {ascending: false})),
+    q(db.from('compras_resumen').select('id,supplier,purchase_date,total_usd,paid_usd,status').order('id', {ascending: false})),
     q(db.from('parties').select('id,name,is_customer,is_supplier').eq('active', true).order('name'))
   ]);
 
-  const stMap = Object.fromEntries(stock.map(s => [s.product_id, s]));
-  const cats = await q(db.from('product_categories').select('id,name').eq('active', true).order('name'));
-  const units = await q(db.from('units').select('symbol,name').eq('active', true).order('name'));
+  // Identificar deudas iniciales ya registradas (por su nota en sales/purchases)
+  const rawSales = (typeof LDB !== 'undefined' && Array.isArray(LDB.mem?.sales)) ? LDB.mem.sales : [];
+  const rawPurs = (typeof LDB !== 'undefined' && Array.isArray(LDB.mem?.purchases)) ? LDB.mem.purchases : [];
+  const apSaleIds = new Set(rawSales.filter(s => s.status !== 'anulada' && /^saldo inicial por cobrar/i.test(String(s.notes || ''))).map(s => Number(s.id)));
+  const apPurIds = new Set(rawPurs.filter(b => b.status !== 'anulada' && /^saldo inicial por pagar/i.test(String(b.notes || ''))).map(b => Number(b.id)));
+  const existingCxc = allSales.filter(v => apSaleIds.has(Number(v.id)));
+  const existingCxp = allPurs.filter(b => apPurIds.has(Number(b.id)));
+  const exCxcTot = existingCxc.reduce((a, x) => a + Number(x.total_usd || 0), 0);
+  const exCxpTot = existingCxp.reduce((a, x) => a + Number(x.total_usd || 0), 0);
 
-  if (!AP.fecha) AP.fecha = set.fecha_apertura || caracasDate();
-  accs.forEach(a => {
-    if (AP.accs[a.id] === undefined) AP.accs[a.id] = Number(a.balance || 0);
+  // Mapas de cuentas (saldo inicial vs movimientos posteriores)
+  const balMap = Object.fromEntries(accsSaldo.map(a => [Number(a.id), Number(a.balance || 0)]));
+  const accDraft = accsRaw.map(a => {
+    const ob = Number(a.opening_balance || 0);
+    const curBal = Number(balMap[a.id] ?? ob);
+    return {
+      id: Number(a.id),
+      name: a.name,
+      currency: a.currency || 'USD',
+      origOb: ob,
+      ob,
+      laterDelta: Math.round((curBal - ob) * 100) / 100
+    };
   });
-  prods.forEach(p => {
-    if (!AP.inv[p.id]) {
-      const st = stMap[p.id];
-      const curSt = st ? Number(st.stock || 0) : 0;
-      const curCost = Number(st?.avg_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
-      AP.inv[p.id] = {
-        stock: curSt > 0 ? String(curSt) : '',
-        cost: curCost > 0 ? String(curCost) : '',
-        price: Number(p.sale_price_usd || 0) > 0 ? String(p.sale_price_usd) : ''
-      };
-    }
+
+  // Mapas de inventario inicial (sumando filas ref_type === 'apertura' vs movimientos posteriores reales)
+  const stMap = Object.fromEntries(stockRows.map(s => [Number(s.product_id), Number(s.stock || 0)]));
+  const apQtyMap = {};
+  const apCostMap = {};
+  apMoves.forEach(m => {
+    const pid = Number(m.product_id);
+    apQtyMap[pid] = Math.round(((apQtyMap[pid] || 0) + Number(m.quantity || 0)) * 1000) / 1000;
+    if (apCostMap[pid] == null && m.unit_cost_usd != null) apCostMap[pid] = Number(m.unit_cost_usd);
   });
 
-  const custs = parties.filter(p => p.is_customer);
-  const sups = parties.filter(p => p.is_supplier);
+  const trackedProds = prods.filter(p => !p.is_service && !p.is_combo && p.track_inventory !== false);
+  const invDraft = trackedProds.map(p => {
+    const pid = Number(p.id);
+    const initQty = Math.max(0, Number(apQtyMap[pid] || 0));
+    const curSt = Number(stMap[pid] || 0);
+    const laterDelta = Math.round((curSt - initQty) * 1000) / 1000;
+    const initCost = apCostMap[pid] != null ? Number(apCostMap[pid]) : Number(p.manual_cost_usd ?? p.avg_cost_usd ?? 0);
+    const salePr = Number(p.sale_price_usd || 0);
+    return {
+      product_id: pid,
+      name: p.name,
+      sku: p.sku || '',
+      unit: p.unit || 'und',
+      cat: p.product_categories?.name || '',
+      origQty: initQty,
+      qty: initQty,
+      laterDelta,
+      origCost: initCost,
+      cost: initCost,
+      origPrice: salePr,
+      price: salePr
+    };
+  });
 
-  const calcTotals = () => {
-    const cajaUsd = accs.reduce((sum, a) => {
-      const v = Number(AP.accs[a.id] || 0);
-      return sum + (a.currency === 'USD' ? v : (S.rate ? v / S.rate : 0));
-    }, 0);
-
-    let invUsd = 0;
-    let invCount = 0;
-    prods.forEach(p => {
-      const row = AP.inv[p.id];
-      if (!row) return;
-      const st = row.stock !== '' ? num(row.stock) : (stMap[p.id] ? Number(stMap[p.id].stock || 0) : 0);
-      const cs = row.cost !== '' ? num(row.cost) : Number(p.avg_cost_usd || 0);
-      if (st > 0) {
-        invUsd += st * Math.max(cs, 0);
-        if (row.stock !== '') invCount++;
-      }
-    });
-
-    const cxcUsd = AP.cxc.reduce((s, r) => s + Math.max(num(r.amount) || 0, 0), 0);
-    const cxpUsd = AP.cxp.reduce((s, r) => s + Math.max(num(r.amount) || 0, 0), 0);
-    const capUsd = cajaUsd + invUsd + cxcUsd - cxpUsd;
-    return {cajaUsd, invUsd, invCount, cxcUsd, cxpUsd, capUsd};
-  };
-
-  const paintSummary = () => {
-    const t = calcTotals();
-    $('#apCapHero').innerHTML = `
-      <span>Capital inicial estimado del negocio</span>
-      <b class="${t.capUsd < 0 ? 'neg2' : ''}">${fmtCur(t.capUsd)}</b>
-      <small>${S.rate ? fmt(t.capUsd * S.rate) + ' Bs a la tasa de hoy | ' : ''}Caja + Inventario + Por cobrar - Por pagar</small>
-      <div class="hero3">
-        <div><span>Caja y bancos</span><b>${fmtCur(t.cajaUsd)}</b></div>
-        <div><span>Inventario</span><b>${fmtCur(t.invUsd)}</b></div>
-        <div><span>CxC - CxP</span><b>${fmtCur(t.cxcUsd - t.cxpUsd)}</b></div>
-      </div>`;
-    $('#apFootSum').innerHTML = `
-      <div class="rl"><span>Dinero disponible en caja/bancos</span><b>${fmtCur(t.cajaUsd)}</b></div>
-      <div class="rl"><span>Inventario inicial valorado</span><b>${fmtCur(t.invUsd)}</b></div>
-      <div class="rl"><span>Cuentas por cobrar iniciales</span><b>+${fmtCur(t.cxcUsd)}</b></div>
-      <div class="rl"><span>Cuentas por pagar iniciales</span><b>-${fmtCur(t.cxpUsd)}</b></div>
-      <div class="rl tot ${t.capUsd >= 0 ? 'pos' : 'neg'}"><span>Capital inicial total</span><b>${fmtCur(t.capUsd)}${S.rate ? ' (' + fmt(t.capUsd * S.rate) + ' Bs)' : ''}</b></div>`;
-  };
+  const newCxc = [];
+  const newCxp = [];
+  const custOpts = parties.filter(p => p.is_customer);
+  const supOpts = parties.filter(p => p.is_supplier);
+  const bimoneda = S.bimoneda !== false;
+  const initFecha = set.fecha_apertura || caracasDate();
+  const initRate = bimoneda ? (Number(S.rate || 1) || 1) : 1;
 
   $('#view').innerHTML = `
-    <div class="card stack">
-      <p class="mut" style="margin:0">Si tu negocio ya estaba funcionando antes de usar este sistema, registra aquí con cuánto dinero, mercancía y cuentas pendientes arrancas. Esto no se mezcla con tus ventas ni compras del mes.</p>
-      <label>Fecha de arranque en el sistema<input type="date" id="apFecha" value="${esc(AP.fecha)}"></label>
-    </div>
-
-    <div class="hero" id="apCapHero"></div>
-
-    <div class="card stack">
-      <div class="title-row"><h2>1. Dinero en caja y bancos</h2><button type="button" class="btn ghost" id="apNewAcc">+ Nueva cuenta</button></div>
-      <p class="mut" style="margin:0">Indica el saldo real con el que inicias en cada caja, cuenta bancaria o billetera digital.</p>
-      <div class="list" id="apAccList">
-        ${accs.map(a => `
-          <div class="item" style="align-items:center;gap:.8rem">
-            <span style="flex:1">
-              <b>${esc(a.name)}</b>
-              <small>${esc(a.type || 'Cuenta')} | Moneda: <b>${a.currency}</b></small>
-              ${a.currency === 'VES' && S.rate ? `<small class="mut" id="apAccEq_${a.id}">≈ ${fmtCur((AP.accs[a.id] || 0) / S.rate)}</small>` : ''}
-            </span>
-            <label style="width:9.5rem;margin:0">Saldo (${a.currency})
-              <input data-acc="${a.id}" type="number" step="0.01" value="${AP.accs[a.id] ?? 0}">
-            </label>
-          </div>`).join('') || '<p class="mut">No hay cuentas activas. Crea la primera con "+ Nueva cuenta".</p>'}
+    <div class="card stack" style="border-left:5px solid var(--pri)">
+      <div class="title-row">
+        <h2 style="margin:0">Saldos iniciales del negocio</h2>
+        <span class="badge ${set.apertura_completada ? 'ok' : 'low'}">${set.apertura_completada ? 'Configurada' : 'Pendiente'}</span>
+      </div>
+      <p class="mut" style="margin:0;font-size:.88rem">Edita aquí tu dinero inicial e inventario inicial las veces que necesites. <b>Al corregir una cantidad inicial se modifica directamente el dato de arranque</b> sin crear un movimiento de ajuste extra ni borrar tus deudas o ventas posteriores.</p>
+      <div class="grid">
+        <label style="margin:0">Fecha de inicio del negocio<input id="apFecha" type="date" value="${esc(initFecha)}"></label>
+        <label style="margin:0" class="${bimoneda ? '' : 'hidden'}">Tasa de referencia (${esc(secSym())}/${esc(curLabel())})<input id="apRate" type="number" step="0.0001" min="0.0001" value="${initRate}"></label>
       </div>
     </div>
 
     <div class="card stack">
-      <div class="title-row"><h2>2. Inventario inicial</h2><button type="button" class="btn ghost" id="apNewProd">+ Nuevo producto</button></div>
-      <p class="mut" style="margin:0">Coloca la existencia física actual y el costo unitario (${esc(curLabel())}) de tus productos. También puedes <button type="button" class="lnk" id="apGoImp" style="padding:0">importarlos desde Excel/CSV</button>.</p>
-      <div class="toolbar">
-        <div class="scan-row" style="flex:1;min-width:210px"><input id="apProdQ" type="search" placeholder="Buscar producto o escanear código" value="${esc(AP.q)}"><button type="button" class="icon-btn scan-btn" id="apProdScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
-        <label class="chk"><input type="checkbox" id="apOnly" ${AP.onlyFilled ? 'checked' : ''}> Solo con cantidad cargada</label>
+      <h2>1. Dinero inicial en cuentas</h2>
+      <p class="mut" style="margin:0;font-size:.85rem">Saldo con el que arrancó cada cuenta. Si cambias este valor, tu saldo actual se ajusta automáticamente sin crear movimientos.</p>
+      <div class="stack" id="apAccList" style="gap:.55rem">
+        ${accDraft.map((a, i) => `
+          <div class="ap-row" data-aci="${i}">
+            <div class="title-row" style="gap:.5rem;align-items:center">
+              <div style="flex:1;min-width:130px">
+                <b>${esc(a.name)}</b>
+                <small class="mut ap-acc-cur" style="display:block"></small>
+              </div>
+              <label style="width:8.6rem;margin:0;flex:none">Inicial (${esc(a.currency === 'USD' ? curLabel() : a.currency)})
+                <input type="number" step="0.01" data-acob="${i}" value="${a.ob}" style="text-align:right;font-weight:700">
+              </label>
+            </div>
+          </div>`).join('') || '<p class="mut">No hay cuentas activas.</p>'}
       </div>
-      <div class="list" id="apProdList"></div>
     </div>
 
     <div class="card stack">
-      <div class="title-row"><h2>3. Clientes que te deben (Por cobrar)</h2><button type="button" class="btn ghost" id="apAddCxc">+ Agregar deuda</button></div>
-      <p class="mut" style="margin:0">Opcional: saldos pendientes que tus clientes ya te debían antes de comenzar aquí.</p>
-      <div class="stack" id="apCxcList"></div>
+      <div class="title-row">
+        <h2 style="margin:0">2. Inventario inicial</h2>
+        <small class="mut" id="apInvCnt"></small>
+      </div>
+      <p class="mut" style="margin:0;font-size:.85rem">Indica con cuántas unidades arrancó cada producto (ej: si pusiste 86 y eran 84, cambia a <b>84</b>). Tus ventas, compras y producciones posteriores se conservan intactas.</p>
+      <input id="apInvQ" type="search" placeholder="Buscar producto por nombre o código..." value="${esc(AP_STATE.q)}">
+      <div class="chips" id="apInvFlt">
+        <button type="button" data-f="all" class="${AP_STATE.flt === 'all' ? 'on' : ''}">Todos (${invDraft.length})</button>
+        <button type="button" data-f="with" class="${AP_STATE.flt === 'with' ? 'on' : ''}">Con stock inicial</button>
+        <button type="button" data-f="zero" class="${AP_STATE.flt === 'zero' ? 'on' : ''}">En 0</button>
+      </div>
+      <div class="stack" id="apInvList" style="gap:.55rem"></div>
     </div>
 
     <div class="card stack">
-      <div class="title-row"><h2>4. Deudas con proveedores (Por pagar)</h2><button type="button" class="btn ghost" id="apAddCxp">+ Agregar deuda</button></div>
-      <p class="mut" style="margin:0">Opcional: facturas o saldos pendientes que debes a tus proveedores al iniciar.</p>
-      <div class="stack" id="apCxpList"></div>
+      <h2>3. Deudas iniciales (Por cobrar y Por pagar)</h2>
+      <p class="mut" style="margin:0;font-size:.85rem">Las deudas iniciales que ya registraste viven en <b>Por cobrar</b> y <b>Por pagar</b> y <b>nunca se borran</b> al guardar cambios de inventario o caja.</p>
+
+      ${existingCxc.length || existingCxp.length ? `
+        <div class="pf-sec stack" style="gap:.4rem">
+          <div class="pf-sec-title">Deudas iniciales ya registradas (protegidas)</div>
+          ${existingCxc.map(x => `<div class="rl" style="padding:.25rem 0"><span>Cliente: <b>${esc(x.customer || 'Cliente')}</b> <small class="mut">(${dmy(x.sale_date)})</small></span><b class="pos">${fmtCur(x.total_usd)}${Number(x.paid_usd || 0) > 0.005 ? ` <small class="mut">(abonado ${fmtCur(x.paid_usd)})</small>` : ''}</b></div>`).join('')}
+          ${existingCxp.map(x => `<div class="rl" style="padding:.25rem 0"><span>Proveedor: <b>${esc(x.supplier || 'Proveedor')}</b> <small class="mut">(${dmy(x.purchase_date)})</small></span><b class="bad">-${fmtCur(x.total_usd)}${Number(x.paid_usd || 0) > 0.005 ? ` <small class="mut">(pagado ${fmtCur(x.paid_usd)})</small>` : ''}</b></div>`).join('')}
+        </div>` : '<p class="mut" style="margin:0;font-size:.84rem">Aún no hay deudas iniciales registradas.</p>'}
+
+      <div class="stack" style="gap:.45rem">
+        <div class="title-row"><b style="font-size:.88rem">Agregar nueva deuda inicial de cliente (te deben)</b><button type="button" class="lnk" id="apAddCxc" style="padding:0">+ Agregar</button></div>
+        <div id="apNewCxc" class="stack" style="gap:.45rem"></div>
+      </div>
+
+      <div class="stack" style="gap:.45rem;padding-top:.35rem;border-top:1px solid var(--line)">
+        <div class="title-row"><b style="font-size:.88rem">Agregar nueva deuda inicial a proveedor (debes)</b><button type="button" class="lnk" id="apAddCxp" style="padding:0">+ Agregar</button></div>
+        <div id="apNewCxp" class="stack" style="gap:.45rem"></div>
+      </div>
     </div>
 
-    <div class="card stack">
-      <h2>Resumen de apertura</h2>
-      <div id="apFootSum"></div>
-      <div class="row">
-        <button class="btn" id="apSave">Guardar saldos iniciales</button>
-        <button class="btn ghost" data-go="inicio">Volver al inicio</button>
+    <div class="card stack" style="border-left:5px solid var(--ok)">
+      <h2>Resumen del Capital Inicial</h2>
+      <div id="apSum"></div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="apSave">Guardar saldos iniciales</button>
+        <button type="button" class="btn ghost" id="apBack">Volver</button>
       </div>
     </div>`;
 
-  const drawProds = () => {
-    const t = AP.q.toLowerCase();
-    const list = prods.filter(p => {
-      const r = AP.inv[p.id] || {};
-      if (AP.onlyFilled && !(num(r.stock) > 0)) return false;
-      return !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t);
+  const curRateVal = () => bimoneda ? Math.max(0.0001, Number($('#apRate')?.value || initRate || 1)) : 1;
+
+  const paintAccSubtitles = () => {
+    accDraft.forEach((a, i) => {
+      const el = document.querySelector(`[data-aci="${i}"] .ap-acc-cur`);
+      if (!el) return;
+      const proj = Math.round((a.ob + a.laterDelta) * 100) / 100;
+      const deltaTxt = Math.abs(a.laterDelta) >= 0.01 ? `Mov. posteriores: ${a.laterDelta > 0 ? '+' : ''}${money(a.laterDelta, a.currency)} · ` : '';
+      el.innerHTML = `${deltaTxt}Saldo actual: <b>${money(proj, a.currency)}</b>`;
     });
-    $('#apProdList').innerHTML = list.map(p => {
-      const r = AP.inv[p.id] || {stock: '', cost: '', price: ''};
-      const st = num(r.stock) || 0, cs = num(r.cost) || 0;
-      return `<div class="item" style="flex-direction:column;align-items:stretch;gap:.5rem" data-pid="${p.id}">
-        <div class="row0" style="justify-content:space-between">
-          <span><b>${esc(p.name)}</b> <small class="mut">${esc(p.sku || '')} | ${esc(p.product_categories?.name || 'Sin categoría')} (${esc(p.unit)})</small></span>
-          <small class="pos" id="apSub_${p.id}">${st > 0 ? 'Total: ' + fmtCur(st * cs) : ''}</small>
+  };
+
+  const paintSummary = () => {
+    const rt = curRateVal();
+    const cajaUsd = accDraft.reduce((s, a) => s + (a.currency === 'USD' ? a.ob : a.ob / rt), 0);
+    const invUsd = invDraft.reduce((s, x) => s + (Number(x.qty || 0) * Number(x.cost || 0)), 0);
+    const cxcAdd = newCxc.reduce((s, x) => s + Math.max(0, Number(x.amount_usd || 0)), 0);
+    const cxpAdd = newCxp.reduce((s, x) => s + Math.max(0, Number(x.amount_usd || 0)), 0);
+    const cxcTot = exCxcTot + cxcAdd;
+    const cxpTot = exCxpTot + cxpAdd;
+    const capInit = Math.round((cajaUsd + invUsd + cxcTot - cxpTot) * 100) / 100;
+
+    $('#apSum').innerHTML = `
+      <div class="rl"><span>Dinero inicial en cuentas</span><b>${fmtCur(cajaUsd)}</b></div>
+      <div class="rl"><span>Inventario inicial (a costo)</span><b>${fmtCur(invUsd)}</b></div>
+      <div class="rl"><span>Por cobrar inicial</span><b>${fmtCur(cxcTot)}</b></div>
+      <div class="rl"><span>Por pagar inicial</span><b class="${cxpTot > 0 ? 'bad' : ''}">-${fmtCur(cxpTot)}</b></div>
+      <div class="rl tot ${capInit >= 0 ? 'pos' : 'neg'}"><span>Capital inicial calculado</span><b>${fmtCur(capInit)}</b></div>`;
+  };
+
+  const paintInvSub = (rowEl, it) => {
+    const el = rowEl?.querySelector('.ap-inv-sub');
+    if (!el) return;
+    const proj = Math.round((Number(it.qty || 0) + it.laterDelta) * 1000) / 1000;
+    const changed = Math.abs(Number(it.qty || 0) - it.origQty) >= 0.0004 || Math.abs(Number(it.cost || 0) - it.origCost) >= 0.00005 || Math.abs(Number(it.price || 0) - it.origPrice) >= 0.00005;
+    const movTxt = Math.abs(it.laterDelta) >= 0.0004
+      ? `Mov. posteriores: <b>${it.laterDelta > 0 ? '+' : ''}${qty(it.laterDelta)} ${esc(it.unit)}</b> · `
+      : '';
+    el.innerHTML = `${movTxt}Stock actual${changed ? ' quedará en' : ''}: <b class="${proj < 0 ? 'bad' : 'in'}">${qty(proj)} ${esc(it.unit)}</b>${changed ? ' · <span class="warn">Modificado</span>' : ''}`;
+  };
+
+  const drawInv = () => {
+    const t = AP_STATE.q.trim().toLowerCase();
+    const withCount = invDraft.filter(x => Number(x.qty || 0) > 0).length;
+    $('#apInvCnt').textContent = `${withCount} de ${invDraft.length} con stock inicial`;
+    const list = invDraft.filter(x => {
+      if (AP_STATE.flt === 'with' && !(Number(x.qty || 0) > 0)) return false;
+      if (AP_STATE.flt === 'zero' && Number(x.qty || 0) > 0) return false;
+      if (!t) return true;
+      return `${x.name} ${x.sku} ${x.cat}`.toLowerCase().includes(t);
+    });
+    if (!invDraft.length) {
+      $('#apInvList').innerHTML = '<p class="mut">Aún no tienes productos con inventario creados. Crea tus productos primero en Inventario.</p>';
+      return;
+    }
+    $('#apInvList').innerHTML = list.map(it => {
+      const idx = invDraft.indexOf(it);
+      return `<div class="ap-row stack" data-ini="${idx}" style="gap:.45rem">
+        <div class="title-row" style="gap:.4rem">
+          <b style="font-size:.94rem">${esc(it.name)}</b>
+          <small class="mut">${esc(it.sku || it.unit)}</small>
         </div>
-        <div class="grid" style="grid-template-columns:repeat(3,1fr);gap:.5rem">
-          <label style="margin:0">Stock inicial<input data-pf="stock" data-pid="${p.id}" type="number" step="0.001" min="0" placeholder="0" value="${esc(r.stock)}"></label>
-          <label style="margin:0">Costo ${esc(curLabel())}<input data-pf="cost" data-pid="${p.id}" type="number" step="0.0001" min="0" placeholder="0.00" value="${esc(r.cost)}"></label>
-          <label style="margin:0">Precio venta ${esc(curLabel())}<input data-pf="price" data-pid="${p.id}" type="number" step="0.0001" min="0" placeholder="0.00" value="${esc(r.price)}"></label>
+        <div class="ap-inv-grid">
+          <label style="margin:0">Cant. inicial (${esc(it.unit)})
+            <input type="number" step="0.001" min="0" data-inqf="${idx}" value="${it.qty}" style="text-align:right;font-weight:700">
+          </label>
+          <label style="margin:0">Costo (${esc(curLabel())})
+            <input type="number" step="0.0001" min="0" data-incf="${idx}" value="${it.cost}" style="text-align:right">
+          </label>
+          <label style="margin:0">Precio venta
+            <input type="number" step="0.01" min="0" data-inpf="${idx}" value="${it.price}" style="text-align:right">
+          </label>
         </div>
+        <small class="mut ap-inv-sub" style="display:block"></small>
       </div>`;
-    }).join('') || '<p class="mut">No hay productos con ese filtro. Pulsa "+ Nuevo producto" para crear uno.</p>';
+    }).join('') || '<p class="mut">No hay productos con ese filtro.</p>';
+
+    list.forEach(it => {
+      const idx = invDraft.indexOf(it);
+      paintInvSub(document.querySelector(`[data-ini="${idx}"]`), it);
+    });
   };
 
-  const drawCxc = () => {
-    $('#apCxcList').innerHTML = AP.cxc.map((r, i) => `
-      <div class="card" style="margin:0;padding:.8rem;background:var(--bg)" data-cxc="${i}">
+  const drawNewDebts = () => {
+    $('#apNewCxc').innerHTML = newCxc.map((x, i) => `
+      <div class="ap-row stack" data-cxci="${i}" style="gap:.45rem">
         <div class="grid">
-          <label>Cliente existente<select data-cf="cid"><option value="">-- O escribe nombre nuevo --</option>${custs.map(c => `<option value="${c.id}" ${String(c.id) === String(r.cid) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
-          <label>Nombre (si es nuevo)<input data-cf="name" placeholder="Ej: Juan Pérez" value="${esc(r.name)}"></label>
-          <label>Monto que debe (${esc(curLabel())})<input data-cf="amount" type="number" step="0.01" min="0.01" value="${esc(r.amount)}"></label>
-          <label>Vencimiento (opcional)<input data-cf="due" type="date" value="${esc(r.due)}"></label>
+          <label style="margin:0">Cliente (nombre)<input data-cxcf="name" list="apCustDl" value="${esc(x.name)}" placeholder="Ej: María González"></label>
+          <label style="margin:0">Monto (${esc(curLabel())})<input data-cxcf="amt" type="number" step="0.01" min="0" value="${x.amount_usd || ''}"></label>
         </div>
-        <div class="row" style="margin-top:.5rem">
-          <input data-cf="note" placeholder="Nota o referencia (opcional)" value="${esc(r.note)}">
-          <button type="button" class="lnk bad" data-rmcxc="${i}">Quitar</button>
+        <div class="row0" style="gap:.45rem;align-items:flex-end">
+          <label style="flex:1;margin:0">Nota (opcional)<input data-cxcf="note" value="${esc(x.note)}" placeholder="Ej: Factura pendiente anterior"></label>
+          <button type="button" class="lnk bad" data-cxcrm="${i}" style="padding:.4rem .2rem">Quitar</button>
         </div>
-      </div>`).join('') || '<p class="mut">Sin cuentas por cobrar iniciales.</p>';
-  };
+      </div>`).join('') + (custOpts.length ? `<datalist id="apCustDl">${custOpts.map(c => `<option value="${esc(c.name)}">`).join('')}</datalist>` : '');
 
-  const drawCxp = () => {
-    $('#apCxpList').innerHTML = AP.cxp.map((r, i) => `
-      <div class="card" style="margin:0;padding:.8rem;background:var(--bg)" data-cxp="${i}">
+    $('#apNewCxp').innerHTML = newCxp.map((x, i) => `
+      <div class="ap-row stack" data-cxpi="${i}" style="gap:.45rem">
         <div class="grid">
-          <label>Proveedor existente<select data-pf="sid"><option value="">-- O escribe nombre nuevo --</option>${sups.map(s => `<option value="${s.id}" ${String(s.id) === String(r.sid) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
-          <label>Nombre (si es nuevo)<input data-pf="name" placeholder="Ej: Distribuidora Central" value="${esc(r.name)}"></label>
-          <label>Monto que debes (${esc(curLabel())})<input data-pf="amount" type="number" step="0.01" min="0.01" value="${esc(r.amount)}"></label>
-          <label>Vencimiento (opcional)<input data-pf="due" type="date" value="${esc(r.due)}"></label>
+          <label style="margin:0">Proveedor (nombre)<input data-cxpf="name" list="apSupDl" value="${esc(x.name)}" placeholder="Ej: Distribuidora Central"></label>
+          <label style="margin:0">Monto (${esc(curLabel())})<input data-cxpf="amt" type="number" step="0.01" min="0" value="${x.amount_usd || ''}"></label>
         </div>
-        <div class="row" style="margin-top:.5rem">
-          <input data-pf="note" placeholder="Nota o factura (opcional)" value="${esc(r.note)}">
-          <button type="button" class="lnk bad" data-rmcxp="${i}">Quitar</button>
+        <div class="row0" style="gap:.45rem;align-items:flex-end">
+          <label style="flex:1;margin:0">Nota (opcional)<input data-cxpf="note" value="${esc(x.note)}" placeholder="Ej: Saldo anterior"></label>
+          <button type="button" class="lnk bad" data-cxprm="${i}" style="padding:.4rem .2rem">Quitar</button>
         </div>
-      </div>`).join('') || '<p class="mut">Sin cuentas por pagar iniciales.</p>';
+      </div>`).join('') + (supOpts.length ? `<datalist id="apSupDl">${supOpts.map(c => `<option value="${esc(c.name)}">`).join('')}</datalist>` : '');
+    paintSummary();
   };
 
-  drawProds();
-  drawCxc();
-  drawCxp();
-  paintSummary();
+  paintAccSubtitles();
+  drawInv();
+  drawNewDebts();
 
-  $('#apFecha').onchange = (e) => { AP.fecha = e.target.value; };
-  $('#apGoImp').onclick = () => { SUB.cfg = 'importar'; go('configuracion'); };
-
+  if ($('#apRate')) $('#apRate').oninput = paintSummary;
   $('#apAccList').addEventListener('input', (e) => {
-    const id = e.target.dataset.acc;
-    if (!id) return;
-    AP.accs[id] = num(e.target.value) || 0;
-    const eq = $('#apAccEq_' + id);
-    if (eq && S.rate) eq.textContent = `≈ ${fmtCur(AP.accs[id] / S.rate)}`;
+    const idx = e.target.dataset.acob;
+    if (idx === undefined) return;
+    accDraft[+idx].ob = Number(e.target.value || 0);
+    paintAccSubtitles();
     paintSummary();
   });
 
-  $('#apProdQ').oninput = (e) => { AP.q = e.target.value; drawProds(); };
-  $('#apProdScan').onclick = () => openScanner({
-    title: 'Buscar producto en apertura',
-    continuous: false,
-    onCode: (code) => {
-      const hit = findBySku(prods, code);
-      AP.q = hit ? (hit.sku || hit.name) : code;
-      AP.onlyFilled = false;
-      $('#apProdQ').value = AP.q;
-      $('#apOnly').checked = false;
-      drawProds();
-      if (hit) {
-        setTimeout(() => document.querySelector(`#apProdList [data-pid="${hit.id}"][data-pf="stock"]`)?.focus(), 260);
-        return {ok: true, msg: 'Encontrado: ' + hit.name};
-      }
-      return {ok: false, msg: 'Sin producto con código ' + code};
+  $('#apInvQ').oninput = (e) => { AP_STATE.q = e.target.value; drawInv(); };
+  $('#apInvFlt').onclick = (e) => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    AP_STATE.flt = b.dataset.f;
+    document.querySelectorAll('#apInvFlt button').forEach(x => x.classList.toggle('on', x === b));
+    drawInv();
+  };
+  $('#apInvList').addEventListener('input', (e) => {
+    const t = e.target;
+    let idx = null;
+    if (t.dataset.inqf !== undefined) { idx = +t.dataset.inqf; invDraft[idx].qty = Math.max(0, Number(t.value || 0)); }
+    else if (t.dataset.incf !== undefined) { idx = +t.dataset.incf; invDraft[idx].cost = Math.max(0, Number(t.value || 0)); }
+    else if (t.dataset.inpf !== undefined) { idx = +t.dataset.inpf; invDraft[idx].price = Math.max(0, Number(t.value || 0)); }
+    if (idx !== null) {
+      paintInvSub(document.querySelector(`[data-ini="${idx}"]`), invDraft[idx]);
+      paintSummary();
     }
   });
-  $('#apOnly').onchange = (e) => { AP.onlyFilled = e.target.checked; drawProds(); };
 
-  $('#apProdList').addEventListener('input', (e) => {
-    const pid = e.target.dataset.pid, f = e.target.dataset.pf;
-    if (!pid || !f) return;
-    if (!AP.inv[pid]) AP.inv[pid] = {stock: '', cost: '', price: ''};
-    AP.inv[pid][f] = e.target.value;
-    const st = num(AP.inv[pid].stock) || 0, cs = num(AP.inv[pid].cost) || 0;
-    const sub = $('#apSub_' + pid);
-    if (sub) sub.textContent = st > 0 ? 'Total: ' + fmtCur(st * cs) : '';
-    paintSummary();
+  $('#apAddCxc').onclick = () => { newCxc.push({name: '', amount_usd: '', note: ''}); drawNewDebts(); };
+  $('#apAddCxp').onclick = () => { newCxp.push({name: '', amount_usd: '', note: ''}); drawNewDebts(); };
+  $('#apNewCxc').addEventListener('input', (e) => {
+    const r = e.target.closest('[data-cxci]'); if (!r) return;
+    const it = newCxc[+r.dataset.cxci], f = e.target.dataset.cxcf;
+    if (f === 'name') it.name = e.target.value;
+    if (f === 'amt') { it.amount_usd = Number(e.target.value || 0); paintSummary(); }
+    if (f === 'note') it.note = e.target.value;
+  });
+  $('#apNewCxc').addEventListener('click', (e) => {
+    if (e.target.dataset.cxcrm !== undefined) { newCxc.splice(+e.target.dataset.cxcrm, 1); drawNewDebts(); }
+  });
+  $('#apNewCxp').addEventListener('input', (e) => {
+    const r = e.target.closest('[data-cxpi]'); if (!r) return;
+    const it = newCxp[+r.dataset.cxpi], f = e.target.dataset.cxpf;
+    if (f === 'name') it.name = e.target.value;
+    if (f === 'amt') { it.amount_usd = Number(e.target.value || 0); paintSummary(); }
+    if (f === 'note') it.note = e.target.value;
+  });
+  $('#apNewCxp').addEventListener('click', (e) => {
+    if (e.target.dataset.cxprm !== undefined) { newCxp.splice(+e.target.dataset.cxprm, 1); drawNewDebts(); }
   });
 
-  $('#apAddCxc').onclick = () => { AP.cxc.push({cid: '', name: '', amount: '', due: '', note: ''}); drawCxc(); };
-  $('#apCxcList').addEventListener('input', (e) => {
-    const box = e.target.closest('[data-cxc]');
-    if (!box) return;
-    const idx = +box.dataset.cxc, f = e.target.dataset.cf;
-    if (f) { AP.cxc[idx][f] = e.target.value; paintSummary(); }
-  });
-  $('#apCxcList').addEventListener('click', (e) => {
-    if (e.target.dataset.rmcxc !== undefined) { AP.cxc.splice(+e.target.dataset.rmcxc, 1); drawCxc(); paintSummary(); }
-  });
-
-  $('#apAddCxp').onclick = () => { AP.cxp.push({sid: '', name: '', amount: '', due: '', note: ''}); drawCxp(); };
-  $('#apCxpList').addEventListener('input', (e) => {
-    const box = e.target.closest('[data-cxp]');
-    if (!box) return;
-    const idx = +box.dataset.cxp, f = e.target.dataset.pf;
-    if (f) { AP.cxp[idx][f] = e.target.value; paintSummary(); }
-  });
-  $('#apCxpList').addEventListener('click', (e) => {
-    if (e.target.dataset.rmcxp !== undefined) { AP.cxp.splice(+e.target.dataset.rmcxp, 1); drawCxp(); paintSummary(); }
-  });
-
-  // Crear cuenta rápida desde apertura (con métodos de pago y tipos al vuelo)
-  $('#apNewAcc').onclick = () => {
-    openSheet('Nueva cuenta inicial', `<form id="apAccF" class="stack">
-      <label>Nombre (ej: Caja Efectivo, Banco Venezuela, Zelle)<input name="aname" required></label>
-      <div class="row0" style="align-items:end">
-        <label style="flex:1">Tipo<select name="type_id">${types.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
-        <button type="button" class="btn ghost" data-t-add="1" aria-label="Nuevo tipo de cuenta" style="flex:none">+</button>
-      </div>
-      <div class="grid">
-        <label>Moneda<select name="cur"><option value="USD">Moneda principal (${esc(curLabel())})</option><option value="VES">Bolívares (${esc(secSym())})</option></select></label>
-        <label>Saldo inicial<input name="open" type="number" step="0.01" value="0" required></label>
-      </div>
-      ${renderMethodsField(['efectivo'])}
-      <label>Datos para recibir pagos (opcional)<textarea name="pdet" rows="2" placeholder="Ej: Pago Móvil, correo Zelle, Binance ID..."></textarea></label>
-      <button class="btn" type="submit">Agregar cuenta</button>
-    </form>`);
-    const f = $('#apAccF');
-    bindQuickAccountHelpers(f);
-    f.onsubmit = (e) => {
-      e.preventDefault();
-      const el = f.elements;
-      const methods = [...f.querySelectorAll('[data-m-list] input[type="checkbox"]:checked')].map(c => c.name.slice(2));
-      if (!methods.length) return toast('Elige al menos un método de pago', true);
-      const baseRow = {
-        name: el.aname.value.trim(),
-        type_id: +el.type_id.value || null,
-        currency: el.cur.value,
-        opening_balance: num(el.open.value) || 0,
-        methods,
-        active: true
-      };
-      const det = el.pdet.value.trim() || null;
-      run(async () => {
-        let ins;
-        try {
-          ins = await q(db.from('accounts').insert({...baseRow, payment_details: det}).select('id,opening_balance').single());
-        } catch (err) {
-          if (/payment_details/i.test(err.message || '')) ins = await q(db.from('accounts').insert(baseRow).select('id,opening_balance').single());
-          else throw err;
-        }
-        AP.accs[ins.id] = Number(ins.opening_balance || 0);
-        closeSheet();
-        toast('Cuenta agregada');
-        render();
-      });
-    };
-  };
-
-  // Crear producto rápido con stock y costo inicial
-  $('#apNewProd').onclick = () => {
-    openSheet('Nuevo producto con stock inicial', `<form id="apProdF" class="stack">
-      <label>Código (opcional)<div class="scan-row" style="margin-top:.25rem"><input name="sku" placeholder="Escanea o escribe el código"><button type="button" class="icon-btn scan-btn" id="apSkuScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div></label>
-      <label>Nombre del producto<input name="pname" required></label>
-      <label>Categoría<select name="category_id">${cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
-      <label>Unidad<select name="unit">${units.map(u => `<option value="${u.symbol}" ${u.symbol === 'und' ? 'selected' : ''}>${esc(u.name)} (${u.symbol})</option>`).join('')}</select></label>
-      <div class="grid">
-        <label>Stock inicial<input name="stock" type="number" step="0.001" min="0" value="0" required></label>
-        <label>Costo unitario (${esc(curLabel())})<input name="cost" type="number" step="0.0001" min="0" value="0" required></label>
-        <label>Precio de venta (${esc(curLabel())})<input name="price" type="number" step="0.0001" min="0" value="0"></label>
-      </div>
-      <button class="btn" type="submit">Crear y agregar</button>
-    </form>`);
-    $('#apSkuScan').onclick = () => openScanner({
-      title: 'Escanear código del producto',
-      continuous: false,
-      onCode: (code) => { $('#apProdF').elements.sku.value = code; return {ok: true, msg: 'Código asignado: ' + code}; }
-    });
-    $('#apProdF').onsubmit = (e) => {
-      e.preventDefault();
-      const el = e.target.elements;
-      run(async () => {
-        const cost = num(el.cost.value) || 0, price = num(el.price.value) || 0, st = num(el.stock.value) || 0;
-        const ins = await q(db.from('products').insert({
-          sku: el.sku.value.trim() || null,
-          name: el.pname.value.trim(),
-          category_id: +el.category_id.value || null,
-          unit: el.unit.value,
-          manual_cost_usd: cost,
-          sale_price_usd: price,
-          is_service: false,
-          active: true
-        }).select('id').single());
-        AP.inv[ins.id] = {stock: st > 0 ? String(st) : '', cost: cost > 0 ? String(cost) : '', price: price > 0 ? String(price) : ''};
-        closeSheet();
-        toast('Producto creado');
-        render();
-      });
-    };
-  };
-
-  // Guardar todo el arranque
+  $('#apBack').onclick = () => go('inicio');
   $('#apSave').onclick = () => run(async () => {
-    const t = calcTotals();
-    if (!confirm(`Se guardarán tus saldos iniciales con un Capital Inicial estimado de ${fmtCur(t.capUsd)}. ¿Continuar?`)) return;
-
-    const cuentasPayload = accs.map(a => ({
-      id: a.id,
-      currency: a.currency,
-      opening_balance: Number(AP.accs[a.id] || 0)
-    }));
-
-    const invPayload = prods
-      .filter(p => AP.inv[p.id] && (AP.inv[p.id].stock !== '' || AP.inv[p.id].cost !== '' || AP.inv[p.id].price !== ''))
-      .map(p => ({
-        product_id: p.id,
-        stock: AP.inv[p.id].stock !== '' ? num(AP.inv[p.id].stock) : null,
-        unit_cost_usd: AP.inv[p.id].cost !== '' ? num(AP.inv[p.id].cost) : null,
-        sale_price_usd: AP.inv[p.id].price !== '' ? num(AP.inv[p.id].price) : null
+    const fecha = $('#apFecha').value || caracasDate();
+    const rate = curRateVal();
+    const changedInv = invDraft
+      .filter(x =>
+        Math.abs(Number(x.qty || 0) - x.origQty) >= 0.0004 ||
+        Math.abs(Number(x.cost || 0) - x.origCost) >= 0.00005 ||
+        Math.abs(Number(x.price || 0) - x.origPrice) >= 0.00005
+      )
+      .map(x => ({
+        product_id: x.product_id,
+        initial_stock: Number(x.qty || 0),
+        unit_cost_usd: Number(x.cost || 0),
+        sale_price_usd: Number(x.price || 0)
       }));
 
-    const cxcPayload = AP.cxc
-      .filter(r => (num(r.amount) || 0) > 0)
-      .map(r => ({
-        customer_id: r.cid ? +r.cid : null,
-        customer_name: r.name.trim(),
-        amount_usd: num(r.amount),
-        due_date: r.due || null,
-        note: r.note.trim() || null
-      }));
-
-    const cxpPayload = AP.cxp
-      .filter(r => (num(r.amount) || 0) > 0)
-      .map(r => ({
-        supplier_id: r.sid ? +r.sid : null,
-        supplier_name: r.name.trim(),
-        amount_usd: num(r.amount),
-        due_date: r.due || null,
-        note: r.note.trim() || null
-      }));
+    const cleanCxc = newCxc
+      .filter(x => String(x.name || '').trim() && Number(x.amount_usd || 0) > 0)
+      .map(x => ({customer_name: x.name.trim(), amount_usd: Number(x.amount_usd), note: x.note?.trim() || null}));
+    const cleanCxp = newCxp
+      .filter(x => String(x.name || '').trim() && Number(x.amount_usd || 0) > 0)
+      .map(x => ({supplier_name: x.name.trim(), amount_usd: Number(x.amount_usd), note: x.note?.trim() || null}));
 
     const res = await q(db.rpc('guardar_apertura_negocio', {
-      p_fecha: AP.fecha || caracasDate(),
-      p_cuentas: cuentasPayload,
-      p_inventario: invPayload,
-      p_por_cobrar: cxcPayload,
-      p_por_pagar: cxpPayload
+      p_fecha: fecha,
+      p_rate: rate,
+      p_replace_initial: true,
+      p_cuentas: accDraft.map(a => ({id: a.id, opening_balance: Number(a.ob || 0)})),
+      p_inventario: changedInv,
+      p_por_cobrar: cleanCxc,
+      p_por_pagar: cleanCxp
     }));
-
-    AP.cxc = [];
-    AP.cxp = [];
-    toast(`Saldos iniciales guardados | Capital inicial: ${fmtCur(res.capital_inicial_usd)}`);
-    go('inicio');
+    toast(`Saldos iniciales actualizados · Capital inicial: ${fmtCur(res?.capital_inicial_usd || 0)}`);
+    render();
   });
 }
