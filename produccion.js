@@ -21,7 +21,7 @@ async function prData() {
 }
 
 const pOptions = (products, sel) => products.map(p =>
-  `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)} (${esc(p.unit)})${isUntracked(p) ? ' · sin inv.' : ''}</option>`
+  `<option value="${p.id}" ${Number(p.id) === Number(sel) ? 'selected' : ''}>${esc(p.name)} (${esc(p.unit)})${isUntracked(p) ? ' · sin inv.' : ''}</option>`
 ).join('');
 
 // Ordena productos priorizando los vendibles / terminados sobre materias primas al buscar el producto fabricado
@@ -34,9 +34,9 @@ function sortProductsForManufacture(products) {
   });
 }
 
-// Buscador compacto de producto fabricado (reemplaza listas desplegables largas)
-function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null, onChange, extraActionHtml = ''}) {
-  if (!wrapEl || !hiddenInput) return {setSelected() {}, refresh() {}};
+// Buscador compacto de producto fabricado (solo muestra coincidencias al escribir, sin listas largas)
+function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null, placeholder = 'Escribe para buscar el producto...', onChange, extraActionHtml = ''}) {
+  if (!wrapEl || !hiddenInput) return {setSelected() {}, refresh() {}, focus() {}};
   let openSearch = !initialId;
 
   const setVal = (id) => {
@@ -51,11 +51,13 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
     const resEl = wrapEl.querySelector('.fp-res');
     if (!resEl) return;
     const t = String(query || '').trim().toLowerCase();
+    if (!t) {
+      resEl.innerHTML = '';
+      return;
+    }
     const sorted = sortProductsForManufacture(products);
-    const hits = t
-      ? sorted.filter(p => `${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`.toLowerCase().includes(t))
-      : sorted;
-    const shown = hits.slice(0, 8);
+    const hits = sorted.filter(p => `${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`.toLowerCase().includes(t));
+    const shown = hits.slice(0, 6);
     if (!shown.length) {
       resEl.innerHTML = '<small class="mut" style="display:block;padding:.35rem .2rem">Sin productos que coincidan con esa búsqueda.</small>';
       return;
@@ -68,7 +70,7 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
         <span class="mut">Elegir</span>
       </button>`;
     }).join('') + (hits.length > shown.length
-      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Mostrando ${shown.length} de ${hits.length} · escribe para afinar</small>`
+      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${hits.length - shown.length} más · escribe más letras para afinar</small>`
       : '');
   };
 
@@ -96,14 +98,13 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
     } else {
       wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.4rem">
         <div class="row0" style="gap:.4rem">
-          <input type="search" class="fp-q" placeholder="Buscar producto por nombre, código o categoría..." autocomplete="off" style="flex:1;margin:0">
+          <input type="search" class="fp-q" placeholder="${esc(placeholder)}" autocomplete="off" style="flex:1;margin:0">
           ${selP ? '<button type="button" class="lnk fp-cancel" style="padding:0 .25rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
         </div>
         <div class="list fp-res" style="gap:.35rem"></div>
       </div>`;
       const qInp = wrapEl.querySelector('.fp-q');
       const cancelB = wrapEl.querySelector('.fp-cancel');
-      paintResults('');
       if (qInp) {
         qInp.oninput = (e) => paintResults(e.target.value);
         qInp.addEventListener('keydown', (e) => {
@@ -133,7 +134,8 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
 
   return {
     setSelected: setVal,
-    refresh: paint
+    refresh: paint,
+    focus: () => setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 40)
   };
 }
 
@@ -206,7 +208,7 @@ async function viewFormulas() {
     const dupB = e.target.closest('[data-fdup]');
     if (dupB) {
       const rec = recipes.find(r => String(r.id) === dupB.dataset.fdup);
-      if (rec) { formulaForm(null, D, rec); toast('Fórmula duplicada: ajusta nombre, producto e insumos'); }
+      if (rec) { formulaForm(null, D, rec); toast('Fórmula duplicada: busca el nuevo producto y cambia fragancia/color'); }
       return;
     }
     const b = e.target.closest('[data-id]');
@@ -218,26 +220,17 @@ function formulaForm(r, D, copyFrom = null) {
   const {products, units, pm, um} = D;
   const src = r || copyFrom;
   const isCopy = !r && !!copyFrom;
-  openSheet(r ? 'Editar fórmula' : (isCopy ? 'Duplicar fórmula' : 'Nueva fórmula'), `<form id="fForm" class="stack">
-    ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando desde <b>${esc(copyFrom.name)}</b>. Cambia el nombre, crea o elige el nuevo producto (ej: otra fragancia/color) y ajusta solo los materiales que cambian.</div>` : ''}
-    <label>Nombre de la fórmula<input name="fname" required placeholder="Ej: Desinfectante Pino 1L"></label>
+  const origProdName = isCopy && copyFrom.product_id && pm[copyFrom.product_id] ? pm[copyFrom.product_id].name : '';
+
+  openSheet(r ? 'Editar fórmula' : (isCopy ? 'Duplicar fórmula para otro producto' : 'Nueva fórmula'), `<form id="fForm" class="stack">
+    ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando la fórmula <b>${esc(copyFrom.name)}</b>${origProdName ? ` (originalmente fabricaba <b>${esc(origProdName)}</b>)` : ''}.<br>Se conservaron todos los materiales y cantidades: ahora elige abajo el <b>otro producto</b> que va a fabricar esta nueva fórmula y ajusta solo lo que cambia (ej: fragancia o color).</div>` : ''}
     <div class="stack" style="gap:.35rem">
-      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Producto que se fabrica</span>
-      <input type="hidden" name="product_id" value="${src?.product_id || ''}">
+      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">${isCopy ? 'Nuevo producto que se fabricará' : 'Producto que se fabrica'}</span>
+      <input type="hidden" name="product_id" value="${isCopy ? '' : (src?.product_id || '')}">
       <div id="fProdPicker"></div>
+      <small id="fSameProdWarn" class="warn hidden"></small>
     </div>
-    <div id="fDupProdBox" class="cat-inline stack hidden">
-      <b style="font-size:.88rem">Crear variante del producto seleccionado</b>
-      <small class="mut" id="fDupProdHint" style="margin:-.25rem 0 0">Copia categoría, unidad, costo, precio e impuestos del producto actual (sin código SKU repetido).</small>
-      <input id="fDupProdName" type="text" placeholder="Ej: Desinfectante Pino 1L" autocomplete="off">
-      <div class="grid">
-        <label style="margin:0">Precio de venta (${esc(curLabel())})<input id="fDupProdPrice" type="number" step="0.01" min="0"></label>
-      </div>
-      <div class="row" style="margin:0">
-        <button type="button" class="btn" id="fDupProdSave" data-nodelay="1" style="min-height:40px;font-size:.88rem">Crear y seleccionar</button>
-        <button type="button" class="btn ghost" id="fDupProdCancel" data-nodelay="1" style="min-height:40px;font-size:.88rem">Cancelar</button>
-      </div>
-    </div>
+    <label>Nombre de la fórmula<input name="fname" required placeholder="${isCopy ? 'Ej: Desinfectante Pino 1L' : 'Ej: Desinfectante Lavanda 1L'}"></label>
     <label>Cantidad que rinde esta fórmula<input name="rend" type="number" step="0.001" min="0.001" value="1" required></label>
     <h2>Materiales</h2>
     <p class="mut" style="margin:-.3rem 0 .2rem">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</p>
@@ -246,10 +239,11 @@ function formulaForm(r, D, copyFrom = null) {
     <p id="fCost" class="mut"></p>
     <label>Notas<input name="notes"></label>
     <div class="row">
-      <button class="btn" type="submit">${isCopy ? 'Guardar copia como nueva' : 'Guardar fórmula'}</button>
-      ${r ? '<button type="button" class="btn ghost" id="fDupBtn" data-nodelay="1">Duplicar</button><button type="button" class="btn ghost" id="fDel">Desactivar</button>' : ''}
+      <button class="btn" type="submit">${isCopy ? 'Guardar fórmula duplicada' : 'Guardar fórmula'}</button>
+      ${r ? '<button type="button" class="btn ghost" id="fDupBtn" data-nodelay="1">Duplicar fórmula</button><button type="button" class="btn ghost" id="fDel">Desactivar</button>' : ''}
     </div></form>`);
   const f = $('#fForm').elements;
+  let autoSuggestedName = '';
 
   const lines = () => [...document.querySelectorAll('#fLines .fln')].map(l => {
     const pid = +l.querySelector('[name=mp]').value;
@@ -299,40 +293,40 @@ function formulaForm(r, D, copyFrom = null) {
     fillUnitSel(d);
   };
 
-  // Buscador de producto fabricado (sin lista desplegable larga)
-  const dupBox = $('#fDupProdBox'), dupName = $('#fDupProdName'), dupPrice = $('#fDupProdPrice');
-  const closeDupProd = () => { dupBox?.classList.add('hidden'); };
-  const openDupProd = () => {
-    if (!dupBox.classList.contains('hidden')) { closeDupProd(); return; }
-    const baseP = pm[+f.product_id.value];
-    if (!baseP) return toast('Primero selecciona un producto base', true);
-    dupBox.classList.remove('hidden');
-    $('#fDupProdHint').innerHTML = `Clonando ajustes de <b>${esc(baseP.name)}</b> (categoría, unidad, precio e impuestos).`;
-    dupName.value = baseP.name + ' ';
-    dupPrice.value = Number(baseP.sale_price_usd || 0);
-    setTimeout(() => { dupName.focus(); dupName.setSelectionRange(dupName.value.length, dupName.value.length); }, 40);
+  const checkSameProdWarn = (picked) => {
+    const w = $('#fSameProdWarn');
+    if (!w) return;
+    if (isCopy && picked && Number(picked.id) === Number(copyFrom.product_id)) {
+      w.textContent = 'Nota: seleccionaste el mismo producto de la fórmula original. Si quieres fabricar otro producto, pulsa "Cambiar".';
+      w.classList.remove('hidden');
+    } else {
+      w.classList.add('hidden');
+      w.textContent = '';
+    }
   };
-
-  $('#fProdPicker').addEventListener('click', (e) => {
-    if (e.target.closest('#fDupProdBtn')) openDupProd();
-  });
 
   const prodPicker = mountProductPicker({
     wrapEl: $('#fProdPicker'),
     hiddenInput: f.product_id,
     products,
     pm,
-    initialId: src?.product_id || null,
-    extraActionHtml: '<button type="button" class="btn ghost" id="fDupProdBtn" data-nodelay="1" title="Crear variante duplicando el producto seleccionado" style="min-height:36px;padding:.25rem .6rem;font-size:.8rem;white-space:nowrap">+ Duplicar prod.</button>',
+    initialId: isCopy ? null : (src?.product_id || null),
+    placeholder: isCopy ? 'Escribe para buscar el otro producto a fabricar...' : 'Escribe para buscar el producto que se fabrica...',
     onChange: (picked) => {
-      closeDupProd();
-      if (picked && !f.fname.value.trim()) f.fname.value = picked.name;
+      checkSameProdWarn(picked);
+      if (picked) {
+        const curName = f.fname.value.trim();
+        if (!curName || curName === autoSuggestedName) {
+          f.fname.value = picked.name;
+          autoSuggestedName = picked.name;
+        }
+      }
       upd();
     }
   });
 
   if (src) {
-    f.fname.value = isCopy ? (src.name + ' (copia)') : src.name;
+    f.fname.value = isCopy ? '' : src.name;
     f.rend.value = src.yield_qty;
     f.notes.value = src.notes || '';
     (src.recipe_items || []).forEach(i => addLine(i.product_id, i.quantity));
@@ -343,60 +337,7 @@ function formulaForm(r, D, copyFrom = null) {
   upd();
 
   if (isCopy) {
-    setTimeout(() => { f.fname.focus(); f.fname.select(); }, 60);
-  }
-  if ($('#fDupProdCancel')) $('#fDupProdCancel').onclick = closeDupProd;
-  const doCloneProd = () => run(async () => {
-    const baseP = pm[+f.product_id.value];
-    if (!baseP) throw new Error('Selecciona un producto base');
-    const newName = (dupName.value || '').trim();
-    if (!newName) throw new Error('Escribe el nombre del nuevo producto');
-    if (products.some(x => String(x.name || '').trim().toLowerCase() === newName.toLowerCase())) {
-      throw new Error('Ya existe un producto con ese nombre');
-    }
-    const newPrice = Math.max(0, Number(dupPrice.value || 0));
-    const initCost = Number(baseP.manual_cost_usd || baseP.auto_cost_usd || baseP.avg_cost_usd || 0);
-    const row = {
-      sku: null,
-      name: newName,
-      category_id: baseP.category_id ?? null,
-      unit: baseP.unit || 'und',
-      manual_cost_usd: initCost,
-      sale_price_usd: newPrice,
-      min_stock: Number(baseP.min_stock || 0),
-      is_service: !!baseP.is_service,
-      track_inventory: baseP.track_inventory !== false,
-      tax_id: baseP.tax_id ?? null,
-      units_per_pack: Number(baseP.units_per_pack || 0),
-      pack_name: baseP.pack_name || null,
-      pack_price_usd: Number(baseP.pack_price_usd || 0),
-      expiry_date: baseP.expiry_date || null,
-      image_url: baseP.image_url || null
-    };
-    const created = await q(db.from('products').insert(row).select('*').single());
-    products.push(created);
-    products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
-    pm[created.id] = created;
-    prodPicker.setSelected(created.id);
-    // También actualizar los selectores de materiales si hiciera falta
-    document.querySelectorAll('#fLines select[name=mp]').forEach(sel => {
-      const curVal = +sel.value;
-      sel.innerHTML = pOptions(products, curVal);
-    });
-    // Si el nombre de fórmula aún era una copia automática o estaba vacío, proponer el nuevo nombre
-    if (!f.fname.value.trim() || /\(copia\)$/i.test(f.fname.value.trim())) {
-      f.fname.value = created.name;
-    }
-    closeDupProd();
-    upd();
-    toast(`Producto "${created.name}" creado y seleccionado`);
-  });
-  if ($('#fDupProdSave')) $('#fDupProdSave').onclick = doCloneProd;
-  if (dupName) {
-    dupName.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); doCloneProd(); }
-      if (e.key === 'Escape') { e.preventDefault(); closeDupProd(); }
-    });
+    prodPicker.focus();
   }
 
   $('#fAddLine').onclick = () => { addLine(); upd(); };
@@ -425,7 +366,7 @@ function formulaForm(r, D, copyFrom = null) {
   };
   if (r && $('#fDupBtn')) $('#fDupBtn').onclick = () => {
     formulaForm(null, D, r);
-    toast('Copia de fórmula cargada: cambia nombre, producto y fragancia/color');
+    toast('Fórmula duplicada: elige el nuevo producto y ajusta fragancia/color');
   };
   if (r && $('#fDel')) $('#fDel').onclick = () => run(async () => {
     if (!confirm('¿Desactivar esta fórmula?')) return;
