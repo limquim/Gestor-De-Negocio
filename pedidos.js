@@ -337,14 +337,10 @@ async function orderForm(id) {
   defDel.setDate(defDel.getDate() + 1);
 
   openSheet(old ? `Editar pedido #${id}` : 'Nuevo pedido / encargo', `<form id="oF" class="stack">
-    <div class="row0" style="align-items:flex-end;gap:.45rem">
-      <label style="flex:1;margin:0">Cliente registrado (opcional)
-        <select name="cust">
-          <option value="">Escribir nombre rápido abajo...</option>
-          ${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}${c.phone ? ' (' + esc(c.phone) + ')' : ''}</option>`).join('')}
-        </select>
-      </label>
-      <button type="button" class="btn ghost" id="oNewC" aria-label="Nuevo cliente" style="min-width:46px">+</button>
+    <div class="stack" style="gap:.3rem">
+      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Cliente registrado (opcional)</span>
+      <input type="hidden" name="cust" value="">
+      <div id="oCustPicker"></div>
     </div>
     <div class="grid">
       <label>Nombre del cliente<input name="cname" placeholder="Ej: María Pérez" required></label>
@@ -383,30 +379,38 @@ async function orderForm(id) {
   </form>`);
 
   const f = $('#oF'), el = f.elements;
+  const initOCustId = old?.o?.customer_id ? String(old.o.customer_id) : '';
+  if (initOCustId && !D.custs.some(x => String(x.id) === initOCustId)) {
+    D.custs.push({id: old.o.customer_id, name: old.o.customer_name || old.o.parties?.name || ('Cliente #' + old.o.customer_id), phone: old.o.customer_phone || old.o.parties?.phone || null});
+  }
   if (old) {
-    el.cust.value = old.o.customer_id || '';
     el.cname.value = old.o.customer_name || old.o.parties?.name || '';
     el.cphone.value = old.o.customer_phone || old.o.parties?.phone || '';
     el.notes.value = old.o.notes || '';
   }
 
-  el.cust.onchange = () => {
-    const c = D.custs.find(x => String(x.id) === el.cust.value);
-    if (c) {
-      el.cname.value = c.name || '';
-      if (c.phone) el.cphone.value = c.phone;
+  mountPartyPicker({
+    wrapEl: $('#oCustPicker'),
+    hiddenInput: el.cust,
+    list: D.custs,
+    initialId: initOCustId || null,
+    emptyLabel: 'Escribir nombre rápido abajo',
+    placeholder: 'Buscar cliente registrado por nombre, teléfono o RIF...',
+    kindLabel: 'cliente',
+    onCreate: async (prefill) => {
+      const name = prompt('Nombre del cliente', prefill || '');
+      if (!name || !name.trim()) return null;
+      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
+      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif').single());
+      toast(`Cliente "${c.name}" creado y seleccionado`);
+      return c;
+    },
+    onChange: (c) => {
+      if (c) {
+        el.cname.value = c.name || '';
+        if (c.phone) el.cphone.value = c.phone;
+      }
     }
-  };
-
-  $('#oNewC').onclick = () => run(async () => {
-    const name = prompt('Nombre del cliente'); if (!name) return;
-    const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
-    const c = await q(db.from('parties').insert({name: name.trim(), phone, is_customer: true, is_supplier: false}).select('id,name,phone').single());
-    D.custs.push(c);
-    el.cust.insertAdjacentHTML('beforeend', `<option value="${c.id}">${esc(c.name)}${c.phone ? ' (' + esc(c.phone) + ')' : ''}</option>`);
-    el.cust.value = String(c.id);
-    el.cname.value = c.name;
-    el.cphone.value = c.phone || '';
   });
 
   const paintTot = () => {

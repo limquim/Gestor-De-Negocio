@@ -59,7 +59,11 @@ async function quoteForm(id) {
   const cart = old ? old.items.map(i => line(i.product_id, +i.quantity, +i.unit_price_usd)) : [];
   const v7 = new Date(caracasDate() + 'T12:00:00'); v7.setDate(v7.getDate() + 7);
   openSheet(old ? 'Editar cotización #' + id : 'Nueva cotización', `<form id="qF" class="stack">
-    <label>Cliente<select name="cust"><option value="">Cliente general</option>${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
+    <div class="stack" style="gap:.3rem">
+      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Cliente</span>
+      <input type="hidden" name="cust" value="">
+      <div id="qCustPicker"></div>
+    </div>
     ${D.lists.length ? `<label>Lista de precios<select name="plist"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(typeof priceListLabel === 'function' ? priceListLabel(l) : l.name)}</option>`).join('')}</select></label>` : ''}
     <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
       <label class="chk" style="margin:0"><input type="checkbox" name="iva"> <b>Aplicar IVA</b></label>
@@ -74,8 +78,11 @@ async function quoteForm(id) {
     <label>Nota<input name="notes" placeholder="Ej: entrega en 2 días"></label><button class="btn" type="submit">Guardar cotización</button></form>`);
   const el = $('#qF').elements;
   el.rate.value = S.bimoneda === false ? 1 : (old ? old.s.exchange_rate : (S.rate || '')); el.valid.value = old ? (old.s.valid_until || '') : dstr(v7);
+  const initQCustId = old?.s?.customer_id ? String(old.s.customer_id) : '';
+  if (initQCustId && !D.custs.some(x => String(x.id) === initQCustId)) {
+    D.custs.push({id: old.s.customer_id, name: old.s.parties?.name || ('Cliente #' + old.s.customer_id), phone: old.s.parties?.phone || null});
+  }
   if (old) {
-    el.cust.value = old.s.customer_id || '';
     el.iva.checked = old.s.doc_type === 'factura' || Number(old.s.tax_usd || 0) > 0;
     const baseOld = Math.max(0, Number(old.s.subtotal_usd || 0) - Number(old.s.discount_usd || 0));
     el.iva_pct.value = old.s.iva_percent > 0 ? old.s.iva_percent : (baseOld > 0 && old.s.tax_usd > 0 ? Math.round((old.s.tax_usd / baseOld) * 1000) / 10 : D.defIva);
@@ -105,12 +112,29 @@ async function quoteForm(id) {
     draw();
   };
   if (el.plist) el.plist.onchange = applyQList;
-  el.cust.onchange = () => {
-    if (!el.plist) return;
-    const c = D.custs.find(x => String(x.id) === el.cust.value);
-    const nextLid = c?.price_list_id ? String(c.price_list_id) : '';
-    if (el.plist.value !== nextLid) { el.plist.value = nextLid; applyQList(); }
-  };
+  mountPartyPicker({
+    wrapEl: $('#qCustPicker'),
+    hiddenInput: el.cust,
+    list: D.custs,
+    priceLists: D.lists,
+    initialId: initQCustId || null,
+    emptyLabel: 'Cliente general',
+    placeholder: 'Buscar cliente por nombre, teléfono o RIF...',
+    kindLabel: 'cliente',
+    onCreate: async (prefill) => {
+      const name = prompt('Nombre del cliente', prefill || '');
+      if (!name || !name.trim()) return null;
+      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
+      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
+      toast(`Cliente "${c.name}" creado y seleccionado`);
+      return c;
+    },
+    onChange: (c) => {
+      if (!el.plist) return;
+      const nextLid = c?.price_list_id ? String(c.price_list_id) : '';
+      if (el.plist.value !== nextLid) { el.plist.value = nextLid; applyQList(); }
+    }
+  });
   $('#qS').oninput = (e) => {
     const t = e.target.value.trim().toLowerCase(), pl = curQList();
     $('#qR').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(priceWithList(p.sale_price_usd, pl, p.id))}${pl ? ' (' + esc(pl.name) + ')' : ''}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';

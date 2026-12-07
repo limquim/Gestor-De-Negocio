@@ -1060,3 +1060,173 @@ async function viewSettings(kind) {
     });
   };
 }
+
+// ---------- Buscador compacto reutilizable de Clientes / Proveedores (reemplaza listas desplegables largas) ----------
+function mountPartyPicker({
+  wrapEl,
+  hiddenInput,
+  list = [],
+  priceLists = null,
+  initialId = null,
+  emptyLabel = 'Cliente general',
+  placeholder = 'Buscar por nombre, teléfono o RIF...',
+  kindLabel = 'cliente',
+  allowCreate = true,
+  onCreate = null,
+  onChange = null
+}) {
+  if (!wrapEl || !hiddenInput) return {setSelected() {}, getSelected() { return null; }, addAndSelect() {}, refresh() {}};
+  const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const findById = (id) => (id != null && id !== '') ? (list.find(x => String(x.id) === String(id)) || null) : null;
+  const subOf = (p) => {
+    if (!p) return '';
+    const parts = [];
+    if (p.phone) parts.push(p.phone);
+    if (p.rif) parts.push(p.rif);
+    if (p.price_list_id && Array.isArray(priceLists)) {
+      const pl = priceLists.find(l => String(l.id) === String(p.price_list_id));
+      if (pl) parts.push('Lista: ' + pl.name);
+    }
+    return parts.join(' · ');
+  };
+
+  let openSearch = !findById(initialId);
+
+  const setVal = (id, opts = {}) => {
+    const found = findById(id);
+    hiddenInput.value = found ? String(found.id) : '';
+    openSearch = !found;
+    paint();
+    if (!opts.silent && typeof onChange === 'function') onChange(found);
+  };
+
+  const triggerCreate = (prefill = '') => {
+    if (typeof onCreate !== 'function') return;
+    run(async () => {
+      const created = await onCreate(prefill);
+      if (created && created.id != null) {
+        if (!findById(created.id)) {
+          list.push(created);
+          list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
+        }
+        setVal(created.id);
+      }
+    });
+  };
+
+  const paintResults = (rawQuery = '') => {
+    const resEl = wrapEl.querySelector('.fp-res');
+    const hintEl = wrapEl.querySelector('.pp-hint');
+    if (!resEl) return;
+    const raw = String(rawQuery || '').trim();
+    const t = norm(raw);
+    if (hintEl) hintEl.classList.toggle('hidden', !!t);
+    if (!t) {
+      resEl.innerHTML = '';
+      return;
+    }
+    const hits = list.filter(p => norm(`${p.name || ''} ${p.phone || ''} ${p.rif || ''}`).includes(t));
+    const shown = hits.slice(0, 6);
+    if (!shown.length) {
+      resEl.innerHTML = `<div class="stack" style="gap:.35rem;padding:.25rem .1rem">
+        <small class="mut">No se encontró ningún ${esc(kindLabel)} con "${esc(raw)}".</small>
+        ${allowCreate && typeof onCreate === 'function' ? `<button type="button" class="btn ghost pp-quick-new" data-nodelay="1" style="min-height:38px;font-size:.84rem">+ Crear "${esc(raw)}" como ${esc(kindLabel)}</button>` : ''}
+      </div>`;
+      const qn = resEl.querySelector('.pp-quick-new');
+      if (qn) qn.onclick = () => triggerCreate(raw);
+      return;
+    }
+    resEl.innerHTML = shown.map(p => {
+      const sub = subOf(p);
+      return `<button type="button" class="item fp-opt" data-ppid="${p.id}">
+        <span><b>${esc(p.name)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span>
+        <span class="mut">Elegir</span>
+      </button>`;
+    }).join('') + (hits.length > shown.length
+      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${hits.length - shown.length} más · escribe más letras para afinar</small>`
+      : '');
+  };
+
+  const paint = () => {
+    const selP = findById(hiddenInput.value);
+    if (selP && !openSearch) {
+      const sub = subOf(selP);
+      wrapEl.innerHTML = `<div class="fp-sel">
+        <div style="flex:1;min-width:130px">
+          <b>${esc(selP.name)}</b>
+          ${sub ? `<small class="mut" style="display:block">${esc(sub)}</small>` : ''}
+        </div>
+        <div class="row0" style="gap:.35rem;flex:none">
+          <button type="button" class="btn ghost pp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+          <button type="button" class="btn ghost pp-clr" data-nodelay="1" title="Volver a ${esc(emptyLabel)}" aria-label="Quitar selección" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+        </div>
+      </div>`;
+      const chg = wrapEl.querySelector('.pp-chg');
+      const clr = wrapEl.querySelector('.pp-clr');
+      if (chg) chg.onclick = () => {
+        openSearch = true;
+        paint();
+        setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30);
+      };
+      if (clr) clr.onclick = () => setVal('');
+    } else {
+      wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.35rem">
+        <div class="row0" style="gap:.4rem">
+          <input type="search" class="fp-q" placeholder="${esc(placeholder)}" autocomplete="off" style="flex:1;margin:0">
+          ${allowCreate && typeof onCreate === 'function' ? `<button type="button" class="btn ghost pp-new" data-nodelay="1" title="Nuevo ${esc(kindLabel)}" aria-label="Nuevo ${esc(kindLabel)}" style="min-height:44px;min-width:44px;padding:0 .65rem">+</button>` : ''}
+          ${selP ? '<button type="button" class="lnk pp-cancel" style="padding:0 .2rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
+        </div>
+        ${!selP ? `<small class="mut pp-hint" style="display:block">Si lo dejas vacío: <b>${esc(emptyLabel)}</b></small>` : ''}
+        <div class="list fp-res" style="gap:.35rem"></div>
+      </div>`;
+      const qInp = wrapEl.querySelector('.fp-q');
+      const newB = wrapEl.querySelector('.pp-new');
+      const cancelB = wrapEl.querySelector('.pp-cancel');
+      if (qInp) {
+        qInp.oninput = (e) => paintResults(e.target.value);
+        qInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const first = wrapEl.querySelector('.fp-opt');
+            if (first) { setVal(first.dataset.ppid); return; }
+            const qn = wrapEl.querySelector('.pp-quick-new');
+            if (qn) qn.click();
+          } else if (e.key === 'Escape' && selP) {
+            e.preventDefault();
+            openSearch = false;
+            paint();
+          }
+        });
+      }
+      if (newB) newB.onclick = () => triggerCreate(qInp?.value?.trim() || '');
+      if (cancelB) cancelB.onclick = () => { openSearch = false; paint(); };
+      wrapEl.querySelector('.fp-res').onclick = (e) => {
+        const b = e.target.closest('.fp-opt');
+        if (b) setVal(b.dataset.ppid);
+      };
+    }
+  };
+
+  if (initialId && findById(initialId)) {
+    hiddenInput.value = String(initialId);
+    openSearch = false;
+  } else {
+    hiddenInput.value = '';
+    openSearch = true;
+  }
+  paint();
+
+  return {
+    setSelected: setVal,
+    getSelected: () => findById(hiddenInput.value),
+    addAndSelect: (party, opts = {}) => {
+      if (!party || party.id == null) return;
+      if (!findById(party.id)) {
+        list.push(party);
+        list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
+      }
+      setVal(party.id, opts);
+    },
+    refresh: paint
+  };
+}

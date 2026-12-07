@@ -5,7 +5,8 @@ const r2 = (n) => Math.round(n * 100) / 100;
 async function cData() {
   const [products, sups, accs, taxes] = await Promise.all([
     q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo,is_service,expiry_date,units_per_pack,pack_name').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
-    q(db.from('parties').select('id,name,phone').eq('is_supplier', true).eq('active', true).order('name')),
+    db.from('parties').select('id,name,phone,rif').eq('is_supplier', true).eq('active', true).order('name')
+      .then(r => r.error ? q(db.from('parties').select('id,name,phone').eq('is_supplier', true).eq('active', true).order('name')) : r.data),
     loadActiveAccounts(),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || []))
   ]);
@@ -66,7 +67,11 @@ async function viewCompra() {
 
   $('#view').innerHTML = `${editing ? `<div class="card title-row"><b>Corrigiendo la compra #${CV.edit}</b><button class="lnk" id="cCancel">Cancelar</button></div>` : ''}
   <div class="card stack">
-    <div class="row0"><label style="flex:1">Proveedor<select id="cSup"><option value="">Sin proveedor</option>${D.sups.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}${editing && old.b.supplier_id && !D.sups.some(s => String(s.id) === String(old.b.supplier_id)) ? `<option value="${old.b.supplier_id}">${esc(old.b.parties?.name || ('Proveedor #' + old.b.supplier_id))}</option>` : ''}</select></label><button class="btn ghost" type="button" id="cNewS" aria-label="Nuevo proveedor">+</button></div>
+    <div class="stack" style="gap:.3rem">
+      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Proveedor</span>
+      <input type="hidden" id="cSup" value="">
+      <div id="cSupPicker"></div>
+    </div>
     <div class="grid">
       ${editing ? `<label>Fecha de compra<input id="cDate" type="date" value="${esc(old.b.purchase_date || caracasDate())}"></label>` : ''}
       <label class="${S.bimoneda === false ? 'hidden' : ''}">Moneda de la factura<select id="cCur"><option value="USD">Moneda principal (${esc(curLabel())})</option><option value="VES">Bolívares (${esc(secSym())})</option></select></label>
@@ -92,13 +97,34 @@ async function viewCompra() {
 
   $('#cCur').value = initCur;
   $('#cRate').value = S.bimoneda === false ? 1 : initRate;
+  let initSupId = '';
   if (editing) {
-    $('#cSup').value = old.b.supplier_id || '';
+    initSupId = old.b.supplier_id ? String(old.b.supplier_id) : '';
+    if (initSupId && !D.sups.some(s => String(s.id) === initSupId)) {
+      D.sups.push({id: old.b.supplier_id, name: old.b.parties?.name || ('Proveedor #' + old.b.supplier_id), phone: old.b.parties?.phone || null});
+    }
     $('#cDue').value = old.b.due_date || '';
     $('#cNotes').value = old.b.notes || '';
     $('#cIva').checked = !!old.b.apply_iva || Number(old.b.tax_usd || 0) > 0;
     if (Number(old.b.iva_percent || 0) > 0) $('#cIvaPct').value = Number(old.b.iva_percent);
   }
+  mountPartyPicker({
+    wrapEl: $('#cSupPicker'),
+    hiddenInput: $('#cSup'),
+    list: D.sups,
+    initialId: initSupId || null,
+    emptyLabel: 'Sin proveedor',
+    placeholder: 'Buscar proveedor por nombre, teléfono o RIF...',
+    kindLabel: 'proveedor',
+    onCreate: async (prefill) => {
+      const name = prompt('Nombre del proveedor', prefill || '');
+      if (!name || !name.trim()) return null;
+      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
+      const s = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_supplier: true, is_customer: false}).select('id,name,phone,rif').single());
+      toast(`Proveedor "${s.name}" creado y seleccionado`);
+      return s;
+    }
+  });
   const syncCIva = () => { $('#cIvaPctW').classList.toggle('hidden', !$('#cIva').checked); };
   syncCIva();
 
@@ -272,11 +298,7 @@ async function viewCompra() {
     const t = totals(), a = D.accs[0]; if (!a) return toast('No hay cuentas de pago configuradas', true);
     CV.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? r2(t.bal * (a.currency === 'USD' ? 1 : rate())) : 0, ref: ''}); drawPays();
   };
-  $('#cNewS').onclick = () => run(async () => {
-    const name = prompt('Nombre del proveedor'); if (!name) return;
-    const s = await q(db.from('parties').insert({name: name.trim(), phone: prompt('Teléfono (opcional)') || null, is_supplier: true, is_customer: false}).select('id').single());
-    $('#cSup').insertAdjacentHTML('beforeend', `<option value="${s.id}">${esc(name)}</option>`); $('#cSup').value = s.id;
-  });
+
   $('#cGo').onclick = () => run(async () => {
     if (!CV.cart.length && !openingNoItems) throw new Error('Agrega al menos un producto');
     const t = totals();

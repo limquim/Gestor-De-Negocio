@@ -51,7 +51,7 @@ async function vData() {
     db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,track_inventory,is_combo,combo_items,expiry_date,units_per_pack,pack_name,pack_price_usd,taxes(percent)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,taxes(percent)').eq('active', true).order('name')) : r.data),
     q(db.from('stock_actual').select('product_id,stock')),
-    db.from('parties').select('id,name,phone,price_list_id').eq('is_customer', true).eq('active', true).order('name')
+    db.from('parties').select('id,name,phone,rif,price_list_id').eq('is_customer', true).eq('active', true).order('name')
       .then(r => r.error ? q(db.from('parties').select('id,name,phone').eq('is_customer', true).eq('active', true).order('name')) : r.data),
     db.from('accounts').select('id,name,currency,methods,is_default').eq('active', true).order('is_default', {ascending: false}).order('id').then(r => r.error ? q(db.from('accounts').select('id,name,currency,methods').eq('active', true).order('id')) : r.data),
     db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name').then(r2 => r2.error ? [] : (r2.data || [])) : (r.data || [])),
@@ -204,7 +204,11 @@ async function viewVenta() {
 
   $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${heldBar}${ordBanner}
   <div class="card stack">
-    <div class="row0"><label style="flex:1">Cliente<select id="vCust"><option value="">Cliente general</option>${D.custs.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label><button class="btn ghost" type="button" id="vNewC" aria-label="Nuevo cliente">+</button></div>
+    <div class="stack" style="gap:.3rem">
+      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Cliente</span>
+      <input type="hidden" id="vCust" value="">
+      <div id="vCustPicker"></div>
+    </div>
     ${D.lists.length ? `<label>Lista de precios<select id="vList"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(priceListLabel(l))}</option>`).join('')}</select></label>` : ''}
     <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
       <label class="chk" style="margin:0"><input type="checkbox" id="vIva"> <b>Aplicar IVA</b></label>
@@ -238,8 +242,11 @@ async function viewVenta() {
     return D.defIva;
   };
   if (!old && !qd && !dup) { $('#vIva').checked = rules.default_doc_type === 'factura'; }
+  let initCustId = '';
+  let initCustFallback = null;
   if (old) {
-    $('#vCust').value = old.s.customer_id || '';
+    initCustId = old.s.customer_id ? String(old.s.customer_id) : '';
+    if (initCustId) initCustFallback = {id: old.s.customer_id, name: old.s.parties?.name || ('Cliente #' + old.s.customer_id), phone: old.s.parties?.phone || null};
     $('#vIva').checked = old.s.doc_type === 'factura' || Number(old.s.tax_usd || 0) > 0;
     $('#vIvaPct').value = inferIvaPct(old.s);
     $('#vDisc').value = old.s.discount_usd;
@@ -248,22 +255,29 @@ async function viewVenta() {
   }
   if (qd || dup) {
     const src = qd || dup;
-    $('#vCust').value = src.s.customer_id || '';
+    initCustId = src.s.customer_id ? String(src.s.customer_id) : '';
+    if (initCustId) initCustFallback = {id: src.s.customer_id, name: src.s.parties?.name || ('Cliente #' + src.s.customer_id), phone: src.s.parties?.phone || null};
     $('#vIva').checked = src.s.doc_type === 'factura' || Number(src.s.tax_usd || 0) > 0;
     $('#vIvaPct').value = inferIvaPct(src.s);
     $('#vDisc').value = src.s.discount_usd || 0;
     if (dup && src.s.notes) $('#vNotes').value = src.s.notes;
   }
   if (od) {
-    if (od.o.customer_id) $('#vCust').value = String(od.o.customer_id);
+    if (od.o.customer_id) {
+      initCustId = String(od.o.customer_id);
+      initCustFallback = {id: od.o.customer_id, name: od.o.customer_name || od.o.parties?.name || ('Cliente #' + od.o.customer_id), phone: od.o.customer_phone || od.o.parties?.phone || null};
+    }
     $('#vNotes').value = [`Pedido #${od.o.id}`, od.o.notes].filter(Boolean).join(' · ');
   }
   if (held) {
-    if (held.cust) $('#vCust').value = String(held.cust);
+    if (held.cust) initCustId = String(held.cust);
     if (held.disc) $('#vDisc').value = held.disc;
     if (held.ivaOn !== undefined) $('#vIva').checked = !!held.ivaOn;
     if (held.ivaPct) $('#vIvaPct').value = held.ivaPct;
     if (held.notes) $('#vNotes').value = held.notes;
+  }
+  if (initCustId && initCustFallback && !D.custs.some(x => String(x.id) === initCustId)) {
+    D.custs.push(initCustFallback);
   }
   const syncIvaUI = () => { $('#vIvaPctW').classList.toggle('hidden', !$('#vIva').checked); };
   syncIvaUI();
@@ -367,17 +381,34 @@ async function viewVenta() {
     drawCart();
   };
   if ($('#vList')) $('#vList').onchange = () => { applyPriceListToCart(); const pl = curPriceList(); toast(pl ? `Lista "${pl.name}" aplicada` : 'Precios normales restaurados'); };
-  $('#vCust').onchange = () => {
-    if (!$('#vList')) return;
-    const c = D.custs.find(x => String(x.id) === $('#vCust').value);
-    const nextLid = c?.price_list_id ? String(c.price_list_id) : '';
-    if ($('#vList').value !== nextLid) {
-      $('#vList').value = nextLid;
-      applyPriceListToCart();
-      const pl = curPriceList();
-      if (pl) toast(`Lista "${pl.name}" aplicada para ${c.name}`);
+  const custPicker = mountPartyPicker({
+    wrapEl: $('#vCustPicker'),
+    hiddenInput: $('#vCust'),
+    list: D.custs,
+    priceLists: D.lists,
+    initialId: initCustId || null,
+    emptyLabel: 'Cliente general',
+    placeholder: 'Buscar cliente por nombre, teléfono o RIF...',
+    kindLabel: 'cliente',
+    onCreate: async (prefill) => {
+      const name = prompt('Nombre del cliente', prefill || '');
+      if (!name || !name.trim()) return null;
+      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
+      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
+      toast(`Cliente "${c.name}" creado y seleccionado`);
+      return c;
+    },
+    onChange: (c) => {
+      if (!$('#vList')) return;
+      const nextLid = c?.price_list_id ? String(c.price_list_id) : '';
+      if ($('#vList').value !== nextLid) {
+        $('#vList').value = nextLid;
+        applyPriceListToCart();
+        const pl = curPriceList();
+        if (pl && c) toast(`Lista "${pl.name}" aplicada para ${c.name}`);
+      }
     }
-  };
+  });
   $('#vSearch').oninput = (e) => {
     const t = e.target.value.trim().toLowerCase(), pl = curPriceList();
     $('#vRes').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => {
@@ -505,8 +536,8 @@ async function viewVenta() {
     $('#vHold').onclick = () => {
       if (!V.cart.length) return toast('Agrega productos antes de pausar la venta', true);
       const t = calc();
-      const custName = $('#vCust').selectedOptions?.[0]?.textContent || '';
-      const defLbl = ($('#vCust').value && custName) ? custName : (`Cliente #${getHeldSales().length + 1}`);
+      const custName = custPicker.getSelected()?.name || '';
+      const defLbl = custName || (`Cliente #${getHeldSales().length + 1}`);
       const lbl = prompt('Etiqueta para identificar esta venta en espera:', defLbl);
       if (lbl === null) return;
       const now = new Date();
@@ -554,11 +585,7 @@ async function viewVenta() {
       }
     };
   }
-  $('#vNewC').onclick = () => run(async () => {
-    const name = prompt('Nombre del cliente'); if (!name) return;
-    const c = await q(db.from('parties').insert({name: name.trim(), phone: prompt('Teléfono (opcional)') || null, is_customer: true, is_supplier: false}).select('id').single());
-    $('#vCust').insertAdjacentHTML('beforeend', `<option value="${c.id}">${esc(name)}</option>`); $('#vCust').value = c.id;
-  });
+
   $('#vGo').onclick = () => run(async () => {
     if (!V.cart.length) throw new Error('Agrega al menos un producto');
     const t = totals(), pays = V.pays.filter(p => +p.amount > 0).map(p => ({...p, amount: +p.amount}));
