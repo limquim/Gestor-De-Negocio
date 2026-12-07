@@ -1541,6 +1541,47 @@ const LDB = {
     await this.saveTable('products', prods, false);
   },
 
+  // Identifica el inventario inicial de un producto:
+  // 1) Filas explícitas con ref_type === 'apertura'
+  // 2) Si no existen, ajustes iniciales previos (Existencias / Importar / Ajuste masivo) anteriores a cualquier venta, compra o producción
+  getInitialInvMeta(productId) {
+    const pid = Number(productId);
+    const moves = (this.mem.inventory_movements || [])
+      .filter(m => Number(m.product_id) === pid)
+      .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || Number(a.id) - Number(b.id));
+
+    const apRows = moves.filter(m => m.ref_type === 'apertura');
+    if (apRows.length) {
+      const qty = this.r3(apRows.reduce((s, m) => s + Number(m.quantity || 0), 0));
+      const cRow = apRows.find(m => m.unit_cost_usd != null && Number(m.unit_cost_usd) >= 0);
+      return {
+        mode: 'apertura',
+        rows: apRows,
+        qty: Math.max(0, qty),
+        cost: cRow ? Number(cRow.unit_cost_usd) : null
+      };
+    }
+
+    const opRefs = new Set(['sale', 'purchase', 'production']);
+    const opMovs = new Set(['venta', 'compra', 'produccion_entrada', 'produccion_consumo', 'devolucion', 'merma']);
+    const lead = [];
+    for (const m of moves) {
+      if (opRefs.has(m.ref_type) || opMovs.has(m.movement_type)) break;
+      lead.push(m);
+    }
+    const leadQty = this.r3(lead.reduce((s, m) => s + Number(m.quantity || 0), 0));
+    if (lead.length && leadQty > 0.0004) {
+      const cRow = lead.find(m => m.unit_cost_usd != null && Number(m.unit_cost_usd) >= 0);
+      return {
+        mode: 'legacy',
+        rows: lead,
+        qty: leadQty,
+        cost: cRow ? Number(cRow.unit_cost_usd) : null
+      };
+    }
+    return {mode: 'none', rows: [], qty: 0, cost: null};
+  },
+
   async addInvMove(productId, delta, unitCost, movementType, refType, refId, notes, recalcCost = false) {
     const pid = Number(productId);
     const prod = (this.mem.products || []).find(p => Number(p.id) === pid);
@@ -2652,9 +2693,9 @@ const LDB = {
           const hasCost = inv.unit_cost_usd != null && Number(inv.unit_cost_usd) >= 0;
           const targetCost = hasCost ? this.r4(Number(inv.unit_cost_usd)) : Number(pr?.manual_cost_usd ?? pr?.avg_cost_usd ?? 0);
 
-          const apRows = moves
-            .filter(m => Number(m.product_id) === pid && m.ref_type === 'apertura')
-            .sort((a, b) => Number(a.id) - Number(b.id));
+          this.mem.inventory_movements = moves;
+          const initMeta = this.getInitialInvMeta(pid);
+          const apRows = initMeta.rows || [];
 
           if (targetInit < 0.0004) {
             if (apRows.length) {
@@ -2664,7 +2705,7 @@ const LDB = {
               recalcPids.add(pid);
             }
           } else if (apRows.length) {
-            // Actualizar el registro original de apertura in-place y colapsar cualquier ajuste de apertura duplicado antiguo
+            // Actualizar el registro original (apertura o ajuste inicial previo) in-place y colapsar duplicados
             const keep = apRows[0];
             const extraIds = new Set(apRows.slice(1).map(m => Number(m.id)));
             if (extraIds.size) {
@@ -2677,6 +2718,11 @@ const LDB = {
             }
             if (hasCost && Math.abs(Number(keep.unit_cost_usd ?? -1) - targetCost) >= 0.00005) {
               keep.unit_cost_usd = targetCost;
+              invDirty = true;
+            }
+            if (keep.ref_type !== 'apertura') {
+              keep.ref_type = 'apertura';
+              keep.ref_id = null;
               invDirty = true;
             }
             keep.notes = 'Inventario inicial';
@@ -2755,14 +2801,13 @@ const LDB = {
       const initCajaUsd = (this.mem.accounts || [])
         .filter(a => a.active !== false)
         .reduce((s, a) => s + this.toUsdLocal(Number(a.opening_balance || 0), a.currency, rate), 0);
-      const prodMapAp = new Map((this.mem.products || []).map(p => [Number(p.id), p]));
-      const initInvUsd = (this.mem.inventory_movements || [])
-        .filter(m => m.ref_type === 'apertura')
-        .reduce((s, m) => {
-          const pr = prodMapAp.get(Number(m.product_id));
-          if (!pr || pr.active === false || pr.is_service || pr.is_combo || pr.track_inventory === false) return s;
-          const uc = Number(m.unit_cost_usd ?? pr.manual_cost_usd ?? pr.avg_cost_usd ?? 0);
-          return s + Number(m.quantity || 0) * uc;
+      const initInvUsd = (this.mem.products || [])
+        .filter(pr => pr && pr.active !== false && !pr.is_service && !pr.is_combo && pr.track_inventory !== false)
+        .reduce((s, pr) => {
+          const im = this.getInitialInvMeta(pr.id);
+          if (!(im.qty > 0)) return s;
+          const uc = Number(im.cost ?? pr.manual_cost_usd ?? pr.avg_cost_usd ?? 0);
+          return s + im.qty * uc;
         }, 0);
       const initCxcUsd = (this.mem.sales || [])
         .filter(v => v.status !== 'anulada' && /^saldo inicial por cobrar/i.test(String(v.notes || '')))

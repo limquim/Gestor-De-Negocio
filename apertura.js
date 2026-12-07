@@ -44,7 +44,7 @@ async function viewApertura() {
     };
   });
 
-  // Mapas de inventario inicial (sumando filas ref_type === 'apertura' vs movimientos posteriores reales)
+  // Mapas de inventario inicial (reconoce tanto filas de Apertura como ajustes iniciales previos hechos en Existencias / Importar)
   const stMap = Object.fromEntries(stockRows.map(s => [Number(s.product_id), Number(s.stock || 0)]));
   const apQtyMap = {};
   const apCostMap = {};
@@ -57,10 +57,13 @@ async function viewApertura() {
   const trackedProds = prods.filter(p => !p.is_service && !p.is_combo && p.track_inventory !== false);
   const invDraft = trackedProds.map(p => {
     const pid = Number(p.id);
-    const initQty = Math.max(0, Number(apQtyMap[pid] || 0));
+    const meta = (typeof LDB !== 'undefined' && typeof LDB.getInitialInvMeta === 'function')
+      ? LDB.getInitialInvMeta(pid)
+      : {mode: apQtyMap[pid] > 0 ? 'apertura' : 'none', qty: Math.max(0, Number(apQtyMap[pid] || 0)), cost: apCostMap[pid] ?? null};
+    const initQty = Math.max(0, Number(meta.qty || 0));
     const curSt = Number(stMap[pid] || 0);
     const laterDelta = Math.round((curSt - initQty) * 1000) / 1000;
-    const initCost = apCostMap[pid] != null ? Number(apCostMap[pid]) : Number(p.manual_cost_usd ?? p.avg_cost_usd ?? 0);
+    const initCost = meta.cost != null ? Number(meta.cost) : Number(p.manual_cost_usd ?? p.avg_cost_usd ?? 0);
     const salePr = Number(p.sale_price_usd || 0);
     return {
       product_id: pid,
@@ -68,6 +71,7 @@ async function viewApertura() {
       sku: p.sku || '',
       unit: p.unit || 'und',
       cat: p.product_categories?.name || '',
+      initMode: meta.mode || 'none',
       origQty: initQty,
       qty: initQty,
       laterDelta,
@@ -197,12 +201,16 @@ async function viewApertura() {
   const paintInvSub = (rowEl, it) => {
     const el = rowEl?.querySelector('.ap-inv-sub');
     if (!el) return;
-    const proj = Math.round((Number(it.qty || 0) + it.laterDelta) * 1000) / 1000;
-    const changed = Math.abs(Number(it.qty || 0) - it.origQty) >= 0.0004 || Math.abs(Number(it.cost || 0) - it.origCost) >= 0.00005 || Math.abs(Number(it.price || 0) - it.origPrice) >= 0.00005;
+    const curQ = Number(it.qty || 0);
+    const proj = Math.round((curQ + it.laterDelta) * 1000) / 1000;
+    const changed = Math.abs(curQ - it.origQty) >= 0.0004 || Math.abs(Number(it.cost || 0) - it.origCost) >= 0.00005 || Math.abs(Number(it.price || 0) - it.origPrice) >= 0.00005;
     const movTxt = Math.abs(it.laterDelta) >= 0.0004
       ? `Mov. posteriores: <b>${it.laterDelta > 0 ? '+' : ''}${qty(it.laterDelta)} ${esc(it.unit)}</b> · `
       : '';
-    el.innerHTML = `${movTxt}Stock actual${changed ? ' quedará en' : ''}: <b class="${proj < 0 ? 'bad' : 'in'}">${qty(proj)} ${esc(it.unit)}</b>${changed ? ' · <span class="warn">Modificado</span>' : ''}`;
+    const sumWarn = (it.origQty < 0.0004 && it.laterDelta > 0.0004)
+      ? `<br><span class="warn">Este stock viene de compras o producción; si escribes Cant. inicial aquí, se sumará a los ${qty(it.laterDelta)} ${esc(it.unit)} existentes.</span>`
+      : '';
+    el.innerHTML = `${movTxt}Stock actual${changed ? ' quedará en' : ''}: <b class="${proj < 0 ? 'bad' : 'in'}">${qty(proj)} ${esc(it.unit)}</b>${changed ? ' · <span class="warn">Modificado</span>' : ''}${sumWarn}`;
   };
 
   const drawInv = () => {
