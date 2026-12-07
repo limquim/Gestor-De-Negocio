@@ -711,7 +711,6 @@ async function viewProducir() {
         <label style="margin:0">Cantidad a producir <span id="pUnit" class="mut"></span>
           <input id="pQty" type="number" step="0.001" min="0.001" placeholder="Ej: 10">
         </label>
-        <div class="chips hidden" id="pBatchChips"></div>
         <small class="mut hidden" id="pFinStock" style="display:block"></small>
       </div>
     </div>
@@ -782,22 +781,6 @@ async function viewProducir() {
     const fp = fin();
     const n = +$('#pQty').value || 0;
     $('#pUnit').textContent = fp ? `(${fp.unit})` : '';
-
-    // Chips rápidos de multiplicador de lote (×1, ×2, ×3, ×5) cuando hay fórmula elegida
-    const bc = $('#pBatchChips');
-    if (mode === 'formula' && curRec && Number(curRec.yield_qty) > 0) {
-      const y = Number(curRec.yield_qty);
-      const mults = [1, 2, 3, 5];
-      bc.classList.remove('hidden');
-      bc.innerHTML = mults.map(m => {
-        const val = Math.round(y * m * 1000) / 1000;
-        const isOn = Math.abs(n - val) < 0.0005;
-        return `<button type="button" data-bqty="${val}" class="${isOn ? 'on' : ''}">${m}× (${qty(val)} ${esc(fp?.unit || 'und')})</button>`;
-      }).join('');
-    } else {
-      bc.classList.add('hidden');
-      bc.innerHTML = '';
-    }
 
     // Vista previa de stock del producto terminado
     const fs = $('#pFinStock');
@@ -1117,12 +1100,6 @@ async function viewProducir() {
     document.querySelectorAll('#pModeChips button').forEach(x => x.classList.toggle('on', x === b));
     if (mode === 'formula' && curRec && !$('#pQty').value) $('#pQty').value = Number(curRec.yield_qty || 1);
     syncView({reloadRecipe: mode === 'formula'});
-  };
-
-  $('#pBatchChips').onclick = (e) => {
-    const b = e.target.closest('[data-bqty]'); if (!b) return;
-    $('#pQty').value = b.dataset.bqty;
-    syncView();
   };
 
   $('#pQty').oninput = () => syncView();
