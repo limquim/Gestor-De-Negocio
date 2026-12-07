@@ -64,7 +64,7 @@ async function vData() {
   const sellable = products.filter(p => Number(p.sale_price_usd || 0) > 0 || p.is_service);
   const topProds = [...sellable]
     .sort((a, b) => (freq[b.id] || 0) - (freq[a.id] || 0) || a.name.localeCompare(b.name, 'es'))
-    .slice(0, 8);
+    .slice(0, 3);
   return {products, st: Object.fromEntries(stock.map(s => [s.product_id, Number(s.stock)])), custs, accs, lists, defIva, topProds};
 }
 async function saleDetail(id) {

@@ -303,3 +303,13 @@ input,select,textarea{max-width:100%}
 .ap-row input{background:var(--card)}
 .ap-inv-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem}
 @media(max-width:440px){.ap-inv-grid{grid-template-columns:1fr 1fr}}
+
+/* Filtro de categorías en Inventario > Productos y buscador de producto fabricado en Fórmulas */
+.filter-btn{width:46px;height:46px;padding:0;flex:none;color:var(--ink)}
+.filter-btn.on{background:var(--pri);color:var(--pri-ink);border-color:var(--pri)}
+.pr-flt-bar{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.42rem .75rem;border-radius:10px;background:color-mix(in srgb,var(--pri) 11%,var(--card));border:1px solid color-mix(in srgb,var(--pri) 32%,var(--line));font-size:.84rem}
+.fp-sel{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.65rem .8rem;border-radius:12px;background:var(--bg);border:1px solid color-mix(in srgb,var(--pri) 38%,var(--line))}
+.fp-box{padding:.65rem .7rem;border-radius:12px;background:var(--bg);border:1px solid var(--line)}
+.fp-box .fp-q{background:var(--card)}
+.fp-res{max-height:240px;overflow:auto}
+.fp-opt{min-height:46px;padding:.5rem .7rem}

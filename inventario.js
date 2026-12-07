@@ -390,7 +390,8 @@ async function showKardex(id) {
 views.inventario = viewInventario2;
 
 // ---------- Productos (formulario completo con categoría, impuesto y foto opcional) ----------
-const PR2 = {q: ''};
+const PR2 = {q: '', cat: 'all', catOpen: false};
+const FILTER_ICO = '<svg class="ic" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg>';
 function compressImage(file, max = 800) {
   return new Promise((res, rej) => {
     const img = new Image(), url = URL.createObjectURL(file);
@@ -418,16 +419,71 @@ async function viewProductos2() {
   const stMap = Object.fromEntries(stockRows.map(s => [s.product_id, Number(s.stock || 0)]));
   const regProds = prods.filter(p => !p.is_combo);
   const D = {cats, units, taxes, photos: !!set.enable_product_photos, allProds: regProds, stMap};
+  const validCatIds = new Set(cats.map(c => String(c.id)));
+  if (PR2.cat !== 'all' && PR2.cat !== 'null' && !validCatIds.has(String(PR2.cat))) PR2.cat = 'all';
+  const catCounts = {};
+  let noCatCount = 0;
+  regProds.forEach(p => {
+    if (p.category_id == null || !validCatIds.has(String(p.category_id))) noCatCount++;
+    else catCounts[String(p.category_id)] = (catCounts[String(p.category_id)] || 0) + 1;
+  });
+
   $('#view').innerHTML = `<div class="stack" style="gap:.6rem;margin-bottom:.8rem">
       <div class="row0" style="gap:.5rem">
         <button type="button" class="btn" id="prAddTop" style="flex:1">+ Nuevo producto</button>
       </div>
-      <div class="scan-row"><input id="prQ" type="search" placeholder="Buscar producto o escanear código" value="${esc(PR2.q)}"><button type="button" class="icon-btn scan-btn" id="prScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
+      <div class="scan-row">
+        <input id="prQ" type="search" placeholder="Buscar producto o escanear código" value="${esc(PR2.q)}">
+        <button type="button" class="icon-btn scan-btn" id="prScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button>
+        <button type="button" class="icon-btn filter-btn ${PR2.cat !== 'all' ? 'on' : ''}" id="prCatBtn" title="Filtrar por categoría" aria-label="Filtrar por categoría">${FILTER_ICO}</button>
+      </div>
+      <div id="prCatPanel" class="cat-inline stack ${PR2.catOpen ? '' : 'hidden'}" style="gap:.45rem">
+        <div class="title-row">
+          <small class="mut"><b>Filtrar por categoría</b></small>
+          <button type="button" class="lnk ${PR2.cat !== 'all' ? '' : 'hidden'}" id="prCatReset" style="padding:0;font-size:.82rem">Ver todas</button>
+        </div>
+        <div class="chips" id="prCatChips">
+          <button type="button" data-pcat="all" class="${PR2.cat === 'all' ? 'on' : ''}">Todas (${regProds.length})</button>
+          ${cats.map(c => `<button type="button" data-pcat="${c.id}" class="${String(PR2.cat) === String(c.id) ? 'on' : ''}">${esc(c.name)} (${catCounts[String(c.id)] || 0})</button>`).join('')}
+          ${noCatCount > 0 ? `<button type="button" data-pcat="null" class="${PR2.cat === 'null' ? 'on' : ''}">Sin categoría (${noCatCount})</button>` : ''}
+        </div>
+      </div>
+      <div id="prCatActive" class="pr-flt-bar hidden"></div>
     </div>
     <div class="list" id="prList"></div><button class="fab" id="prAdd" aria-label="Nuevo producto">+</button>`;
+
+  const syncCatUI = (shownCount) => {
+    const btn = $('#prCatBtn'), panel = $('#prCatPanel'), actBar = $('#prCatActive');
+    if (btn) btn.classList.toggle('on', PR2.cat !== 'all' || PR2.catOpen);
+    if (panel) panel.classList.toggle('hidden', !PR2.catOpen);
+    if ($('#prCatReset')) $('#prCatReset').classList.toggle('hidden', PR2.cat === 'all');
+    document.querySelectorAll('#prCatChips [data-pcat]').forEach(x => {
+      x.classList.toggle('on', String(x.dataset.pcat) === String(PR2.cat));
+    });
+    if (actBar) {
+      if (PR2.cat === 'all') {
+        actBar.classList.add('hidden');
+        actBar.innerHTML = '';
+      } else {
+        const cname = PR2.cat === 'null' ? 'Sin categoría' : (cats.find(c => String(c.id) === String(PR2.cat))?.name || 'Categoría');
+        actBar.classList.remove('hidden');
+        actBar.innerHTML = `<span>Categoría: <b>${esc(cname)}</b> (${shownCount})</span><button type="button" class="lnk" id="prCatClr" style="padding:0;font-size:.82rem">Quitar filtro &times;</button>`;
+        if ($('#prCatClr')) $('#prCatClr').onclick = () => { PR2.cat = 'all'; PR2.catOpen = false; draw(); };
+      }
+    }
+  };
+
   const draw = () => {
-    const t = PR2.q.toLowerCase();
-    $('#prList').innerHTML = regProds.filter(p => !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).map(p => {
+    const t = PR2.q.trim().toLowerCase();
+    const filtered = regProds.filter(p => {
+      if (PR2.cat !== 'all') {
+        const pidCat = (p.category_id == null || !validCatIds.has(String(p.category_id))) ? 'null' : String(p.category_id);
+        if (pidCat !== String(PR2.cat)) return false;
+      }
+      return !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t);
+    });
+    syncCatUI(filtered.length);
+    $('#prList').innerHTML = filtered.map(p => {
       const c = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0), pr = Number(p.sale_price_usd || 0);
       const isRaw = isRawMaterialProd(p);
       const mg = pr > 0 && c > 0 ? Math.round((pr - c) / pr * 100) : null;
@@ -448,7 +504,7 @@ async function viewProductos2() {
       <small>${esc(p.sku || 'Sin código')} | ${esc(p.product_categories?.name || 'Sin categoría')}${eb ? ` | <span class="${eb.cls}">${esc(eb.text)}</span>` : ''}</small>
       <small>${priceLine}</small></span></span>
       ${stockPill}</button>`;
-    }).join('') || '<p class="mut">No hay productos. Pulsa + para crear el primero.</p>';
+    }).join('') || `<p class="mut">${PR2.cat !== 'all' || PR2.q.trim() ? 'No hay productos con ese filtro.' : 'No hay productos. Pulsa + para crear el primero.'}</p>`;
   };
   draw();
   const handleProdScan = (code) => {
@@ -458,7 +514,7 @@ async function viewProductos2() {
         setTimeout(() => comboForm(hit, D), 260);
         return {ok: true, msg: 'Abriendo combo: ' + hit.name};
       }
-      PR2.q = hit.sku || hit.name; $('#prQ').value = PR2.q; draw();
+      PR2.cat = 'all'; PR2.catOpen = false; PR2.q = hit.sku || hit.name; $('#prQ').value = PR2.q; draw();
       setTimeout(() => prodForm(hit, D), 260);
       return {ok: true, msg: 'Abriendo: ' + hit.name};
     }
@@ -473,6 +529,14 @@ async function viewProductos2() {
   $('#prQ').oninput = (e) => { PR2.q = e.target.value; draw(); };
   bindEnterSku($('#prQ'), (code) => { handleProdScan(code); return true; });
   $('#prScan').onclick = () => openScanner({title: 'Buscar o crear producto', continuous: false, onCode: handleProdScan});
+  $('#prCatBtn').onclick = () => { PR2.catOpen = !PR2.catOpen; syncCatUI(document.querySelectorAll('#prList .item').length); };
+  $('#prCatChips').onclick = (e) => {
+    const b = e.target.closest('[data-pcat]'); if (!b) return;
+    PR2.cat = b.dataset.pcat;
+    PR2.catOpen = false;
+    draw();
+  };
+  if ($('#prCatReset')) $('#prCatReset').onclick = () => { PR2.cat = 'all'; PR2.catOpen = false; draw(); };
   $('#prAdd').onclick = () => prodForm(null, D);
   if ($('#prAddTop')) $('#prAddTop').onclick = () => prodForm(null, D);
   $('#prList').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) prodForm(regProds.find(p => String(p.id) === b.dataset.id), D); };
