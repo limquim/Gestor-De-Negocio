@@ -96,17 +96,20 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
           <b>${esc(selP.name)}</b>
           <small class="mut" style="display:block">${esc(formatPickerSub(selP, mode, st))}</small>
         </div>
-        <div class="row0" style="gap:.35rem;flex-wrap:wrap">
+        <div class="row0" style="gap:.35rem;flex-wrap:wrap;flex:none">
           <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+          <button type="button" class="btn ghost fp-clr" data-nodelay="1" title="Quitar selección" aria-label="Quitar selección" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
           ${extraActionHtml}
         </div>
       </div>`;
       const chg = wrapEl.querySelector('.fp-chg');
+      const clr = wrapEl.querySelector('.fp-clr');
       if (chg) chg.onclick = () => {
         openSearch = true;
         paint();
         setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30);
       };
+      if (clr) clr.onclick = () => setVal('');
     } else {
       wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.4rem">
         <div class="row0" style="gap:.4rem">
@@ -214,14 +217,19 @@ function mountRecipePicker({wrapEl, hiddenInput, recipes, pm, initialId = null, 
           <b>${esc(selR.name)}</b>
           <small class="mut" style="display:block">${esc(subOf(selR))}</small>
         </div>
-        <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+        <div class="row0" style="gap:.35rem;flex:none">
+          <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+          <button type="button" class="btn ghost fp-clr" data-nodelay="1" title="Quitar fórmula seleccionada" aria-label="Quitar fórmula seleccionada" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+        </div>
       </div>`;
       const chg = wrapEl.querySelector('.fp-chg');
+      const clr = wrapEl.querySelector('.fp-clr');
       if (chg) chg.onclick = () => {
         openSearch = true;
         paint();
         setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30);
       };
+      if (clr) clr.onclick = () => setVal('');
     } else {
       wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.4rem">
         <div class="row0" style="gap:.4rem">
@@ -1068,9 +1076,7 @@ async function viewProducir() {
       onChange: (picked) => {
         curRec = picked;
         rows = [];
-        if (picked) {
-          $('#pQty').value = Number(picked.yield_qty || 1);
-        }
+        $('#pQty').value = picked ? Number(picked.yield_qty || 1) : '';
         syncView({reloadRecipe: true});
       }
     });
