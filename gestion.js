@@ -468,6 +468,36 @@ async function viewRespaldo() {
   const pulledTot = Number(LDB.sync?.stats?.pulled || 0);
   const pushedTot = Number(LDB.sync?.stats?.pushed || 0);
   const tokenOk = !!(gd && gd.hasValidToken());
+  const diag = (gd && typeof gd.getDiagnostics === 'function') ? gd.getDiagnostics() : null;
+  const dupList = diag?.duplicateFolders || [];
+  const hasDupFolders = dupList.length > 1;
+
+  const conflictBanner = (gs.connected && gd?.remoteNewer) ? `
+    <div class="card stack" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--bad);gap:.45rem">
+      <b class="bad">Desfase de época detectado con Google Drive</b>
+      <small class="mut" style="display:block;line-height:1.38">Este equipo (<b>${esc(diag?.epochShort || '—')}</b>) y Drive (<b>${esc(diag?.remoteEpochShort || '—')}</b>) tienen sesiones distintas y no cruzarán cambios hasta unificarlos.</small>
+      <button type="button" class="btn" id="gdResolveConflict" data-nodelay="1" style="min-height:40px;font-size:.88rem">Resolver desfase ahora</button>
+    </div>` : '';
+
+  const dupFoldersBanner = (gs.connected && hasDupFolders) ? `
+    <div class="card stack" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--tag);gap:.45rem">
+      <b>Se detectaron ${dupList.length} carpetas con el mismo nombre en Drive</b>
+      <small class="mut" style="display:block;line-height:1.38">La app unificó automáticamente la carpeta más actualizada (<b>${esc(diag.folderShort)}</b>) para que ambos teléfonos apunten al mismo sitio:</small>
+      <div class="stack" style="gap:.2rem">
+        ${dupList.map(f => `<small class="mut" style="display:block">• <b>${esc(f.short)}</b>${f.active ? ' <span class="badge ok" style="font-size:.68rem">Activa</span>' : ' <span class="badge low" style="font-size:.68rem">Duplicada</span>'} · ${f.fileCount} ${f.fileCount === 1 ? 'archivo' : 'archivos'}${f.latestAt ? ' · ' + fdate(f.latestAt) : ''}</small>`).join('')}
+      </div>
+      <div class="row" style="margin:0">
+        ${diag.emptyDuplicateCount > 0 ? `<button type="button" class="btn ghost" id="gdCleanDupBtn" data-nodelay="1" style="min-height:38px;font-size:.84rem">Eliminar ${diag.emptyDuplicateCount} vacía(s)</button>` : ''}
+        <button type="button" class="btn ghost" id="gdRecheckDupBtn" data-nodelay="1" style="min-height:38px;font-size:.84rem">Volver a verificar</button>
+      </div>
+      ${diag.emptyDuplicateCount < (dupList.length - 1) ? `<small class="mut" style="display:block;line-height:1.35">Las carpetas duplicadas con archivos no se borran solas por seguridad; revísalas en tu app de Google Drive y envía a la papelera la obsoleta.</small>` : ''}
+    </div>` : '';
+
+  const lastErrBanner = (gs.connected && diag?.lastError?.message) ? `
+    <div class="card" style="margin:0;padding:.65rem .8rem;background:var(--bg);border-left:4px solid var(--bad)">
+      <small class="bad" style="display:block;font-weight:700">Último aviso (${diag.lastError.at ? fdate(diag.lastError.at) : 'reciente'}):</small>
+      <small class="mut" style="display:block;margin-top:.15rem">${esc(diag.lastError.message)}</small>
+    </div>` : '';
 
   $('#view').innerHTML = `
     <div class="card stack" style="border-left:5px solid var(--pri)">
@@ -478,6 +508,9 @@ async function viewRespaldo() {
       <p class="mut" style="margin:0">Usa <b>registro por lotes separados (Append-Only Log)</b> en tu carpeta privada <i>${esc(gd ? gd.folderName() : 'Respaldos')}</i>: cada teléfono guarda sus cambios en documentos propios y siempre descarga los del otro equipo antes de subir, evitando pisar datos.</p>
 
       ${gs.connected ? `
+        ${conflictBanner}
+        ${dupFoldersBanner}
+        ${lastErrBanner}
         <div class="rl"><span>Cuenta Google</span><b>${esc(gs.email || 'Conectada')}</b></div>
         <div class="rl"><span>Última sincronización</span><b>${gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente'}</b></div>
         <div class="rl"><span>Último respaldo maestro (100% Full)</span><b>${gs.lastFullSyncAt ? fdate(gs.lastFullSyncAt) : (gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente')}</b></div>
@@ -502,13 +535,25 @@ async function viewRespaldo() {
           <button type="button" class="btn ghost" id="gdFullBtn">Subir respaldo 100% Full</button>
         </div>
         <details class="pf-adv" style="margin-top:.15rem">
-          <summary>Opciones avanzadas / Recuperación de emergencia</summary>
-          <div class="stack" style="margin-top:.55rem;gap:.55rem">
+          <summary>Opciones avanzadas / Diagnóstico y Recuperación</summary>
+          <div class="stack" style="margin-top:.55rem;gap:.6rem">
             <small class="mut" style="display:block;line-height:1.38">Para traer cambios del otro teléfono usa siempre <b>Sincronizar ahora</b>. Usa <b>Restaurar</b> únicamente si cambiaste de teléfono o necesitas volver a una copia anterior.</small>
             <div class="row" style="margin:0">
               <button type="button" class="btn ghost" id="gdRestBtn">Ver historial / Restaurar (7 días)</button>
               <button type="button" class="lnk bad" id="gdDiscBtn" style="padding:0">Desvincular cuenta</button>
             </div>
+            ${diag ? `
+              <div class="pf-sec stack" style="gap:.22rem">
+                <div class="pf-sec-title">Diagnóstico de sincronización (Soporte)</div>
+                <div class="rl"><span>Código de Época (Sesión)</span><b>${esc(diag.epochShort)}${diag.epochMismatch ? ` <span class="bad">≠ ${esc(diag.remoteEpochShort)}</span>` : ''}</b></div>
+                <div class="rl"><span>Código de Carpeta Drive</span><b>${esc(diag.folderShort)}${hasDupFolders ? ` <span class="warn">(${dupList.length} carpetas)</span>` : ''}</b></div>
+                <div class="rl"><span>ID de este equipo</span><b>${esc(diag.deviceShort)}</b></div>
+                <div class="rl"><span>Versión de la app</span><b>${esc(diag.appVersion)}</b></div>
+                <small class="mut" style="display:block;margin-top:.2rem;line-height:1.35">Para que dos teléfonos se sincronicen entre sí, ambos deben mostrar el mismo <b>Código de Época</b> y el mismo <b>Código de Carpeta Drive</b>.</small>
+                <div class="row" style="margin:.25rem 0 0">
+                  <button type="button" class="btn ghost" id="gdCopyDiagBtn" data-nodelay="1" style="min-height:38px;font-size:.84rem">Copiar diagnóstico</button>
+                </div>
+              </div>` : ''}
           </div>
         </details>
       ` : hasCid ? `
@@ -551,6 +596,37 @@ async function viewRespaldo() {
   if ($('#gdConnBtn')) $('#gdConnBtn').onclick = () => run(async () => { await gd.connect(); render(); });
   if ($('#gdSyncBtn')) $('#gdSyncBtn').onclick = () => run(async () => { await gd.syncNow({manual: true}); render(); });
   if ($('#gdFullBtn')) $('#gdFullBtn').onclick = () => run(async () => { await gd.syncNow({manual: true, forceFull: true}); render(); });
+  if ($('#gdResolveConflict')) $('#gdResolveConflict').onclick = () => run(() => gd.openConflictSheet(gd.remoteNewer));
+  if ($('#gdCleanDupBtn')) $('#gdCleanDupBtn').onclick = () => run(async () => {
+    if (!confirm('¿Eliminar las carpetas duplicadas vacías en Google Drive? La carpeta activa con tus datos se conserva intacta.')) return;
+    const r = await gd.cleanEmptyDuplicateFolders();
+    toast(r.deleted ? `${r.deleted} carpeta(s) vacía(s) eliminada(s)` : 'No había carpetas vacías por eliminar');
+    render();
+  });
+  if ($('#gdRecheckDupBtn')) $('#gdRecheckDupBtn').onclick = () => run(async () => {
+    await gd.requestToken(true);
+    await gd.ensureFolder(false);
+    toast('Carpetas de Drive verificadas');
+    render();
+  });
+  if ($('#gdCopyDiagBtn')) $('#gdCopyDiagBtn').onclick = () => run(async () => {
+    const d = gd.getDiagnostics();
+    const txt = [
+      `Diagnóstico Sync (${d.appVersion})`,
+      `Cuenta: ${d.email || 'Sin correo'}`,
+      `Época: ${d.epochShort}${d.epochMismatch ? ' (Drive: ' + d.remoteEpochShort + ' - DESFASE)' : ''}`,
+      `Carpeta: ${d.folderShort} (${d.duplicateFolders.length > 1 ? d.duplicateFolders.length + ' duplicadas' : '1 única'})`,
+      `Equipo: ${d.deviceShort}`,
+      `Pendientes: ${d.pendingOps}`,
+      d.lastError?.message ? `Último aviso: ${d.lastError.message}` : ''
+    ].filter(Boolean).join('\n');
+    try {
+      await navigator.clipboard.writeText(txt);
+      toast('Diagnóstico copiado al portapapeles');
+    } catch (e) {
+      prompt('Copia este diagnóstico:', txt);
+    }
+  });
   if ($('#gdRestBtn')) $('#gdRestBtn').onclick = () => run(() => gd.openRestorePicker(false));
   if ($('#gdDiscBtn')) $('#gdDiscBtn').onclick = () => {
     if (!confirm('¿Desvincular tu cuenta de Google Drive de este dispositivo? Tus respaldos en Drive no se borran.')) return;

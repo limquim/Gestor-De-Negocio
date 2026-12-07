@@ -562,6 +562,9 @@ const LDB = {
           today: op.origDate || this.todayStr(),
           rate: op.origRate || 1
         });
+        if (res && res.error) {
+          return {applied: false, error: res.error?.message || String(res.error)};
+        }
         if (res && !res.error && op.created && op.created[0]) {
           const c0 = op.created[0];
           const localId = this.extractRpcCreatedId(op.fn, res.data);
@@ -591,7 +594,10 @@ const LDB = {
           _createdMeta: Array.isArray(op.created) ? op.created : null,
           _remoteDeviceId: op.deviceId
         };
-        await this._execWriteCore(spec, {now: op.at || new Date().toISOString()});
+        const wres = await this._execWriteCore(spec, {now: op.at || new Date().toISOString()});
+        if (wres && wres.error) {
+          return {applied: false, error: wres.error?.message || String(wres.error)};
+        }
       }
       this.sync.appliedOpIds.push(op.opId);
       this.sync.stats = this.sync.stats || {pulled: 0, pushed: 0};
@@ -609,19 +615,22 @@ const LDB = {
 
   async applyRemoteBatch(ops) {
     let applied = 0, skipped = 0, errors = 0;
+    const errorMsgs = [];
     const sorted = [...(ops || [])].sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
     for (const op of sorted) {
       const r = await this.applyRemoteOp(op);
       if (r.applied) applied++;
-      else if (r.error) errors++;
-      else skipped++;
+      else if (r.error) {
+        errors++;
+        if (errorMsgs.length < 5) errorMsgs.push(`${op.fn || op.table || 'op'}: ${r.error}`);
+      } else skipped++;
     }
     if (applied > 0) {
       await this.recalcularCostos();
       this.meta.dirtySinceBackup = this.sync.pendingOps.length;
       await this.idbPut('kv', this.meta, 'meta');
     }
-    return {applied, skipped, errors};
+    return {applied, skipped, errors, errorMsgs};
   },
 
   nextId(table) {
@@ -3571,7 +3580,7 @@ const LDB = {
     }
     if (gd?.remoteNewer && online) {
       bar.className = 'netbar pend';
-      bar.innerHTML = `<span><b>Hay un respaldo maestro nuevo en Drive</b> (otro equipo)</span><span class="row0" style="gap:.35rem"><button type="button" class="netbar-btn" id="nbGdPull">Revisar ahora</button><button type="button" class="netbar-btn" id="nbGdIgn" style="padding:.28rem .5rem">&times;</button></span>`;
+      bar.innerHTML = `<span><b>Desfase de sincronización con Drive</b> (época distinta)</span><span class="row0" style="gap:.35rem"><button type="button" class="netbar-btn" id="nbGdPull">Resolver ahora</button><button type="button" class="netbar-btn" id="nbGdIgn" style="padding:.28rem .5rem">&times;</button></span>`;
       const pull = document.querySelector('#nbGdPull'), ign = document.querySelector('#nbGdIgn');
       if (pull) pull.onclick = () => run(() => gd.openConflictSheet(gd.remoteNewer));
       if (ign) ign.onclick = () => { gd.remoteNewer = null; this.paintBar(); };

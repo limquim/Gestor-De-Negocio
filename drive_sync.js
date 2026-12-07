@@ -28,7 +28,10 @@ const GDRIVE = {
     lastSyncAt: null,
     lastFullSyncAt: null,
     customClientId: '',
-    processedFileIds: []
+    processedFileIds: [],
+    duplicateFolders: [],
+    lastError: null,
+    lastDiag: null
   },
 
   init() {
@@ -44,7 +47,8 @@ const GDRIVE = {
       this.state = {
         ...this.state,
         ...saved,
-        processedFileIds: Array.isArray(saved.processedFileIds) ? saved.processedFileIds.slice(-600) : []
+        processedFileIds: Array.isArray(saved.processedFileIds) ? saved.processedFileIds.slice(-600) : [],
+        duplicateFolders: Array.isArray(saved.duplicateFolders) ? saved.duplicateFolders : []
       };
     }
     // Recuperar token temporal de sesión si aún no expira
@@ -179,27 +183,111 @@ const GDRIVE = {
     } catch (e) {}
   },
 
+  shortCode(val, prefix = '') {
+    const raw = String(val || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+    if (!raw) return '—';
+    const tail = raw.length > 6 ? raw.slice(-6) : raw;
+    return prefix ? `${prefix}-${tail}` : tail;
+  },
+
+  getDiagnostics() {
+    const ep = (typeof LDB !== 'undefined' && LDB.sync?.epoch) ? String(LDB.sync.epoch) : '';
+    const dev = (typeof LDB !== 'undefined' && LDB.meta?.deviceId) ? String(LDB.meta.deviceId) : '';
+    const fid = String(this.state.folderId || '');
+    const remEp = String(this.remoteNewer?.appProperties?.epoch || this.state.lastDiag?.remoteEpoch || '');
+    const dups = Array.isArray(this.state.duplicateFolders) ? this.state.duplicateFolders : [];
+    const emptyDups = dups.filter(f => !f.active && Number(f.fileCount || 0) === 0);
+    return {
+      connected: !!this.state.connected,
+      email: this.state.email || '',
+      folderName: this.folderName(),
+      folderId: fid,
+      folderShort: this.shortCode(fid, 'DRV'),
+      epoch: ep,
+      epochShort: this.shortCode(ep, 'EP'),
+      remoteEpoch: remEp,
+      remoteEpochShort: remEp ? this.shortCode(remEp, 'EP') : '—',
+      epochMismatch: !!(this.remoteNewer || (remEp && ep && remEp !== ep)),
+      deviceId: dev,
+      deviceShort: this.shortCode(dev, 'EQ'),
+      pendingOps: (typeof LDB !== 'undefined' && typeof LDB.getPendingOps === 'function') ? LDB.getPendingOps().length : 0,
+      duplicateFolders: dups,
+      emptyDuplicateCount: emptyDups.length,
+      lastSyncAt: this.state.lastSyncAt || null,
+      lastFullSyncAt: this.state.lastFullSyncAt || null,
+      lastError: this.state.lastError || null,
+      lastDiag: this.state.lastDiag || null,
+      appVersion: (typeof APP_VERSION !== 'undefined' ? APP_VERSION : '—')
+    };
+  },
+
+  // Consulta siempre las carpetas con el nombre del negocio para detectar duplicados y unificar ambos teléfonos en la misma carpeta
   async ensureFolder(interactive = false) {
-    // Verificar si folderId guardado sigue activo y no está en papelera
-    if (this.state.folderId) {
-      try {
-        const chk = await this.apiFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(this.state.folderId)}?fields=id,name,trashed`, {}, interactive);
-        const jf = await chk.json();
-        if (jf && jf.id && !jf.trashed) return jf.id;
-      } catch (e) {
-        this.state.folderId = '';
-      }
-    }
+    const prevId = this.state.folderId || '';
     const name = this.folderName().replace(/'/g, "\\'");
     const qStr = `mimeType='application/vnd.google-apps.folder' and name='${name}' and trashed=false`;
     const listR = await this.apiFetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qStr)}&fields=files(id,name,createdTime)&orderBy=createdTime%20asc&pageSize=10`, {}, interactive);
     const listJ = await listR.json();
-    if (listJ?.files?.length) {
-      this.state.folderId = listJ.files[0].id;
+    const folders = Array.isArray(listJ?.files) ? listJ.files : [];
+
+    if (folders.length === 1) {
+      const only = folders[0];
+      this.state.folderId = only.id;
+      this.state.duplicateFolders = [];
+      if (prevId && prevId !== only.id) {
+        this.state.processedFileIds = [];
+      }
       this.saveState();
-      return this.state.folderId;
+      return only.id;
     }
-    // Crear carpeta privada nueva
+
+    if (folders.length > 1) {
+      // Inspeccionar carpetas duplicadas para elegir determinísticamente la misma carpeta activa en todos los dispositivos
+      const inspected = [];
+      for (const f of folders.slice(0, 6)) {
+        let fl = [];
+        try { fl = await this.listFolderFiles(f.id, false); } catch (e) {}
+        const snap = fl.find(x => x.name === 'respaldo_actual.json') || null;
+        let latestAt = '';
+        fl.forEach(x => {
+          const ts = x.modifiedTime || x.createdTime || '';
+          if (ts && (!latestAt || ts > latestAt)) latestAt = ts;
+        });
+        inspected.push({
+          id: f.id,
+          name: f.name,
+          createdTime: f.createdTime || '',
+          fileCount: fl.length,
+          hasSnap: !!snap,
+          snapEpoch: snap?.appProperties?.epoch || '',
+          latestAt
+        });
+      }
+      inspected.sort((a, b) =>
+        (b.hasSnap ? 1 : 0) - (a.hasSnap ? 1 : 0) ||
+        String(b.latestAt || '').localeCompare(String(a.latestAt || '')) ||
+        Number(b.fileCount || 0) - Number(a.fileCount || 0) ||
+        String(a.createdTime || '').localeCompare(String(b.createdTime || ''))
+      );
+      const best = inspected[0];
+      this.state.folderId = best.id;
+      this.state.duplicateFolders = inspected.map(x => ({
+        id: x.id,
+        short: this.shortCode(x.id, 'DRV'),
+        createdTime: x.createdTime,
+        fileCount: x.fileCount,
+        hasSnap: x.hasSnap,
+        latestAt: x.latestAt,
+        active: x.id === best.id
+      }));
+      if (prevId && prevId !== best.id) {
+        this.state.processedFileIds = [];
+      }
+      this.saveState();
+      return best.id;
+    }
+
+    // Si no existe ninguna carpeta todavía, crear carpeta privada nueva
     const cr = await this.apiFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -207,8 +295,23 @@ const GDRIVE = {
     }, interactive);
     const cj = await cr.json();
     this.state.folderId = cj.id;
+    this.state.duplicateFolders = [];
     this.saveState();
     return cj.id;
+  },
+
+  async cleanEmptyDuplicateFolders() {
+    await this.requestToken(true);
+    await this.ensureFolder(false);
+    const empties = (this.state.duplicateFolders || []).filter(f => !f.active && Number(f.fileCount || 0) === 0);
+    if (!empties.length) return {deleted: 0};
+    let deleted = 0;
+    for (const f of empties) {
+      await this.deleteFile(f.id, false);
+      deleted++;
+    }
+    await this.ensureFolder(false);
+    return {deleted};
   },
 
   async listFolderFiles(folderId, interactive = false) {
@@ -285,6 +388,9 @@ const GDRIVE = {
     this.state.email = '';
     this.state.folderId = '';
     this.state.processedFileIds = [];
+    this.state.duplicateFolders = [];
+    this.state.lastError = null;
+    this.state.lastDiag = null;
     this.remoteNewer = null;
     this.saveState();
     if (typeof LDB !== 'undefined') LDB.paintBar();
@@ -318,7 +424,7 @@ const GDRIVE = {
   },
 
   // ---------- Motor principal Append-Only Log: 1) Recibe primero -> 2) Sube paquete nuevo -> 3) Compacta si aplica ----------
-  async syncNow({manual = true, forceFull = false, silent = false, pullOnly = false} = {}) {
+  async syncNow({manual = true, forceFull = false, silent = false, pullOnly = false, overwriteEpoch = false} = {}) {
     if (this.syncing) return {busy: true};
     if (!this.state.connected && !manual) return {skipped: true};
     if (!navigator.onLine) {
@@ -342,42 +448,62 @@ const GDRIVE = {
       const dailyFiles = files.filter(f => /^respaldo_\d{4}-\d{2}-\d{2}\.json$/.test(f.name));
       const opFiles = files.filter(f => f.name.startsWith('ops_') && f.name.endsWith('.json'));
 
-      // 0. Verificar si el snapshot maestro cambió de época (ej: el otro equipo restauró un respaldo viejo o reinició de fábrica)
+      // 0. Detección OBLIGATORIA de desfase de época: si respaldo_actual.json tiene otro epoch, nunca ignorar en silencio
       const remEpoch = snapFile?.appProperties?.epoch || '';
-      if (snapFile && remEpoch && LDB.sync.epoch && remEpoch !== LDB.sync.epoch) {
-        const remDev = snapFile.appProperties?.deviceId || '';
-        const remMod = snapFile.modifiedTime || '';
-        const myLast = this.state.lastSyncAt || '';
-        if (remDev && remDev !== LDB.meta.deviceId && (!myLast || remMod > myLast)) {
-          this.remoteNewer = snapFile;
-          this.saveState();
-          LDB.paintBar();
-          if (manual) await this.openConflictSheet(snapFile);
-          return {conflict: true};
-        }
+      if (!overwriteEpoch && snapFile && remEpoch && LDB.sync.epoch && remEpoch !== LDB.sync.epoch) {
+        this.remoteNewer = snapFile;
+        this.state.lastDiag = {
+          at: new Date().toISOString(),
+          epochMismatch: true,
+          remoteEpoch: remEpoch,
+          localEpoch: LDB.sync.epoch,
+          pulledOps: 0,
+          pushedOps: 0,
+          pullErrors: 0,
+          ignoredEpochFiles: 0
+        };
+        this.saveState();
+        LDB.paintBar();
+        if (manual) await this.openConflictSheet(snapFile);
+        return {conflict: true, reason: 'epoch_mismatch'};
       }
 
       // 1. PULL FIRST: Descargar y aplicar en orden cronológico todos los paquetes ops_*.json nuevos de otros equipos
       const processedSet = new Set(this.state.processedFileIds || []);
       let pulledOps = 0;
       let pulledFiles = 0;
+      let pullErrors = 0;
+      let lastPullErr = '';
+      let ignoredEpochFiles = 0;
       for (const f of opFiles) {
         if (processedSet.has(f.id)) continue;
         const fEpoch = f.appProperties?.epoch || '';
         if (fEpoch && LDB.sync.epoch && fEpoch !== LDB.sync.epoch) {
-          processedSet.add(f.id);
+          ignoredEpochFiles++;
           continue;
         }
-        // Si fue subido por este mismo dispositivo y ya no hay nada nuevo, igual podemos validar por opId (idempotente)
-        const batch = await this.downloadJsonFile(f.id, false);
-        if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
-          if (!batch.epoch || !LDB.sync.epoch || batch.epoch === LDB.sync.epoch) {
+        try {
+          const batch = await this.downloadJsonFile(f.id, false);
+          if (batch && batch.format === 'gestor_ops_v1' && Array.isArray(batch.ops)) {
+            if (batch.epoch && LDB.sync.epoch && batch.epoch !== LDB.sync.epoch) {
+              ignoredEpochFiles++;
+              continue;
+            }
             const res = await LDB.applyRemoteBatch(batch.ops);
             pulledOps += res.applied;
             if (res.applied > 0) pulledFiles++;
+            if (res.errors > 0) {
+              pullErrors += res.errors;
+              lastPullErr = (res.errorMsgs && res.errorMsgs[0]) || 'Error al aplicar cambio remoto';
+              // NO marcar el archivo como procesado para permitir reintento cuando se actualice la app
+              continue;
+            }
           }
+          processedSet.add(f.id);
+        } catch (fileErr) {
+          pullErrors++;
+          lastPullErr = fileErr?.message || 'Error leyendo archivo de cambios en Drive';
         }
-        processedSet.add(f.id);
       }
       this.state.processedFileIds = [...processedSet].slice(-600);
 
@@ -476,6 +602,19 @@ const GDRIVE = {
 
       const doneIso = new Date().toISOString();
       this.state.lastSyncAt = doneIso;
+      this.state.lastDiag = {
+        at: doneIso,
+        epochMismatch: false,
+        remoteEpoch: (didFull || !remEpoch) ? LDB.sync.epoch : remEpoch,
+        localEpoch: LDB.sync.epoch,
+        pulledOps,
+        pushedOps,
+        pullErrors,
+        ignoredEpochFiles
+      };
+      this.state.lastError = pullErrors > 0
+        ? {at: doneIso, message: `${pullErrors} ${pullErrors === 1 ? 'cambio' : 'cambios'} no se pudieron aplicar (${lastPullErr})`}
+        : null;
       LDB.meta.lastDriveSyncAt = doneIso;
       LDB._syncBarDismissed = false;
       this.remoteNewer = null;
@@ -487,20 +626,27 @@ const GDRIVE = {
       }
 
       if (!silent && typeof toast === 'function') {
-        if (pulledOps > 0 && pushedOps > 0) {
-          toast(`Sincronizado: ${pulledOps} recibido(s) y ${pushedOps} enviado(s)`);
+        const dupNote = (this.state.duplicateFolders?.length || 0) > 1
+          ? ` · Aviso: ${this.state.duplicateFolders.length} carpetas en Drive`
+          : '';
+        if (pullErrors > 0) {
+          toast(`Sincronización parcial: ${pullErrors} cambio(s) con error. Revisa que ambos teléfonos tengan la misma versión.`, true);
+        } else if (pulledOps > 0 && pushedOps > 0) {
+          toast(`Sincronizado: ${pulledOps} recibido(s) y ${pushedOps} enviado(s)${dupNote}`);
         } else if (pulledOps > 0) {
-          toast(`Sincronizado: ${pulledOps} ${pulledOps === 1 ? 'cambio recibido' : 'cambios recibidos'} del otro equipo`);
+          toast(`Sincronizado: ${pulledOps} ${pulledOps === 1 ? 'cambio recibido' : 'cambios recibidos'} del otro equipo${dupNote}`);
         } else if (pushedOps > 0) {
-          toast(`Sincronizado: ${pushedOps} ${pushedOps === 1 ? 'cambio enviado' : 'cambios enviados'} a Drive`);
+          toast(`Sincronizado: ${pushedOps} ${pushedOps === 1 ? 'cambio enviado' : 'cambios enviados'} a Drive${dupNote}`);
         } else if (didFull) {
-          toast('Respaldo completo (100% Full) guardado en Google Drive');
+          toast(`Respaldo completo (100% Full) guardado en Google Drive${dupNote}`);
         } else if (manual) {
-          toast('Todo al día · Sin cambios nuevos en Drive');
+          toast(dupNote ? `Todo al día en carpeta activa${dupNote}` : 'Todo al día · Sin cambios nuevos en Drive');
         }
       }
-      return {ok: true, pulledOps, pushedOps, didFull, pulledFiles};
+      return {ok: true, pulledOps, pushedOps, didFull, pulledFiles, pullErrors, ignoredEpochFiles};
     } catch (err) {
+      this.state.lastError = {at: new Date().toISOString(), message: err?.message || 'Error al sincronizar con Google Drive'};
+      this.saveState();
       if (manual && typeof toast === 'function') toast(err?.message || 'Error al sincronizar con Google Drive', true);
       throw err;
     } finally {
@@ -563,6 +709,17 @@ const GDRIVE = {
     this.state.connected = true;
     this.state.processedFileIds = [...processed].slice(-600);
     this.state.lastSyncAt = new Date().toISOString();
+    this.state.lastError = null;
+    this.state.lastDiag = {
+      at: this.state.lastSyncAt,
+      epochMismatch: false,
+      remoteEpoch: LDB.sync.epoch,
+      localEpoch: LDB.sync.epoch,
+      pulledOps: extraOps,
+      pushedOps: 0,
+      pullErrors: 0,
+      ignoredEpochFiles: 0
+    };
     this.remoteNewer = null;
     this.saveState();
     LDB.meta.lastDriveSyncAt = this.state.lastSyncAt;
@@ -693,16 +850,22 @@ const GDRIVE = {
     const f = remoteSnap || this.remoteNewer;
     if (!f) return;
     const pend = LDB.getPendingOps().length;
-    openSheet('Copia diferente detectada en Drive', `
+    const locEp = this.shortCode(LDB.sync?.epoch, 'EP');
+    const remEp = this.shortCode(f.appProperties?.epoch, 'EP');
+    openSheet('Desfase de época detectado en Drive', `
       <div class="stack">
         <div class="card" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--tag)">
-          <b>Otro dispositivo subió un respaldo maestro diferente</b>
-          <small class="mut" style="display:block;margin-top:.2rem">Última fecha en Drive: <b>${f.modifiedTime ? fdate(f.modifiedTime) : 'Reciente'}</b><br>Cambios locales pendientes en este teléfono: <b>${pend}</b></small>
+          <b>Este teléfono y Google Drive tienen sesiones (épocas) diferentes</b>
+          <small class="mut" style="display:block;margin-top:.25rem;line-height:1.45">
+            Época en este teléfono: <b>${esc(locEp)}</b> · Época en Drive: <b>${esc(remEp)}</b><br>
+            Última fecha en Drive: <b>${f.modifiedTime ? fdate(f.modifiedTime) : 'Reciente'}</b><br>
+            Cambios locales pendientes en este teléfono: <b>${pend}</b>
+          </small>
         </div>
-        <p class="mut" style="margin:0">Esto ocurre si en el otro equipo se restauró una copia anterior o se reinició el negocio. Elige cómo continuar sin perder datos:</p>
+        <p class="mut" style="margin:0">Mientras tengan épocas distintas, los teléfonos no cruzan cambios entre sí. Esto ocurre si en un equipo se restauró un respaldo manual o se reinició. Elige cómo unificarlos:</p>
         <button type="button" class="btn ghost" id="gdcRescue" data-nodelay="1">1. Descargar respaldo de seguridad (.json) de este equipo</button>
-        <button type="button" class="btn" id="gdcPull" data-nodelay="1">2. Traer la copia de Google Drive a este teléfono</button>
-        <button type="button" class="btn ghost bad" id="gdcPush" data-nodelay="1">3. Conservar este teléfono y subir copia nueva a Drive</button>
+        <button type="button" class="btn" id="gdcPull" data-nodelay="1">2. Traer la copia de Google Drive a este teléfono (recomendado)</button>
+        <button type="button" class="btn ghost bad" id="gdcPush" data-nodelay="1">3. Conservar este teléfono y subirlo como nueva base en Drive</button>
       </div>`);
 
     $('#gdcRescue').onclick = () => run(descargarRespaldo);
@@ -712,15 +875,15 @@ const GDRIVE = {
       const opFiles = files.filter(x => x.name.startsWith('ops_') && x.name.endsWith('.json'));
       const {extraOps} = await this.restoreSnapshotAndLogs(f, opFiles, false);
       closeSheet();
-      toast(`Copia de Drive cargada${extraOps ? ` (+${extraOps} cambios aplicados)` : ''}`);
+      toast(`Copia de Drive cargada${extraOps ? ` (+${extraOps} cambios aplicados)` : ''} · Épocas alineadas`);
     });
     $('#gdcPush').onclick = () => run(async () => {
-      if (!confirm('¿Subir la base actual de este teléfono como el nuevo respaldo maestro en Drive?')) return;
+      if (!confirm('¿Subir la base actual de este teléfono como el nuevo respaldo maestro en Drive?\n\nLuego, en el otro teléfono deberás aceptar "Traer la copia de Google Drive" para que ambos compartan la misma época.')) return;
       LDB.sync.epoch = LDB.genUid('ep');
       LDB.sync.pendingOps = [];
       await LDB.saveSyncState();
       this.remoteNewer = null;
-      await this.syncNow({manual: true, forceFull: true});
+      await this.syncNow({manual: true, forceFull: true, overwriteEpoch: true});
       closeSheet();
     });
   }
