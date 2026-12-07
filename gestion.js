@@ -538,6 +538,14 @@ async function viewRespaldo() {
       </div>
       <input type="file" id="bkFile" accept=".json,application/json" class="hidden">
       <div class="row" style="margin-top:0"><button class="lnk" id="bkRest" style="padding:0">Restaurar desde un archivo .json del teléfono</button></div>
+    </div>
+
+    <div class="card stack">
+      <h2>Sesión en este dispositivo</h2>
+      <p class="mut" style="margin:0">Sincroniza tus últimos cambios con Google Drive, desvincula este teléfono y vuelve a la pantalla inicial sin borrar tus respaldos de la nube ni tu licencia.</p>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn ghost" id="gdSignOutBtn" data-nodelay="1">Cerrar sesión en este equipo</button>
+      </div>
     </div>`;
 
   if ($('#gdConnBtn')) $('#gdConnBtn').onclick = () => run(async () => { await gd.connect(); render(); });
@@ -560,6 +568,7 @@ async function viewRespaldo() {
     render();
   };
 
+  if ($('#gdSignOutBtn')) $('#gdSignOutBtn').onclick = () => openSignOutDeviceSheet();
   $('#bkGo').onclick = () => run(descargarRespaldo);
   $('#bkShare').onclick = () => run(async () => {
     const out = await LDB.exportFullJson();
@@ -586,6 +595,110 @@ async function viewRespaldo() {
       setTimeout(() => location.reload(), 600);
     });
   };
+}
+
+
+// ---------- Cerrar sesión en este equipo (sincroniza con Drive, desvincula y vuelve al inicio sin borrar la nube) ----------
+function openSignOutDeviceSheet() {
+  const gd = typeof GDRIVE !== 'undefined' ? GDRIVE : null;
+  const gs = gd ? gd.state : {};
+  const connected = !!gs.connected;
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const pendOps = (typeof LDB !== 'undefined' && typeof LDB.getPendingOps === 'function')
+    ? LDB.getPendingOps().length
+    : Number(LDB?.meta?.dirtySinceBackup || 0);
+  const biz = (typeof S !== 'undefined' && S.bizName) ? S.bizName : 'tu negocio';
+
+  const statusHtml = connected ? `
+    <div class="pf-sec stack" style="gap:.25rem">
+      <div class="pf-sec-title">Estado de sincronización</div>
+      <div class="rl"><span>Cuenta Google Drive</span><b>${esc(gs.email || 'Conectada')}</b></div>
+      <div class="rl"><span>Última sincronización</span><b>${gs.lastSyncAt ? fdate(gs.lastSyncAt) : 'Pendiente'}</b></div>
+      <div class="rl"><span>Cambios locales sin subir</span><b class="${pendOps > 0 ? 'neg' : 'pos'}">${pendOps}</b></div>
+    </div>
+    ${!online ? `<div class="card" style="margin:0;padding:.75rem .85rem;background:var(--bg);border-left:4px solid var(--bad)"><b class="bad">Sin conexión a internet</b><small class="mut" style="display:block;margin-top:.15rem">Conéctate a internet para subir tus cambios antes de salir, o descarga un respaldo manual (.json).</small></div>` : ''}
+    <button type="button" class="btn" id="soSyncExit" data-nodelay="1" ${!online ? 'disabled' : ''}>${pendOps > 0 ? `Subir ${pendOps} ${pendOps === 1 ? 'cambio' : 'cambios'} a Drive y cerrar sesión` : 'Sincronizar con Drive y cerrar sesión'}</button>
+    <button type="button" class="btn ghost" id="soBk" data-nodelay="1">Descargar respaldo 100% Full (.json)</button>
+    <div style="text-align:center;margin-top:.1rem">
+      <button type="button" class="lnk bad" id="soForceExit" style="font-size:.82rem;padding:.2rem 0">${pendOps > 0 ? 'Salir sin sincronizar (descartar cambios locales)' : 'Cerrar sesión sin verificar Drive'}</button>
+    </div>
+  ` : `
+    <div class="card stack" style="margin:0;padding:.8rem .9rem;background:var(--bg);border-left:4px solid var(--tag);gap:.35rem">
+      <b>Google Drive no está conectado en este equipo</b>
+      <small class="mut" style="display:block;line-height:1.38">Al cerrar sesión se limpiará la copia local de <b>${esc(biz)}</b> en este navegador. Descarga un respaldo (.json) o conecta Google Drive primero si deseas conservar tus datos.</small>
+    </div>
+    <button type="button" class="btn" id="soBk" data-nodelay="1">1. Descargar respaldo 100% Full (.json)</button>
+    <button type="button" class="btn ghost" id="soGoDrive" data-nodelay="1">Conectar Google Drive primero</button>
+    <button type="button" class="btn ghost bad" id="soForceExit" data-nodelay="1">Cerrar sesión y volver al inicio</button>
+  `;
+
+  openSheet('Cerrar sesión en este equipo', `
+    <div class="stack">
+      <p class="mut" style="margin:0;line-height:1.42">Esta opción cierra <b>${esc(biz)}</b> únicamente en <b>este dispositivo</b> y vuelve a la pantalla inicial. <b>Tus copias en Google Drive, tu otro teléfono y tu licencia NO se borran.</b></p>
+      ${statusHtml}
+      <small class="mut" style="display:block;line-height:1.35">Cuando quieras volver a entrar en este equipo, pulsa <b>Restaurar negocio desde mi Google Drive</b> en la pantalla de bienvenida.</small>
+    </div>`);
+
+  const finalizeSignOut = async () => {
+    if (gd && gd.state.connected) gd.disconnect();
+    await LDB.clearLocalSession();
+    closeSheet();
+    toast('Sesión cerrada en este equipo. Tus datos en Drive siguen intactos.');
+    setTimeout(() => location.reload(), 650);
+  };
+
+  if ($('#soSyncExit')) {
+    $('#soSyncExit').onclick = () => run(async () => {
+      if (!navigator.onLine) throw new Error('Necesitas conexión a internet para sincronizar con Google Drive antes de cerrar sesión.');
+      const btn = $('#soSyncExit');
+      const prevTxt = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Sincronizando con Google Drive...';
+      try {
+        const res = await gd.syncNow({manual: true});
+        if (res?.conflict) {
+          toast('Detectamos una copia diferente en Drive. Resuélvela antes de cerrar sesión.', true);
+          return;
+        }
+        if (res?.offline || res?.busy) {
+          throw new Error('No se pudo completar la sincronización con Google Drive.');
+        }
+        const remPend = typeof LDB.getPendingOps === 'function' ? LDB.getPendingOps().length : 0;
+        if (remPend > 0) {
+          throw new Error(`Todavía quedan ${remPend} cambios sin subir. Intenta sincronizar nuevamente antes de salir.`);
+        }
+        await finalizeSignOut();
+      } finally {
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = prevTxt;
+        }
+      }
+    });
+  }
+
+  if ($('#soBk')) $('#soBk').onclick = () => run(descargarRespaldo);
+
+  if ($('#soGoDrive')) {
+    $('#soGoDrive').onclick = () => {
+      closeSheet();
+      SUB.cfg = 'respaldo';
+      go('configuracion');
+    };
+  }
+
+  if ($('#soForceExit')) {
+    $('#soForceExit').onclick = () => run(async () => {
+      const curPend = typeof LDB.getPendingOps === 'function' ? LDB.getPendingOps().length : 0;
+      const msg = connected
+        ? (curPend > 0
+          ? `⚠️ Tienes ${curPend} ${curPend === 1 ? 'cambio local sin subir' : 'cambios locales sin subir'} a Google Drive.\n\nSi sales sin sincronizar, esos cambios se perderán (lo que ya está en Drive y en tu otro teléfono sigue intacto).\n\n¿Seguro que quieres cerrar sesión en este equipo?`
+          : '¿Cerrar sesión en este equipo sin volver a consultar Drive?\n\nTus archivos en Google Drive y tu licencia se conservan intactos.')
+        : '⚠️ No tienes Google Drive conectado en este equipo.\n\n¿Ya guardaste un respaldo .json y deseas cerrar sesión para volver al inicio?';
+      if (!confirm(msg)) return;
+      await finalizeSignOut();
+    });
+  }
 }
 
 // ---------- Comenzar desde 0 (100% local con confirmaciones de seguridad) ----------

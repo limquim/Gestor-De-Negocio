@@ -3434,6 +3434,42 @@ const LDB = {
     return true;
   },
 
+  // Limpia únicamente los datos locales de este dispositivo para volver a la pantalla de inicio.
+  // NO borra nada en Google Drive y conserva intactos la licencia (gdn_license_v3), el deviceId y el tema.
+  async clearLocalSession() {
+    await this.ensureReady();
+    const now = new Date().toISOString();
+    for (const t of LDB_BASE_TABLES) {
+      this.mem[t] = [];
+      this.seqs[t] = 0;
+      await this.idbPut('tables', [], t);
+    }
+    this.sync = {
+      epoch: this.genUid('ep'),
+      pendingOps: [],
+      appliedOpIds: [],
+      remoteIdMap: {},
+      lastPullAt: null,
+      stats: {pulled: 0, pushed: 0}
+    };
+    this.meta.rev = 0;
+    this.meta.updatedAt = now;
+    this.meta.lastBackupAt = null;
+    this.meta.lastDriveSyncAt = null;
+    this.meta.dirtySinceBackup = 0;
+    this._syncBarDismissed = false;
+    await this.idbPut('kv', this.seqs, 'seqs');
+    await this.idbPut('kv', this.sync, 'sync_state');
+    await this.idbPut('kv', this.meta, 'meta');
+    try {
+      [
+        'gdn_owner_pin_v1', 'gdn_owner_pin_rec_v1', 'gdn_staff_mode_v1', 'gdn_staff_perms_v1',
+        'gdn_rules_v25', 'gdn_last_backup_at', 'gdn_etq_prefs_v1', 'gdn_held_sales_v1', 'gdn_tut_seen_v1'
+      ].forEach(k => localStorage.removeItem(k));
+    } catch (e) {}
+    return true;
+  },
+
   // ---------- Cliente compatible con db.from() / db.rpc() / db.storage / db.auth ----------
   createClient() {
     const self = this;

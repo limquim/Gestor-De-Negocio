@@ -79,6 +79,9 @@ views.mas = async () => {
     <div class="row">
       <button class="btn ghost" id="mModBtn">Activar / desactivar módulos</button>
       <button class="btn ghost" id="mBkBtn">Respaldo de datos</button>
+    </div>
+    <div style="text-align:center;margin-top:.35rem">
+      <button type="button" class="lnk" id="mSignOutBtn" style="font-size:.86rem;color:var(--mut)">Cerrar sesión en este equipo</button>
     </div>`;
   $('#masMenu').addEventListener('click', (e) => {
     const b = e.target.closest('[data-go]');
@@ -89,6 +92,7 @@ views.mas = async () => {
   if ($('#mSrvProds')) $('#mSrvProds').onclick = () => { SUB.inv = 'productos'; go('inventario'); };
   $('#mModBtn').onclick = () => { SUB.cfg = 'modulos'; go('configuracion'); };
   $('#mBkBtn').onclick = () => { SUB.cfg = 'respaldo'; go('configuracion'); };
+  if ($('#mSignOutBtn')) $('#mSignOutBtn').onclick = () => { if (typeof openSignOutDeviceSheet === 'function') openSignOutDeviceSheet(); };
 };
 
 views.inventario = page('Inventario', async () => {

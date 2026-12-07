@@ -361,6 +361,12 @@ async function viewConfiguracion() {
           pillCls: 'ok'
         },
         {
+          k: 'cerrar_sesion', name: 'Cerrar sesión en este equipo',
+          desc: 'Sincroniza con Google Drive, desvincula este teléfono y vuelve al inicio sin borrar la nube',
+          pill: 'Salir',
+          pillCls: 'low'
+        },
+        {
           k: 'reinicio', name: 'Comenzar desde 0',
           desc: 'Borra movimientos o reinicia todo para configurar otro negocio',
           pill: 'Peligro',
@@ -409,6 +415,10 @@ async function viewConfiguracion() {
     if (!b) return;
     if (b.dataset.cfg === 'tutorial') {
       if (typeof openTutorial === 'function') openTutorial(0);
+      return;
+    }
+    if (b.dataset.cfg === 'cerrar_sesion') {
+      if (typeof openSignOutDeviceSheet === 'function') openSignOutDeviceSheet();
       return;
     }
     SUB.cfg = b.dataset.cfg;
