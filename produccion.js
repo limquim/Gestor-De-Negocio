@@ -24,18 +24,37 @@ const pOptions = (products, sel) => products.map(p =>
   `<option value="${p.id}" ${Number(p.id) === Number(sel) ? 'selected' : ''}>${esc(p.name)} (${esc(p.unit)})${isUntracked(p) ? ' · sin inv.' : ''}</option>`
 ).join('');
 
-// Ordena productos priorizando los vendibles / terminados sobre materias primas al buscar el producto fabricado
-function sortProductsForManufacture(products) {
+// Ordena productos priorizando terminados/vendibles (manufacture) o materias primas/insumos (material)
+function sortProductsByRole(products, mode = 'manufacture') {
   const isRaw = (p) => (typeof isRawMaterialProd === 'function' && isRawMaterialProd(p)) || p?.product_categories?.sells_regularly === false;
   return [...(products || [])].sort((a, b) => {
     const ra = isRaw(a) ? 1 : 0, rb = isRaw(b) ? 1 : 0;
-    if (ra !== rb) return ra - rb;
+    if (ra !== rb) return mode === 'material' ? (rb - ra) : (ra - rb);
     return String(a.name || '').localeCompare(String(b.name || ''), 'es');
   });
 }
 
-// Buscador compacto de producto fabricado (solo muestra coincidencias al escribir, sin listas largas)
-function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null, placeholder = 'Escribe para buscar el producto...', onChange, extraActionHtml = ''}) {
+function formatPickerSub(p, mode = 'manufacture', st = null) {
+  if (!p) return '';
+  const catNm = p.product_categories?.name || '';
+  if (mode === 'material') {
+    const c = Number(p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
+    const disp = isUntracked(p) ? 'Sin inv.' : (st ? `Disp: ${qty(st[p.id] || 0)} ${p.unit || 'und'}` : (p.unit || 'und'));
+    return [catNm, disp, c > 0 ? `${fmtCur(c, 4)}/${p.unit || 'und'}` : ''].filter(Boolean).join(' · ');
+  }
+  return [p.sku || '', catNm, p.unit || 'und', Number(p.sale_price_usd || 0) > 0 ? fmtCur(p.sale_price_usd) : ''].filter(Boolean).join(' · ');
+}
+
+function searchProdMatches(products, query, mode = 'manufacture', limit = 6) {
+  const t = String(query || '').trim().toLowerCase();
+  if (!t) return {shown: [], total: 0};
+  const sorted = sortProductsByRole(products, mode);
+  const hits = sorted.filter(p => `${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`.toLowerCase().includes(t));
+  return {shown: hits.slice(0, limit), total: hits.length};
+}
+
+// Buscador compacto (solo muestra coincidencias al escribir, sin listas desplegables largas)
+function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode = 'manufacture', initialId = null, placeholder = 'Escribe para buscar el producto...', onChange, extraActionHtml = ''}) {
   if (!wrapEl || !hiddenInput) return {setSelected() {}, refresh() {}, focus() {}};
   let openSearch = !initialId;
 
@@ -50,27 +69,21 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
   const paintResults = (query = '') => {
     const resEl = wrapEl.querySelector('.fp-res');
     if (!resEl) return;
-    const t = String(query || '').trim().toLowerCase();
+    const t = String(query || '').trim();
     if (!t) {
       resEl.innerHTML = '';
       return;
     }
-    const sorted = sortProductsForManufacture(products);
-    const hits = sorted.filter(p => `${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`.toLowerCase().includes(t));
-    const shown = hits.slice(0, 6);
+    const {shown, total} = searchProdMatches(products, t, mode, 6);
     if (!shown.length) {
-      resEl.innerHTML = '<small class="mut" style="display:block;padding:.35rem .2rem">Sin productos que coincidan con esa búsqueda.</small>';
+      resEl.innerHTML = `<small class="mut" style="display:block;padding:.35rem .2rem">Sin ${mode === 'material' ? 'materiales' : 'productos'} que coincidan con esa búsqueda.</small>`;
       return;
     }
-    resEl.innerHTML = shown.map(p => {
-      const catNm = p.product_categories?.name || '';
-      const subParts = [p.sku || '', catNm, p.unit || 'und', Number(p.sale_price_usd || 0) > 0 ? fmtCur(p.sale_price_usd) : ''].filter(Boolean);
-      return `<button type="button" class="item fp-opt" data-fpid="${p.id}">
-        <span><b>${esc(p.name)}</b><small>${esc(subParts.join(' · '))}</small></span>
+    resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-fpid="${p.id}">
+        <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, mode, st))}</small></span>
         <span class="mut">Elegir</span>
-      </button>`;
-    }).join('') + (hits.length > shown.length
-      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${hits.length - shown.length} más · escribe más letras para afinar</small>`
+      </button>`).join('') + (total > shown.length
+      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${total - shown.length} más · escribe más letras para afinar</small>`
       : '');
   };
 
@@ -78,11 +91,10 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, initialId = null
     const selId = +hiddenInput.value || 0;
     const selP = selId ? pm[selId] : null;
     if (selP && !openSearch) {
-      const subParts = [selP.sku || '', selP.product_categories?.name || '', selP.unit || 'und', Number(selP.sale_price_usd || 0) > 0 ? fmtCur(selP.sale_price_usd) : ''].filter(Boolean);
       wrapEl.innerHTML = `<div class="fp-sel">
         <div style="flex:1;min-width:130px">
           <b>${esc(selP.name)}</b>
-          <small class="mut" style="display:block">${esc(subParts.join(' · '))}</small>
+          <small class="mut" style="display:block">${esc(formatPickerSub(selP, mode, st))}</small>
         </div>
         <div class="row0" style="gap:.35rem;flex-wrap:wrap">
           <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
@@ -217,27 +229,46 @@ async function viewFormulas() {
 }
 
 function formulaForm(r, D, copyFrom = null) {
-  const {products, units, pm, um} = D;
+  const {products, units, pm, um, st} = D;
   const src = r || copyFrom;
   const isCopy = !r && !!copyFrom;
   const origProdName = isCopy && copyFrom.product_id && pm[copyFrom.product_id] ? pm[copyFrom.product_id].name : '';
 
   openSheet(r ? 'Editar fórmula' : (isCopy ? 'Duplicar fórmula para otro producto' : 'Nueva fórmula'), `<form id="fForm" class="stack">
-    ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando la fórmula <b>${esc(copyFrom.name)}</b>${origProdName ? ` (originalmente fabricaba <b>${esc(origProdName)}</b>)` : ''}.<br>Se conservaron todos los materiales y cantidades: ahora elige abajo el <b>otro producto</b> que va a fabricar esta nueva fórmula y ajusta solo lo que cambia (ej: fragancia o color).</div>` : ''}
-    <div class="stack" style="gap:.35rem">
-      <span style="font-size:.86rem;font-weight:700;color:var(--mut)">${isCopy ? 'Nuevo producto que se fabricará' : 'Producto que se fabrica'}</span>
-      <input type="hidden" name="product_id" value="${isCopy ? '' : (src?.product_id || '')}">
-      <div id="fProdPicker"></div>
-      <small id="fSameProdWarn" class="warn hidden"></small>
+    ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando la fórmula <b>${esc(copyFrom.name)}</b>${origProdName ? ` (originalmente fabricaba <b>${esc(origProdName)}</b>)` : ''}.<br>Se conservaron todos los materiales y cantidades: elige el <b>otro producto</b> que se fabricará y usa <b>Cambiar</b> en cualquier material (ej: fragancia o color) para reemplazarlo rápido.</div>` : ''}
+
+    <div class="pf-sec stack">
+      <div class="pf-sec-title">1. Producto y rendimiento</div>
+      <div class="stack" style="gap:.35rem">
+        <span style="font-size:.84rem;font-weight:700;color:var(--mut)">${isCopy ? 'Nuevo producto que se fabricará' : 'Producto que se fabrica'}</span>
+        <input type="hidden" name="product_id" value="${isCopy ? '' : (src?.product_id || '')}">
+        <div id="fProdPicker"></div>
+        <small id="fSameProdWarn" class="warn hidden"></small>
+      </div>
+      <label>Nombre de la fórmula<input name="fname" required placeholder="${isCopy ? 'Ej: Desinfectante Pino 1L' : 'Ej: Desinfectante Lavanda 1L'}"></label>
+      <label>Cantidad que rinde esta fórmula<input name="rend" type="number" step="0.001" min="0.001" value="1" required></label>
     </div>
-    <label>Nombre de la fórmula<input name="fname" required placeholder="${isCopy ? 'Ej: Desinfectante Pino 1L' : 'Ej: Desinfectante Lavanda 1L'}"></label>
-    <label>Cantidad que rinde esta fórmula<input name="rend" type="number" step="0.001" min="0.001" value="1" required></label>
-    <h2>Materiales</h2>
-    <p class="mut" style="margin:-.3rem 0 .2rem">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</p>
-    <div id="fLines" class="stack"></div>
-    <button type="button" class="btn ghost" id="fAddLine" data-nodelay="1">Agregar material</button>
-    <p id="fCost" class="mut"></p>
-    <label>Notas<input name="notes"></label>
+
+    <div class="pf-sec stack">
+      <div class="title-row">
+        <div class="pf-sec-title" style="margin:0">2. Materiales e insumos</div>
+        <small class="mut" id="fMatCount">0 materiales</small>
+      </div>
+      <div class="stack" style="gap:.35rem">
+        <input id="fMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
+        <div class="list fp-res" id="fMatRes" style="gap:.35rem"></div>
+      </div>
+      <small class="mut" style="display:block;line-height:1.35">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</small>
+      <div id="fLines" class="stack" style="gap:.5rem"></div>
+      <p id="fEmptyMat" class="mut" style="margin:.15rem 0;font-size:.86rem">Busca un material arriba y tócalo para agregarlo a la fórmula.</p>
+      <div id="fCost" class="pf-auto-cost" style="display:block;line-height:1.45"></div>
+    </div>
+
+    <div class="pf-sec stack">
+      <div class="pf-sec-title">3. Notas (opcional)</div>
+      <label style="margin:0">Indicaciones de preparación<input name="notes" placeholder="Ej: mezclar lento 5 min antes de agregar fragancia"></label>
+    </div>
+
     <div class="row">
       <button class="btn" type="submit">${isCopy ? 'Guardar fórmula duplicada' : 'Guardar fórmula'}</button>
       ${r ? '<button type="button" class="btn ghost" id="fDupBtn" data-nodelay="1">Duplicar fórmula</button><button type="button" class="btn ghost" id="fDel">Desactivar</button>' : ''}
@@ -252,7 +283,7 @@ function formulaForm(r, D, copyFrom = null) {
     const baseU = pm[pid]?.unit || fromU;
     const conv = Math.round(convertQtyUnit(rawQty, fromU, baseU, um) * 1000000) / 1000000;
     return {product_id: pid, quantity: conv, rawQty, fromU, baseU, el: l};
-  });
+  }).filter(i => i.product_id > 0);
 
   const fillUnitSel = (rowEl, keepUnit = null) => {
     const pid = +rowEl.querySelector('[name=mp]').value;
@@ -264,14 +295,28 @@ function formulaForm(r, D, copyFrom = null) {
     uSel.disabled = opts.length <= 1;
   };
 
+  const paintMatCardHeader = (rowEl, pid) => {
+    const p = pm[pid];
+    const nmEl = rowEl.querySelector('.fm-name');
+    const subEl = rowEl.querySelector('.fm-sub');
+    if (nmEl) nmEl.textContent = p ? p.name : ('Material #' + pid);
+    if (subEl) subEl.textContent = p ? formatPickerSub(p, 'material', st) : '';
+  };
+
   const upd = () => {
     const L = lines();
+    const cntEl = $('#fMatCount');
+    if (cntEl) cntEl.textContent = `${L.length} ${L.length === 1 ? 'material' : 'materiales'}`;
+    if ($('#fEmptyMat')) $('#fEmptyMat').classList.toggle('hidden', L.length > 0);
+
     L.forEach(i => {
       const hint = i.el.querySelector('.fconv');
       if (!hint) return;
       const p = pm[i.product_id];
       const parts = [];
       if (i.fromU !== i.baseU && i.rawQty > 0) parts.push(`= ${qty(i.quantity)} ${i.baseU}`);
+      const subCost = i.quantity * costOf(pm, i.product_id);
+      if (subCost > 0) parts.push(`Subtotal: ${fmtCur(subCost, 4)}`);
       if (isUntracked(p)) parts.push('Insumo sin inventario');
       hint.textContent = parts.join(' · ');
     });
@@ -281,16 +326,150 @@ function formulaForm(r, D, copyFrom = null) {
       + (missCost ? '<br><span class="warn">Algún material con inventario no tiene costo registrado.</span>' : '');
   };
 
-  const addLine = (pid, qv) => {
-    const d = document.createElement('div'); d.className = 'fln stack'; d.style.gap = '.25rem';
-    d.innerHTML = `<div class="ln" style="grid-template-columns:minmax(0,1fr) 5.2rem 4.1rem auto">
-      <label>Material<select name="mp">${pOptions(products, pid)}</select></label>
-      <label>Cant.<input name="mq" type="number" step="0.0001" min="0.0001" value="${qv ?? ''}" required></label>
-      <label>Und.<select name="mu"></select></label>
-      <button type="button" class="btn ghost" data-rm="1" data-nodelay="1">&times;</button>
-    </div><small class="mut fconv"></small>`;
+  const closeSwapBox = (rowEl) => {
+    const box = rowEl.querySelector('.fm-swap');
+    if (!box) return;
+    box.classList.add('hidden');
+    box.innerHTML = '';
+  };
+
+  const openSwapBox = (rowEl) => {
+    const box = rowEl.querySelector('.fm-swap');
+    if (!box) return;
+    if (!box.classList.contains('hidden')) { closeSwapBox(rowEl); return; }
+    // Cerrar otros buscadores de cambio abiertos
+    document.querySelectorAll('#fLines .fln').forEach(x => { if (x !== rowEl) closeSwapBox(x); });
+    box.classList.remove('hidden');
+    box.innerHTML = `<div class="row0" style="gap:.4rem">
+        <input type="search" class="fm-swap-q" placeholder="Buscar material de reemplazo (ej: otra fragancia o color)..." autocomplete="off" style="flex:1;margin:0">
+        <button type="button" class="lnk fm-swap-cancel" style="padding:0 .25rem;font-size:.82rem">Cancelar</button>
+      </div>
+      <div class="list fp-res fm-swap-res" style="gap:.3rem"></div>`;
+    const qInp = box.querySelector('.fm-swap-q');
+    const resEl = box.querySelector('.fm-swap-res');
+    const paintSwap = (query) => {
+      const t = String(query || '').trim();
+      if (!t) { resEl.innerHTML = ''; return; }
+      const {shown, total} = searchProdMatches(products, t, 'material', 6);
+      if (!shown.length) {
+        resEl.innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+        return;
+      }
+      resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-swpid="${p.id}">
+          <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
+          <span class="mut">Usar</span>
+        </button>`).join('') + (total > shown.length
+        ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>`
+        : '');
+    };
+    const applySwap = (newPid) => {
+      const mp = rowEl.querySelector('[name=mp]');
+      if (!mp || !pm[newPid]) return;
+      const curUnit = rowEl.querySelector('[name=mu]')?.value || null;
+      mp.value = String(newPid);
+      paintMatCardHeader(rowEl, newPid);
+      fillUnitSel(rowEl, curUnit);
+      closeSwapBox(rowEl);
+      upd();
+      toast(`Material cambiado a "${pm[newPid].name}"`);
+    };
+    qInp.oninput = (e) => paintSwap(e.target.value);
+    qInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const first = resEl.querySelector('[data-swpid]');
+        if (first) applySwap(+first.dataset.swpid);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSwapBox(rowEl);
+      }
+    });
+    box.querySelector('.fm-swap-cancel').onclick = () => closeSwapBox(rowEl);
+    resEl.onclick = (e) => {
+      const b = e.target.closest('[data-swpid]');
+      if (b) applySwap(+b.dataset.swpid);
+    };
+    setTimeout(() => qInp.focus(), 30);
+  };
+
+  const addLine = (pid, qv = '', focusQty = false) => {
+    const p = pm[+pid];
+    if (!p) return null;
+    const d = document.createElement('div');
+    d.className = 'fln fm-card stack';
+    d.innerHTML = `
+      <input type="hidden" name="mp" value="${p.id}">
+      <div class="fm-head">
+        <div style="flex:1;min-width:120px">
+          <b class="fm-name">${esc(p.name)}</b>
+          <small class="mut fm-sub" style="display:block">${esc(formatPickerSub(p, 'material', st))}</small>
+        </div>
+        <div class="row0" style="gap:.35rem;flex:none">
+          <button type="button" class="lnk fm-chg" data-nodelay="1" style="padding:0 .2rem;font-size:.8rem">Cambiar</button>
+          <button type="button" class="lnk bad" data-rm="1" title="Quitar material" style="padding:0 .25rem;font-size:1.05rem;line-height:1">&times;</button>
+        </div>
+      </div>
+      <div class="fm-swap stack hidden" style="gap:.35rem"></div>
+      <div class="fm-qty-row">
+        <label style="margin:0">Cantidad<input name="mq" type="number" step="0.0001" min="0.0001" value="${qv !== '' && qv != null ? qv : ''}" placeholder="Ej: 1" required></label>
+        <label style="margin:0">Unidad<select name="mu"></select></label>
+      </div>
+      <small class="mut fconv"></small>`;
     $('#fLines').appendChild(d);
     fillUnitSel(d);
+    if (focusQty) {
+      setTimeout(() => { const inp = d.querySelector('[name=mq]'); if (inp) { inp.focus(); inp.select(); } }, 30);
+    }
+    return d;
+  };
+
+  const paintMatSearch = (query = '') => {
+    const resEl = $('#fMatRes');
+    if (!resEl) return;
+    const t = String(query || '').trim();
+    if (!t) { resEl.innerHTML = ''; return; }
+    const {shown, total} = searchProdMatches(products, t, 'material', 6);
+    if (!shown.length) {
+      resEl.innerHTML = '<small class="mut" style="display:block;padding:.35rem .2rem">Sin materiales que coincidan con esa búsqueda.</small>';
+      return;
+    }
+    const existingIds = new Set(lines().map(x => Number(x.product_id)));
+    resEl.innerHTML = shown.map(p => {
+      const added = existingIds.has(Number(p.id));
+      return `<button type="button" class="item fp-opt" data-faddm="${p.id}">
+        <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
+        <span class="${added ? 'badge ok' : 'mut'}" style="${added ? 'font-size:.7rem' : ''}">${added ? 'En lista' : '+ Agregar'}</span>
+      </button>`;
+    }).join('') + (total > shown.length
+      ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${total - shown.length} más · escribe más letras para afinar</small>`
+      : '');
+  };
+
+  const pickMaterialFromSearch = (pid) => {
+    const existingRow = [...document.querySelectorAll('#fLines .fln')].find(l => +l.querySelector('[name=mp]').value === Number(pid));
+    $('#fMatQ').value = '';
+    $('#fMatRes').innerHTML = '';
+    if (existingRow) {
+      const inp = existingRow.querySelector('[name=mq]');
+      if (inp) { inp.focus(); inp.select(); }
+      toast(`"${pm[pid]?.name || 'Material'}" ya está en la fórmula`);
+      return;
+    }
+    addLine(pid, '', true);
+    upd();
+  };
+
+  $('#fMatQ').oninput = (e) => paintMatSearch(e.target.value);
+  $('#fMatQ').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = $('#fMatRes')?.querySelector('[data-faddm]');
+      if (first) pickMaterialFromSearch(+first.dataset.faddm);
+    }
+  });
+  $('#fMatRes').onclick = (e) => {
+    const b = e.target.closest('[data-faddm]');
+    if (b) pickMaterialFromSearch(+b.dataset.faddm);
   };
 
   const checkSameProdWarn = (picked) => {
@@ -310,6 +489,8 @@ function formulaForm(r, D, copyFrom = null) {
     hiddenInput: f.product_id,
     products,
     pm,
+    st,
+    mode: 'manufacture',
     initialId: isCopy ? null : (src?.product_id || null),
     placeholder: isCopy ? 'Escribe para buscar el otro producto a fabricar...' : 'Escribe para buscar el producto que se fabrica...',
     onChange: (picked) => {
@@ -330,9 +511,6 @@ function formulaForm(r, D, copyFrom = null) {
     f.rend.value = src.yield_qty;
     f.notes.value = src.notes || '';
     (src.recipe_items || []).forEach(i => addLine(i.product_id, i.quantity));
-    if (!(src.recipe_items || []).length) addLine();
-  } else {
-    addLine();
   }
   upd();
 
@@ -340,33 +518,37 @@ function formulaForm(r, D, copyFrom = null) {
     prodPicker.focus();
   }
 
-  $('#fAddLine').onclick = () => { addLine(); upd(); };
-  $('#fLines').addEventListener('change', (e) => {
-    if (e.target.name === 'mp') fillUnitSel(e.target.closest('.fln'));
-    upd();
-  });
-  $('#fLines').onclick = (e) => {
-    if (e.target.dataset.rm && document.querySelectorAll('#fLines .fln').length > 1) {
-      e.target.closest('.fln').remove();
+  $('#fLines').addEventListener('click', (e) => {
+    const row = e.target.closest('.fln');
+    if (!row) return;
+    if (e.target.closest('.fm-chg')) { openSwapBox(row); return; }
+    if (e.target.closest('[data-rm]')) {
+      row.remove();
       upd();
     }
-  };
-  $('#fForm').addEventListener('input', upd);
-  $('#fForm').addEventListener('change', upd);
+  });
+  $('#fForm').addEventListener('input', (e) => {
+    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q')) return;
+    upd();
+  });
+  $('#fForm').addEventListener('change', (e) => {
+    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q')) return;
+    upd();
+  });
   $('#fForm').onsubmit = (e) => {
     e.preventDefault();
     run(async () => {
       const prodId = +f.product_id.value;
       if (!prodId || !pm[prodId]) throw new Error('Busca y selecciona el producto que se fabrica');
       const clean = lines().filter(i => i.quantity > 0).map(i => ({product_id: i.product_id, quantity: i.quantity}));
-      if (!clean.length) throw new Error('Agrega al menos un material con cantidad');
+      if (!clean.length) throw new Error('Busca y agrega al menos un material con cantidad');
       await q(db.rpc('guardar_formula', {p_id: r ? r.id : null, p_product_id: prodId, p_name: f.fname.value.trim(), p_yield: +f.rend.value, p_notes: f.notes.value.trim() || null, p_items: clean}));
       closeSheet(); toast(isCopy ? 'Fórmula duplicada y guardada' : 'Fórmula guardada'); render();
     });
   };
   if (r && $('#fDupBtn')) $('#fDupBtn').onclick = () => {
     formulaForm(null, D, r);
-    toast('Fórmula duplicada: elige el nuevo producto y ajusta fragancia/color');
+    toast('Fórmula duplicada: elige el nuevo producto y cambia fragancia/color');
   };
   if (r && $('#fDel')) $('#fDel').onclick = () => run(async () => {
     if (!confirm('¿Desactivar esta fórmula?')) return;
@@ -385,8 +567,12 @@ async function viewProducir() {
       <div id="pProdPicker"></div>
     </div>
     <label>Cantidad a producir <span id="pUnit" class="mut"></span><input id="pQty" type="number" step="0.001" min="0.001"></label></div>
-    <div class="card hidden" id="pBox"><h2>Materiales</h2><p class="mut" id="pHint"></p><div id="pLines"></div>
-      <button type="button" class="btn ghost hidden" id="pAdd">Agregar material</button><p id="pSum"></p>
+    <div class="card hidden" id="pBox"><h2>Materiales</h2><p class="mut" id="pHint"></p>
+      <div id="pMatSearchW" class="stack hidden" style="gap:.35rem;margin-bottom:.6rem">
+        <input id="pMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
+        <div class="list fp-res" id="pMatRes" style="gap:.35rem"></div>
+      </div>
+      <div id="pLines" class="stack" style="gap:.5rem"></div><p id="pSum"></p>
       <div id="pSaveW" class="stack hidden"><label class="chk"><input type="checkbox" id="pSave"> Guardar como fórmula para usarla otra vez</label>
         <label id="pNameW" class="hidden">Nombre de la fórmula<input id="pName"></label></div>
       <label>Nota<input id="pNotes" placeholder="Ej: lote 12"></label>
@@ -394,12 +580,33 @@ async function viewProducir() {
   let cur = null, free = false;
   const fin = () => pm[free ? +$('#pProd').value : cur?.product_id];
   const items = () => [...document.querySelectorAll('#pLines > div')].map(l => free
-    ? {product_id: +l.querySelector('[name=mp]').value, planned: +l.querySelector('[name=mq]').value || 0, actual: +l.querySelector('[name=mq]').value || 0}
-    : {product_id: +l.dataset.pid, planned: +l.dataset.plan, actual: +l.querySelector('input').value || 0}).filter(i => i.actual > 0 || !free);
-  const addLine = () => {
-    const d = document.createElement('div'); d.className = 'ln';
-    d.innerHTML = `<label>Material<select name="mp">${pOptions(products)}</select></label><label>Cantidad usada<input name="mq" type="number" step="0.0001" min="0"></label><button type="button" class="btn ghost" data-rm="1">&times;</button>`;
+    ? {product_id: +l.querySelector('[name=mp]')?.value || 0, planned: +l.querySelector('[name=mq]')?.value || 0, actual: +l.querySelector('[name=mq]')?.value || 0}
+    : {product_id: +l.dataset.pid, planned: +l.dataset.plan, actual: +l.querySelector('input')?.value || 0}).filter(i => i.product_id > 0 && (i.actual > 0 || !free));
+  const addFreeMat = (pid) => {
+    const p = pm[+pid];
+    if (!p) return;
+    const existing = [...document.querySelectorAll('#pLines .fm-card')].find(l => +l.querySelector('[name=mp]')?.value === Number(pid));
+    if (existing) {
+      const inp = existing.querySelector('[name=mq]');
+      if (inp) { inp.focus(); inp.select(); }
+      toast(`"${p.name}" ya está agregado`);
+      return;
+    }
+    const d = document.createElement('div');
+    d.className = 'fm-card stack';
+    d.innerHTML = `
+      <input type="hidden" name="mp" value="${p.id}">
+      <div class="fm-head">
+        <div style="flex:1;min-width:120px">
+          <b>${esc(p.name)}</b>
+          <small class="mut" style="display:block">${esc(formatPickerSub(p, 'material', st))}</small>
+        </div>
+        <button type="button" class="lnk bad" data-rm="1" title="Quitar" style="padding:0 .25rem;font-size:1.05rem;line-height:1">&times;</button>
+      </div>
+      <label style="margin:0">Cantidad usada (${esc(p.unit || 'und')})<input name="mq" type="number" step="0.0001" min="0" placeholder="Ej: 1"></label>`;
     $('#pLines').appendChild(d);
+    setTimeout(() => d.querySelector('[name=mq]')?.focus(), 30);
+    calc();
   };
   const calc = () => {
     if (!fin()) return 0;
@@ -423,13 +630,13 @@ async function viewProducir() {
   const build = () => {
     const v = $('#pRec').value, n = +$('#pQty').value;
     free = v === 'free'; cur = free ? null : recipes.find(x => String(x.id) === v) || null;
-    $('#pProdW').classList.toggle('hidden', !free); $('#pSaveW').classList.toggle('hidden', !free); $('#pAdd').classList.toggle('hidden', !free);
+    $('#pProdW').classList.toggle('hidden', !free); $('#pSaveW').classList.toggle('hidden', !free); $('#pMatSearchW').classList.toggle('hidden', !free);
     $('#pUnit').textContent = fin() ? '(' + fin().unit + ')' : '';
     const ok = (cur || (free && !!fin())) && n > 0;
     $('#pBox').classList.toggle('hidden', !ok);
     if (!ok) return;
-    $('#pHint').textContent = free ? 'Agrega los materiales y la cantidad que usas de cada uno.' : 'Si usaste más o menos que lo teórico, corrige la cantidad real.';
-    if (free) { if (!document.querySelector('#pLines .ln')) { $('#pLines').innerHTML = ''; addLine(); } }
+    $('#pHint').textContent = free ? 'Busca los materiales arriba y escribe la cantidad que usas de cada uno.' : 'Si usaste más o menos que lo teórico, corrige la cantidad real.';
+    if (free) { if (!document.querySelector('#pLines .fm-card')) $('#pLines').innerHTML = ''; }
     else $('#pLines').innerHTML = cur.recipe_items.map(i => {
       const p = pm[i.product_id], plan = Math.round(i.quantity * (n / cur.yield_qty) * 10000) / 10000;
       const dispTxt = isUntracked(p) ? 'Insumo sin inventario' : `Disponible: ${qty(st[i.product_id] || 0)}`;
@@ -447,9 +654,32 @@ async function viewProducir() {
     onChange: () => build()
   });
   $('#pRec').onchange = build; $('#pQty').oninput = build;
-  $('#pAdd').onclick = addLine;
+  $('#pMatQ').oninput = (e) => {
+    const t = e.target.value.trim();
+    if (!t) { $('#pMatRes').innerHTML = ''; return; }
+    const {shown, total} = searchProdMatches(products, t, 'material', 6);
+    $('#pMatRes').innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-paddm="${p.id}">
+        <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
+        <span class="mut">+ Agregar</span>
+      </button>`).join('') + (total > shown.length ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>` : '')
+      || '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+  };
+  $('#pMatQ').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = $('#pMatRes')?.querySelector('[data-paddm]');
+      if (first) { addFreeMat(+first.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
+    }
+  });
+  $('#pMatRes').onclick = (e) => {
+    const b = e.target.closest('[data-paddm]');
+    if (b) { addFreeMat(+b.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
+  };
   $('#pLines').addEventListener('input', calc); $('#pLines').addEventListener('change', calc);
-  $('#pLines').addEventListener('click', (e) => { if (e.target.dataset.rm && document.querySelectorAll('#pLines .ln').length > 1) { e.target.closest('.ln').remove(); calc(); } });
+  $('#pLines').addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-rm]');
+    if (rm) { rm.closest('.fm-card')?.remove(); calc(); }
+  });
   $('#pSave').onchange = () => $('#pNameW').classList.toggle('hidden', !$('#pSave').checked);
   const goProd = (finish) => run(async () => {
     const it = items(), n = +$('#pQty').value, saveF = free && $('#pSave').checked;
@@ -558,7 +788,15 @@ async function prDetail(o) {
   openSheet('Producción #' + (Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : o.id), `<p><b>${esc(o.products?.name)}</b> | <span class="badge ${ps[1]}">${ps[0]}</span></p><div class="stack">
     <label>Cantidad producida (${esc(o.products?.unit)})<input id="oQty" type="number" step="0.001" min="0.001" value="${o.qty_produced}" ${off ? 'disabled' : ''}></label>
     <h2>Materiales usados</h2><div id="oL"></div>
-    ${off ? '' : `<div class="ln"><label>Agregar material<select id="oAddS">${pOptions(products)}</select></label><label>Cant.<input id="oAddQ" type="number" step="0.0001" min="0"></label><button class="btn ghost" type="button" id="oAdd">+</button></div>`}
+    ${off ? '' : `<div class="pf-sec stack" style="gap:.45rem">
+      <div class="pf-sec-title">Agregar material adicional</div>
+      <input type="hidden" id="oAddS" value="">
+      <div id="oAddPicker"></div>
+      <div class="row0" style="gap:.45rem;align-items:flex-end">
+        <label style="flex:1;margin:0">Cantidad usada<input id="oAddQ" type="number" step="0.0001" min="0" placeholder="Ej: 1"></label>
+        <button class="btn ghost" type="button" id="oAdd" data-nodelay="1" style="min-height:46px;white-space:nowrap">+ Agregar</button>
+      </div>
+    </div>`}
     <p id="oSum"></p><label>Nota<input id="oNotes" value="${esc(o.notes || '')}" ${off ? 'disabled' : ''}></label>
     <div class="row">
       <button type="button" class="btn ghost" id="oSheet">Hoja de lote</button>
@@ -581,7 +819,27 @@ async function prDetail(o) {
   $('#oL').addEventListener('input', (e) => { if (e.target.dataset.a !== undefined) { L[+e.target.dataset.a].act = +e.target.value || 0; sum(); } });
   $('#oL').addEventListener('click', (e) => { if (e.target.dataset.rm !== undefined && L.length > 1) { L.splice(+e.target.dataset.rm, 1); draw(); } });
   $('#oQty').oninput = sum;
-  $('#oAdd').onclick = () => { const pid = +$('#oAddS').value, a = +$('#oAddQ').value || 0, ex = L.find(l => l.pid === pid); if (ex) ex.act += a; else L.push({pid, plan: 0, act: a}); $('#oAddQ').value = ''; draw(); };
+  const oPicker = mountProductPicker({
+    wrapEl: $('#oAddPicker'),
+    hiddenInput: $('#oAddS'),
+    products,
+    pm,
+    st,
+    mode: 'material',
+    initialId: null,
+    placeholder: 'Escribe para buscar el material...'
+  });
+  $('#oAdd').onclick = () => {
+    const pid = +$('#oAddS').value, a = +$('#oAddQ').value || 0;
+    if (!pid || !pm[pid]) return toast('Busca y elige un material primero', true);
+    if (!(a > 0)) return toast('Indica una cantidad mayor que cero', true);
+    const ex = L.find(l => l.pid === pid);
+    if (ex) ex.act = Math.round((ex.act + a) * 10000) / 10000;
+    else L.push({pid, plan: 0, act: a});
+    $('#oAddQ').value = '';
+    oPicker.setSelected(null);
+    draw();
+  };
   const save = () => q(db.rpc('actualizar_orden_produccion', {p_id: o.id, p_qty: +$('#oQty').value, p_notes: $('#oNotes').value.trim() || null, p_items: L.map(l => ({product_id: l.pid, planned: l.plan, actual: l.act}))}));
   $('#oSave').onclick = () => run(async () => { await save(); closeSheet(); toast('Producción actualizada'); render(); });
   if (o.status === 'en_proceso') $('#oFin').onclick = () => run(async () => {

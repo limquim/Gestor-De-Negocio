@@ -313,3 +313,12 @@ input,select,textarea{max-width:100%}
 .fp-box .fp-q{background:var(--card)}
 .fp-res{max-height:240px;overflow:auto}
 .fp-opt{min-height:46px;padding:.5rem .7rem}
+
+/* Tarjetas limpias de materiales en Fórmulas y Producción */
+.fm-card{padding:.65rem .75rem;border-radius:12px;background:var(--card);border:1px solid var(--line);gap:.45rem}
+.fm-head{display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem}
+.fm-head b{font-size:.92rem;line-height:1.2;word-break:break-word}
+.fm-head small{font-size:.78rem;line-height:1.25;margin-top:.1rem}
+.fm-qty-row{display:grid;grid-template-columns:minmax(0,1fr) 5.8rem;gap:.45rem;align-items:end}
+.fm-swap{padding:.5rem .55rem;border-radius:10px;background:var(--bg);border:1px dashed var(--line)}
+.fm-swap input{background:var(--card)}
