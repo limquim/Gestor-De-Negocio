@@ -113,11 +113,11 @@ views.inventario = page('Inventario', async () => {
   await withSubs('inv', subs, fns)();
 }, false);
 
-views.compras = page('Compras', withSubs('com', {nueva: 'Nueva compra', sugerida: 'Reposición sugerida', historial: 'Historial', pagar: 'Por pagar'}, {nueva: viewCompra, sugerida: viewSugerida, historial: viewHistCompras, pagar: viewDeudasProv}));
+views.compras = page('Compras', withSubs('com', {nueva: 'Nueva compra', historial: 'Historial', pagar: 'Por pagar', sugerida: 'Reposición sugerida'}, {nueva: viewCompra, historial: viewHistCompras, pagar: viewDeudasProv, sugerida: viewSugerida}));
 
 views.ventas = page('Ventas', async () => {
-  const subs = {nueva: 'Nueva venta', pedidos: 'Pedidos', cotizaciones: 'Cotizaciones', historial: 'Historial', devoluciones: 'Devoluciones', cobrar: 'Por cobrar'};
-  const fns = {nueva: viewVenta, pedidos: viewPedidos, cotizaciones: viewCotizaciones, historial: viewHistVentas, devoluciones: viewDevoluciones, cobrar: viewDeudas};
+  const subs = {nueva: 'Nueva venta', pedidos: 'Pedidos', historial: 'Historial', cobrar: 'Por cobrar', cotizaciones: 'Cotizaciones', devoluciones: 'Devoluciones'};
+  const fns = {nueva: viewVenta, pedidos: viewPedidos, historial: viewHistVentas, cobrar: viewDeudas, cotizaciones: viewCotizaciones, devoluciones: viewDevoluciones};
   if (!hasMod('orders')) delete subs.pedidos;
   if (!hasMod('quotes')) delete subs.cotizaciones;
   if (S.role === 'vendedor' && !staffCan('anular_corregir')) delete subs.devoluciones;
