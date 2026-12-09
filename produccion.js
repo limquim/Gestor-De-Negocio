@@ -1,5 +1,12 @@
 // Producciones: fórmulas con conversión de unidades, insumos sin inventario, consumo real, historial y Hoja de lote
 const isUntracked = (p) => !!(p && (p.track_inventory === false || p.is_service));
+const isBatchRecipe = (r) => !!(r && r.calc_mode === 'batch' && Number(r.batch_size) > 0);
+const recipeBatchTxt = (r) => isBatchRecipe(r)
+  ? `${qty(r.batch_size)} ${r.batch_unit || 'g'}${r.batch_label ? ' de ' + r.batch_label : ''}`
+  : '';
+const orderBatchTxt = (o) => (o && Number(o.batch_size) > 0)
+  ? `${qty(o.batch_size)} ${o.batch_unit || 'g'}${o.batch_label ? ' de ' + o.batch_label : ''}`
+  : '';
 
 async function prData() {
   const [products, recipes, stock, units] = await Promise.all([
@@ -168,7 +175,7 @@ function mountRecipePicker({wrapEl, hiddenInput, recipes, pm, initialId = null, 
     const uCost = Number(r.yield_qty) > 0 ? tot / Number(r.yield_qty) : 0;
     return [
       fp ? `Fabrica: ${fp.name}` : '',
-      `Rinde ${qty(r.yield_qty)} ${fp?.unit || 'und'}`,
+      isBatchRecipe(r) ? `Lote ${recipeBatchTxt(r)} → ${qty(r.yield_qty)} ${fp?.unit || 'und'}` : `Rinde ${qty(r.yield_qty)} ${fp?.unit || 'und'}`,
       `${(r.recipe_items || []).length} mat.`,
       uCost > 0 ? `${fmtCur(uCost)}/${fp?.unit || 'und'}` : ''
     ].filter(Boolean).join(' · ');
@@ -194,7 +201,7 @@ function mountRecipePicker({wrapEl, hiddenInput, recipes, pm, initialId = null, 
     }
     const hits = recipes.filter(r => {
       const fp = pm[r.product_id];
-      return norm(`${r.name || ''} ${fp?.name || ''} ${fp?.sku || ''} ${r.notes || ''}`).includes(t);
+      return norm(`${r.name || ''} ${fp?.name || ''} ${fp?.sku || ''} ${r.batch_label || ''} ${r.notes || ''}`).includes(t);
     });
     const shown = hits.slice(0, 6);
     if (!shown.length) {
@@ -317,15 +324,15 @@ async function viewFormulas() {
     const list = recipes.filter(r => {
       if (!t) return true;
       const fp = pm[r.product_id];
-      return `${r.name || ''} ${fp?.name || ''} ${r.notes || ''}`.toLowerCase().includes(t);
+      return `${r.name || ''} ${fp?.name || ''} ${r.batch_label || ''} ${r.notes || ''}`.toLowerCase().includes(t);
     });
     $('#fList').innerHTML = list.map(r => {
       const tot = r.recipe_items.reduce((a, i) => a + i.quantity * costOf(pm, i.product_id), 0), u = tot / r.yield_qty, fp = pm[r.product_id], pr = Number(fp?.sale_price_usd || 0);
       return `<div class="loan-item">
         <button type="button" class="loan-item-main" data-id="${r.id}">
           <span style="flex:1;min-width:140px">
-            <b>${esc(r.name)}</b>
-            <small style="display:block;color:var(--mut)">Rinde ${qty(r.yield_qty)} ${esc(fp?.unit)} de ${esc(fp?.name)} · ${r.recipe_items.length} materiales</small>
+            <b>${esc(r.name)}</b>${isBatchRecipe(r) ? '<span class="badge prep" style="font-size:.66rem;margin-left:.35rem">Por lote</span>' : ''}
+            <small style="display:block;color:var(--mut)">${isBatchRecipe(r) ? `Base: ${esc(recipeBatchTxt(r))} → Rinde ${qty(r.yield_qty)} ${esc(fp?.unit)} de ${esc(fp?.name)}` : `Rinde ${qty(r.yield_qty)} ${esc(fp?.unit)} de ${esc(fp?.name)}`} · ${r.recipe_items.length} materiales</small>
             <small style="display:block;color:var(--mut)">Costo: <b>${fmtCur(u)}</b>${S.rate ? ' (' + fmt(u * S.rate) + ' Bs)' : ''} por ${esc(fp?.unit)}${pr ? ' | Margen <span class="' + ((pr - u) < 0 ? 'bad' : 'in') + '">' + fmt((pr - u) / pr * 100, 0) + '%</span>' : ''}</small>
           </span>
           <span class="mut">&rsaquo;</span>
@@ -359,6 +366,12 @@ function formulaForm(r, D, copyFrom = null) {
   const src = r || copyFrom;
   const isCopy = !r && !!copyFrom;
   const origProdName = isCopy && copyFrom.product_id && pm[copyFrom.product_id] ? pm[copyFrom.product_id].name : '';
+  const initIsBatch = isBatchRecipe(src);
+  const batchUnitOpts = (() => {
+    const syms = [...new Set([...(units || []).map(u => u.symbol), 'g', 'kg', 'ml', 'L', 'und', ...(src?.batch_unit ? [src.batch_unit] : [])].filter(Boolean))];
+    return syms;
+  })();
+  const initBatchUnit = src?.batch_unit || (batchUnitOpts.includes('g') ? 'g' : batchUnitOpts[0] || 'g');
 
   openSheet(r ? 'Editar fórmula' : (isCopy ? 'Duplicar fórmula para otro producto' : 'Nueva fórmula'), `<form id="fForm" class="stack">
     ${isCopy ? `<div class="cat-inline" style="font-size:.86rem">Duplicando la fórmula <b>${esc(copyFrom.name)}</b>${origProdName ? ` (originalmente fabricaba <b>${esc(origProdName)}</b>)` : ''}.<br>Se conservaron todos los materiales y cantidades: elige el <b>otro producto</b> que se fabricará y usa <b>Cambiar</b> en cualquier material (ej: fragancia o color) para reemplazarlo rápido.</div>` : ''}
@@ -372,7 +385,27 @@ function formulaForm(r, D, copyFrom = null) {
         <small id="fSameProdWarn" class="warn hidden"></small>
       </div>
       <label>Nombre de la fórmula<input name="fname" required placeholder="${isCopy ? 'Ej: Desinfectante Pino 1L' : 'Ej: Desinfectante Lavanda 1L'}"></label>
-      <label>Cantidad que rinde esta fórmula<input name="rend" type="number" step="0.001" min="0.001" value="1" required></label>
+
+      <label class="chk" style="margin:.1rem 0">
+        <input type="checkbox" name="use_batch" ${initIsBatch ? 'checked' : ''}>
+        <span><b>Calcular por tamaño de lote / ingrediente base</b><br>
+          <small class="mut">Actívalo si tus proporciones dependen de un peso base (ej: 800 g de fruta pelada) distinto al resultado final (ej: 1300 g de mermelada).</small>
+        </span>
+      </label>
+
+      <div id="fBatchBox" class="cat-inline stack ${initIsBatch ? '' : 'hidden'}" style="gap:.45rem">
+        <b style="font-size:.86rem">Tamaño del lote base (escala los insumos)</b>
+        <div class="fm-qty-row">
+          <label style="margin:0">Cantidad base<input name="batch_size" type="number" step="0.001" min="0.001" value="${initIsBatch ? Number(src.batch_size) : ''}" placeholder="Ej: 800"></label>
+          <label style="margin:0">Unidad<select name="batch_unit">${batchUnitOpts.map(u => `<option value="${esc(u)}" ${u === initBatchUnit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>
+        </div>
+        <label style="margin:0">Nombre de la base (opcional)<input name="batch_label" value="${esc(initIsBatch ? (src.batch_label || '') : '')}" placeholder="Ej: Durazno pelado, Pulpa limpia, Harina"></label>
+      </div>
+
+      <label style="margin:0"><span id="fRendLbl">${initIsBatch ? 'Resultado estimado de la fórmula' : 'Cantidad que rinde esta fórmula'}</span> <span id="fRendUnit" class="mut"></span>
+        <input name="rend" type="number" step="0.001" min="0.001" value="1" required>
+      </label>
+      <small id="fRendHint" class="mut ${initIsBatch ? '' : 'hidden'}" style="display:block;margin-top:-.2rem">Cantidad de producto terminado que suele salir con ese lote base (se usa para calcular el costo unitario).</small>
     </div>
 
     <div class="pf-sec stack">
@@ -384,6 +417,7 @@ function formulaForm(r, D, copyFrom = null) {
         <input id="fMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
         <div class="list fp-res" id="fMatRes" style="gap:.35rem"></div>
       </div>
+      <small id="fMatBatchHint" class="mut hidden" style="display:block;line-height:1.35"></small>
       <small class="mut" style="display:block;line-height:1.35">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</small>
       <div id="fLines" class="stack" style="gap:.5rem"></div>
       <p id="fEmptyMat" class="mut" style="margin:.15rem 0;font-size:.86rem">Busca un material arriba y tócalo para agregarlo a la fórmula.</p>
@@ -446,9 +480,32 @@ function formulaForm(r, D, copyFrom = null) {
       if (isUntracked(p)) parts.push('Insumo sin inventario');
       hint.textContent = parts.join(' · ');
     });
+    const useB = !!f.use_batch?.checked;
+    const selFp = pm[f.product_id.value];
+    $('#fBatchBox')?.classList.toggle('hidden', !useB);
+    $('#fRendHint')?.classList.toggle('hidden', !useB);
+    if ($('#fRendLbl')) $('#fRendLbl').textContent = useB ? 'Resultado estimado de la fórmula' : 'Cantidad que rinde esta fórmula';
+    if ($('#fRendUnit')) $('#fRendUnit').textContent = selFp?.unit ? `(${selFp.unit})` : '';
+    if (f.batch_size) f.batch_size.required = useB;
+    const mbh = $('#fMatBatchHint');
+    if (mbh) {
+      if (useB) {
+        const bs = +f.batch_size?.value || 0;
+        const bu = f.batch_unit?.value || 'g';
+        const bl = (f.batch_label?.value || '').trim();
+        mbh.classList.remove('hidden');
+        mbh.innerHTML = bs > 0
+          ? `Indica el consumo real de inventario para 1 lote base de <b>${qty(bs)} ${esc(bu)}${bl ? ' de ' + esc(bl) : ''}</b> (ej: fruta entera con cáscara/semilla).`
+          : 'Indica arriba el tamaño del lote base y agrega abajo el consumo real de inventario para ese lote.';
+      } else {
+        mbh.classList.add('hidden');
+        mbh.textContent = '';
+      }
+    }
+
     const tot = L.reduce((a, i) => a + i.quantity * costOf(pm, i.product_id), 0), y = +f.rend.value || 1;
     const missCost = L.some(i => i.quantity > 0 && !costOf(pm, i.product_id) && !isUntracked(pm[i.product_id]));
-    $('#fCost').innerHTML = costLine(tot, tot / y, pm[f.product_id.value], pm)
+    $('#fCost').innerHTML = costLine(tot, tot / y, selFp, pm)
       + (missCost ? '<br><span class="warn">Algún material con inventario no tiene costo registrado.</span>' : '');
   };
 
@@ -666,9 +723,23 @@ function formulaForm(r, D, copyFrom = null) {
     run(async () => {
       const prodId = +f.product_id.value;
       if (!prodId || !pm[prodId]) throw new Error('Busca y selecciona el producto que se fabrica');
+      const useB = !!f.use_batch?.checked;
+      const bSize = useB ? (+f.batch_size.value || 0) : null;
+      if (useB && !(bSize > 0)) throw new Error('Indica un tamaño de lote base mayor que cero');
       const clean = lines().filter(i => i.quantity > 0).map(i => ({product_id: i.product_id, quantity: i.quantity}));
       if (!clean.length) throw new Error('Busca y agrega al menos un material con cantidad');
-      await q(db.rpc('guardar_formula', {p_id: r ? r.id : null, p_product_id: prodId, p_name: f.fname.value.trim(), p_yield: +f.rend.value, p_notes: f.notes.value.trim() || null, p_items: clean}));
+      await q(db.rpc('guardar_formula', {
+        p_id: r ? r.id : null,
+        p_product_id: prodId,
+        p_name: f.fname.value.trim(),
+        p_yield: +f.rend.value,
+        p_calc_mode: useB ? 'batch' : 'yield',
+        p_batch_size: useB ? bSize : null,
+        p_batch_unit: useB ? (f.batch_unit.value || 'g') : null,
+        p_batch_label: useB ? (f.batch_label.value.trim() || null) : null,
+        p_notes: f.notes.value.trim() || null,
+        p_items: clean
+      }));
       closeSheet(); toast(isCopy ? 'Fórmula duplicada y guardada' : 'Fórmula guardada'); render();
     });
   };
@@ -682,7 +753,7 @@ function formulaForm(r, D, copyFrom = null) {
   });
 }
 
-// ---------- Producir (buscador de fórmulas sin desplegable + insumos flexibles, sustitución y subunidades) ----------
+// ---------- Producir (buscador de fórmulas + soporte para fórmulas por lote base / resultado separado + insumos flexibles) ----------
 async function viewProducir() {
   const {products, recipes, units, pm, um, st} = await prData();
   const hasRecipes = recipes.length > 0;
@@ -690,6 +761,7 @@ async function viewProducir() {
   let curRec = null;
   let rows = []; // {uid, pid, baseRecipeQty, planned, rawQty, unit, isExtra, touched}
   let rowSeq = 1;
+  let outTouched = false;
 
   $('#view').innerHTML = `
     <div class="card stack">
@@ -715,10 +787,25 @@ async function viewProducir() {
         <div id="pProdPicker"></div>
       </div>
 
+      <div id="pBatchW" class="cat-inline stack hidden" style="gap:.4rem">
+        <div class="title-row" style="gap:.4rem">
+          <b style="font-size:.88rem" id="pBatchTitle">Tamaño del lote / Base</b>
+          <span class="badge ok" style="font-size:.66rem">Escala insumos</span>
+        </div>
+        <div class="fm-qty-row">
+          <label style="margin:0">Cantidad del lote hoy<input id="pBatchQty" type="number" step="0.001" min="0.001" placeholder="Ej: 800"></label>
+          <label style="margin:0">Unidad<select id="pBatchUnit"></select></label>
+        </div>
+        <small class="mut" id="pBatchHint" style="display:block"></small>
+      </div>
+
       <div class="stack" style="gap:.35rem">
-        <label style="margin:0">Cantidad a producir <span id="pUnit" class="mut"></span>
-          <input id="pQty" type="number" step="0.001" min="0.001" placeholder="Ej: 10">
-        </label>
+        <div class="title-row" style="gap:.4rem">
+          <label for="pQty" style="margin:0"><span id="pQtyLbl">Cantidad a producir</span> <span id="pUnit" class="mut"></span></label>
+          <span id="pOutBadge" class="badge hidden" style="font-size:.66rem">Solo inventario y costo</span>
+        </div>
+        <input id="pQty" type="number" step="0.001" min="0.001" placeholder="Ej: 10" style="margin:0">
+        <small class="mut hidden" id="pEstYield" style="display:block"></small>
         <small class="mut hidden" id="pFinStock" style="display:block"></small>
       </div>
     </div>
@@ -762,6 +849,25 @@ async function viewProducir() {
     </div>`;
 
   const fin = () => pm[mode === 'free' ? +$('#pProd').value : curRec?.product_id];
+  const isBatchMode = () => mode === 'formula' && isBatchRecipe(curRec);
+
+  const batchQtyInRecipeUnit = () => {
+    if (!isBatchMode()) return 0;
+    const raw = +$('#pBatchQty').value || 0;
+    const fromU = $('#pBatchUnit').value || curRec.batch_unit || 'g';
+    const toU = curRec.batch_unit || fromU;
+    return Math.round(convertQtyUnit(raw, fromU, toU, um) * 1000000) / 1000000;
+  };
+
+  const getScaleFactor = () => {
+    if (mode !== 'formula' || !curRec) return 1;
+    if (isBatchMode()) {
+      const bVal = batchQtyInRecipeUnit();
+      return bVal > 0 ? bVal / (Number(curRec.batch_size) || 1) : 0;
+    }
+    const n = +$('#pQty').value || 0;
+    return n > 0 ? n / (Number(curRec.yield_qty) || 1) : 0;
+  };
 
   const baseQtyOfRow = (row) => {
     const p = pm[row.pid];
@@ -771,12 +877,16 @@ async function viewProducir() {
 
   const hasRecipeDiff = () => {
     if (mode !== 'formula' || !curRec) return false;
+    const factor = getScaleFactor();
     const n = +$('#pQty').value || 0;
-    if (!(n > 0)) return false;
+    if (!(factor > 0) || !(n > 0)) return false;
     const orig = curRec.recipe_items || [];
     const activeRows = rows.filter(r => baseQtyOfRow(r) > 0.000001);
     if (rows.some(r => r.isExtra) || activeRows.length !== orig.length) return true;
-    const factor = n / (Number(curRec.yield_qty) || 1);
+    if (isBatchMode()) {
+      const estOut = Math.round(factor * Number(curRec.yield_qty || 1) * 1000) / 1000;
+      if (Math.abs(n - estOut) > 0.0005) return true;
+    }
     return orig.some((oi, idx) => {
       const r = rows[idx];
       if (!r || Number(r.pid) !== Number(oi.product_id)) return true;
@@ -788,7 +898,44 @@ async function viewProducir() {
   const paintHeaderPreview = () => {
     const fp = fin();
     const n = +$('#pQty').value || 0;
+    const bm = isBatchMode();
+
+    $('#pBatchW').classList.toggle('hidden', !bm);
+    $('#pOutBadge').classList.toggle('hidden', !bm);
+    $('#pQtyLbl').textContent = bm ? 'Resultado obtenido' : 'Cantidad a producir';
     $('#pUnit').textContent = fp ? `(${fp.unit})` : '';
+
+    if (bm) {
+      const factor = getScaleFactor();
+      const bTitle = curRec.batch_label ? `Tamaño del lote · ${curRec.batch_label}` : 'Tamaño del lote / Base';
+      $('#pBatchTitle').textContent = bTitle;
+      const bInRecU = batchQtyInRecipeUnit();
+      const chosenU = $('#pBatchUnit').value || curRec.batch_unit || 'g';
+      const convNote = (chosenU !== (curRec.batch_unit || 'g') && bInRecU > 0) ? ` (= ${qty(bInRecU)} ${esc(curRec.batch_unit || 'g')})` : '';
+      $('#pBatchHint').innerHTML = `Fórmula base: <b>${esc(recipeBatchTxt(curRec))}</b>${factor > 0 ? ` · Factor: <b>${fmt(factor, 2)}×</b>${convNote}` : ''}`;
+
+      const est = factor > 0 ? Math.round(factor * Number(curRec.yield_qty || 1) * 1000) / 1000 : 0;
+      const ey = $('#pEstYield');
+      if (est > 0) {
+        ey.classList.remove('hidden');
+        const diffEst = Math.abs(n - est) > 0.0005;
+        ey.innerHTML = `Estimado según este lote: <b>${qty(est)} ${esc(fp?.unit || 'und')}</b>${diffEst ? ` · <button type="button" class="lnk" id="pApplyEst" style="padding:0;font-size:.82rem">Usar estimado</button>` : ' · Puedes cambiar el resultado real sin mover los insumos'}`;
+        if ($('#pApplyEst')) {
+          $('#pApplyEst').onclick = () => {
+            $('#pQty').value = est;
+            outTouched = false;
+            paintHeaderPreview();
+            calc();
+          };
+        }
+      } else {
+        ey.classList.add('hidden');
+        ey.innerHTML = '';
+      }
+    } else {
+      $('#pEstYield').classList.add('hidden');
+      $('#pEstYield').innerHTML = '';
+    }
 
     // Vista previa de stock del producto terminado
     const fs = $('#pFinStock');
@@ -985,9 +1132,8 @@ async function viewProducir() {
     }
   };
 
-  const loadRowsFromRecipe = (n) => {
-    if (!curRec) { rows = []; return; }
-    const factor = n / (Number(curRec.yield_qty) || 1);
+  const loadRowsFromRecipe = (factor) => {
+    if (!curRec || !(factor > 0)) { rows = []; return; }
     rows = (curRec.recipe_items || []).map(i => {
       const p = pm[i.product_id];
       const plan = Math.round(Number(i.quantity || 0) * factor * 10000) / 10000;
@@ -1004,9 +1150,8 @@ async function viewProducir() {
     });
   };
 
-  const rescaleRecipeRows = (n) => {
-    if (mode !== 'formula' || !curRec) return;
-    const factor = n / (Number(curRec.yield_qty) || 1);
+  const rescaleRecipeRows = (factor) => {
+    if (mode !== 'formula' || !curRec || !(factor > 0)) return;
     rows.forEach(r => {
       if (r.isExtra || r.baseRecipeQty == null) return;
       const plan = Math.round(r.baseRecipeQty * factor * 10000) / 10000;
@@ -1017,6 +1162,15 @@ async function viewProducir() {
         r.rawQty = Math.round(convertQtyUnit(plan, baseU, r.unit || baseU, um) * 10000) / 10000;
       }
     });
+  };
+
+  const fillBatchUnitSelector = (rec) => {
+    const sel = $('#pBatchUnit');
+    if (!sel) return;
+    const baseU = rec?.batch_unit || 'g';
+    const opts = compatibleUnits(units, um, baseU);
+    sel.innerHTML = opts.map(u => `<option value="${esc(u.symbol)}" ${u.symbol === baseU ? 'selected' : ''}>${esc(u.symbol)}</option>`).join('');
+    sel.disabled = opts.length <= 1;
   };
 
   const addMatToBatch = (pid) => {
@@ -1043,24 +1197,30 @@ async function viewProducir() {
     drawRows(nr.uid);
   };
 
-  const syncView = ({reloadRecipe = false} = {}) => {
+  const syncView = ({reloadRecipe = false, rescale = true} = {}) => {
     const n = +$('#pQty').value || 0;
+    const bm = isBatchMode();
+    const factor = getScaleFactor();
     $('#pRecW').classList.toggle('hidden', mode !== 'formula');
     $('#pProdW').classList.toggle('hidden', mode !== 'free');
     $('#pSaveW').classList.toggle('hidden', mode !== 'free');
     paintHeaderPreview();
 
-    const ok = (mode === 'formula' ? !!curRec : !!fin()) && n > 0;
+    const ok = mode === 'formula'
+      ? (!!curRec && (bm ? (factor > 0 && n > 0) : n > 0))
+      : (!!fin() && n > 0);
     $('#pBox').classList.toggle('hidden', !ok);
     if (!ok) return;
 
     $('#pHint').textContent = mode === 'free'
       ? 'Busca los materiales arriba y escribe la cantidad usada (acepta g/kg y ml/L).'
-      : 'Puedes corregir las cantidades reales, cambiar un insumo o agregar materiales extra arriba solo para este lote.';
+      : bm
+        ? 'Los insumos se escalan con el Tamaño del lote. Si hoy la fruta o materia prima tuvo otra merma, corrige su Real usado aquí.'
+        : 'Puedes corregir las cantidades reales, cambiar un insumo o agregar materiales extra arriba solo para este lote.';
 
     if (mode === 'formula') {
-      if (reloadRecipe || (!rows.length && curRec)) loadRowsFromRecipe(n);
-      else rescaleRecipeRows(n);
+      if (reloadRecipe || (!rows.length && curRec)) loadRowsFromRecipe(factor);
+      else if (rescale) rescaleRecipeRows(factor);
     }
     drawRows();
   };
@@ -1076,7 +1236,15 @@ async function viewProducir() {
       onChange: (picked) => {
         curRec = picked;
         rows = [];
-        $('#pQty').value = picked ? Number(picked.yield_qty || 1) : '';
+        outTouched = false;
+        if (picked && isBatchRecipe(picked)) {
+          fillBatchUnitSelector(picked);
+          $('#pBatchQty').value = Number(picked.batch_size);
+          $('#pQty').value = Number(picked.yield_qty || 1);
+        } else {
+          $('#pBatchQty').value = '';
+          $('#pQty').value = picked ? Number(picked.yield_qty || 1) : '';
+        }
         syncView({reloadRecipe: true});
       }
     });
@@ -1103,12 +1271,45 @@ async function viewProducir() {
     if (next === mode) return;
     mode = next;
     rows = [];
+    outTouched = false;
     document.querySelectorAll('#pModeChips button').forEach(x => x.classList.toggle('on', x === b));
-    if (mode === 'formula' && curRec && !$('#pQty').value) $('#pQty').value = Number(curRec.yield_qty || 1);
+    if (mode === 'formula' && curRec) {
+      if (isBatchRecipe(curRec)) {
+        fillBatchUnitSelector(curRec);
+        if (!$('#pBatchQty').value) $('#pBatchQty').value = Number(curRec.batch_size);
+      }
+      if (!$('#pQty').value) $('#pQty').value = Number(curRec.yield_qty || 1);
+    }
     syncView({reloadRecipe: mode === 'formula'});
   };
 
-  $('#pQty').oninput = () => syncView();
+  const onBatchSizeInput = () => {
+    if (!isBatchMode()) return;
+    const factor = getScaleFactor();
+    if (!outTouched && factor > 0) {
+      $('#pQty').value = Math.round(factor * Number(curRec.yield_qty || 1) * 1000) / 1000;
+    }
+    syncView({rescale: true});
+  };
+  $('#pBatchQty').oninput = onBatchSizeInput;
+  $('#pBatchUnit').onchange = onBatchSizeInput;
+
+  $('#pQty').oninput = () => {
+    if (isBatchMode()) {
+      outTouched = true;
+      const n = +$('#pQty').value || 0;
+      const factor = getScaleFactor();
+      paintHeaderPreview();
+      const ok = !!curRec && factor > 0 && n > 0;
+      $('#pBox').classList.toggle('hidden', !ok);
+      if (ok) {
+        if (!rows.length) { loadRowsFromRecipe(factor); drawRows(); }
+        else calc();
+      }
+      return;
+    }
+    syncView({rescale: true});
+  };
 
   $('#pMatQ').oninput = (e) => {
     const t = e.target.value.trim();
@@ -1169,8 +1370,13 @@ async function viewProducir() {
   });
 
   $('#pResetBtn').onclick = () => {
-    const n = +$('#pQty').value || Number(curRec?.yield_qty || 1);
-    loadRowsFromRecipe(n);
+    const factor = getScaleFactor() || 1;
+    outTouched = false;
+    if (isBatchMode()) {
+      $('#pQty').value = Math.round(factor * Number(curRec.yield_qty || 1) * 1000) / 1000;
+      paintHeaderPreview();
+    }
+    loadRowsFromRecipe(factor);
     drawRows();
     toast('Insumos restablecidos según la fórmula');
   };
@@ -1179,7 +1385,10 @@ async function viewProducir() {
 
   const goProd = (finish) => run(async () => {
     const n = +$('#pQty').value || 0;
-    if (!(n > 0)) throw new Error('Indica una cantidad a producir mayor que cero');
+    const bm = isBatchMode();
+    const factor = getScaleFactor();
+    if (bm && !(factor > 0)) throw new Error('Indica un tamaño de lote mayor que cero');
+    if (!(n > 0)) throw new Error(bm ? 'Indica el resultado obtenido mayor que cero' : 'Indica una cantidad a producir mayor que cero');
     const it = rows
       .map(r => {
         const act = baseQtyOfRow(r);
@@ -1206,9 +1415,9 @@ async function viewProducir() {
       }));
       if (!saveF) await q(db.from('recipes').update({active: false}).eq('id', rid));
     } else if (curRec && $('#pUpdRec')?.checked) {
-      // Actualizar la fórmula guardada escalando los consumos reales al rendimiento original de la receta
-      const y = Number(curRec.yield_qty || 1);
-      const scaleBack = y / n;
+      // Actualizar la fórmula guardada respetando el modo (normal o por lote base)
+      const scaleBack = bm ? (1 / factor) : (Number(curRec.yield_qty || 1) / n);
+      const nextYield = bm ? Math.round((n / factor) * 1000) / 1000 : Number(curRec.yield_qty || 1);
       const updItems = it
         .filter(i => i.actual > 0.000001)
         .map(i => ({product_id: i.product_id, quantity: Math.round(i.actual * scaleBack * 1000000) / 1000000}));
@@ -1217,7 +1426,11 @@ async function viewProducir() {
           p_id: curRec.id,
           p_product_id: curRec.product_id,
           p_name: curRec.name,
-          p_yield: y,
+          p_yield: nextYield,
+          p_calc_mode: bm ? 'batch' : 'yield',
+          p_batch_size: bm ? Number(curRec.batch_size) : null,
+          p_batch_unit: bm ? (curRec.batch_unit || 'g') : null,
+          p_batch_label: bm ? (curRec.batch_label || null) : null,
           p_notes: curRec.notes || null,
           p_items: updItems
         }));
@@ -1227,6 +1440,9 @@ async function viewProducir() {
     const id = await q(db.rpc('crear_orden_produccion', {
       p_recipe_id: rid,
       p_qty: n,
+      p_batch_size: bm ? (+$('#pBatchQty').value || null) : null,
+      p_batch_unit: bm ? ($('#pBatchUnit').value || curRec.batch_unit || 'g') : null,
+      p_batch_label: bm ? (curRec.batch_label || null) : null,
       p_notes: $('#pNotes').value.trim() || null,
       p_items: it,
       p_finish: finish
@@ -1264,6 +1480,7 @@ async function showProdSheet(o, L, pm) {
       productName: o.products?.name || pm[o.product_id]?.name || ('Producto #' + o.product_id),
       unit: o.products?.unit || pm[o.product_id]?.unit || 'und',
       qty: qProd,
+      batchInfo: orderBatchTxt(o),
       items,
       totalCostUsd: tot,
       unitCostUsd: qProd > 0 ? tot / qProd : 0,
@@ -1301,6 +1518,7 @@ async function showProdSheet(o, L, pm) {
       `${(set.business_name || 'MI NEGOCIO').toUpperCase()}`,
       `HOJA DE PRODUCCIÓN #${doc.id} [${doc.status}]`,
       `Fecha: ${doc.dateStr}`,
+      ...(doc.batchInfo ? [`Lote base: ${doc.batchInfo}`] : []),
       `Fabricar: ${qty(doc.qty)} ${doc.unit} de ${doc.productName}`,
       '----------------------------------------',
       ...doc.items.map(i => `[ ] ${i.name}${i.untracked ? ' (libre)' : ''}: ${qty(i.actual)} ${i.unit}${withCosts ? ' · ' + fmtCur(i.costUsd) : ''}`),
@@ -1314,10 +1532,10 @@ async function showProdSheet(o, L, pm) {
 // ---------- Historial y edición de órdenes ----------
 const PST = {en_proceso: ['En proceso', 'low'], completada: ['Completada', 'ok'], anulada: ['Anulada', 'out'], borrador: ['Borrador', 'low']};
 async function viewHistorialProd() {
-  const rows = await q(db.from('production_orders').select('id,product_id,qty_produced,status,total_cost_usd,notes,produced_at,created_at,products(name,unit)').order('id', {ascending: false}).limit(40));
+  const rows = await q(db.from('production_orders').select('id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at,products(name,unit)').order('id', {ascending: false}).limit(40));
   rows.sort((a, b) => (b.status === 'en_proceso') - (a.status === 'en_proceso'));
-  $('#view').innerHTML = `<div class="list" id="hList">${rows.map(o => { const st = PST[o.status] || [o.status, 'low']; return `<button class="item" data-id="${o.id}"><span><b>${Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : '#' + o.id} ${esc(o.products?.name)}</b>
-    <small>${qty(o.qty_produced)} ${esc(o.products?.unit)} | ${fdate(o.produced_at || o.created_at)}</small>
+  $('#view').innerHTML = `<div class="list" id="hList">${rows.map(o => { const st = PST[o.status] || [o.status, 'low']; const bt = orderBatchTxt(o); return `<button class="item" data-id="${o.id}"><span><b>${Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : '#' + o.id} ${esc(o.products?.name)}</b>
+    <small>${bt ? `Base: ${esc(bt)} → ` : ''}${qty(o.qty_produced)} ${esc(o.products?.unit)} | ${fdate(o.produced_at || o.created_at)}</small>
     <small>${o.status === 'en_proceso' ? 'Orden abierta: puedes seguir modificando el consumo' : 'Costo: ' + fmtCur(o.total_cost_usd) + ' (' + fmtCur(o.total_cost_usd / o.qty_produced) + ' por unidad)'}</small></span>
     <span class="badge ${st[1]}">${st[0]}</span></button>`; }).join('') || '<p class="mut">Aún no hay producciones registradas.</p>'}</div>`;
   $('#hList').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => prDetail(rows.find(o => String(o.id) === b.dataset.id))); };
@@ -1325,8 +1543,9 @@ async function viewHistorialProd() {
 async function prDetail(o) {
   const [items, D] = await Promise.all([q(db.from('production_items').select('product_id,planned_qty,actual_qty').eq('production_id', o.id).order('id')), prData()]);
   const {products, pm, st} = D, off = o.status === 'anulada', L = items.map(i => ({pid: i.product_id, plan: +i.planned_qty, act: +i.actual_qty})), ps = PST[o.status] || [o.status, 'low'];
-  openSheet('Producción #' + (Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : o.id), `<p><b>${esc(o.products?.name)}</b> | <span class="badge ${ps[1]}">${ps[0]}</span></p><div class="stack">
-    <label>Cantidad producida (${esc(o.products?.unit)})<input id="oQty" type="number" step="0.001" min="0.001" value="${o.qty_produced}" ${off ? 'disabled' : ''}></label>
+  const bt = orderBatchTxt(o);
+  openSheet('Producción #' + (Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : o.id), `<p><b>${esc(o.products?.name)}</b> | <span class="badge ${ps[1]}">${ps[0]}</span>${bt ? `<br><small class="mut">Lote base: <b>${esc(bt)}</b></small>` : ''}</p><div class="stack">
+    <label>${bt ? 'Resultado obtenido' : 'Cantidad producida'} (${esc(o.products?.unit)})<input id="oQty" type="number" step="0.001" min="0.001" value="${o.qty_produced}" ${off ? 'disabled' : ''}></label>
     <h2>Materiales usados</h2><div id="oL"></div>
     ${off ? '' : `<div class="pf-sec stack" style="gap:.45rem">
       <div class="pf-sec-title">Agregar material adicional</div>

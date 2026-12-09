@@ -482,6 +482,10 @@ async function prodOrderBlob(doc, set, showCosts = false) {
 
     y += 26;
     T('Fecha: ' + doc.dateStr, P, y, 15, 400, mut);
+    if (doc.batchInfo) {
+      y += 22;
+      T('Lote base: ' + doc.batchInfo, P, y, 15, 700, ink);
+    }
 
     // Caja del producto a fabricar
     y += 22;

@@ -2661,7 +2661,21 @@ const LDB = {
     // ---- PRODUCCIÓN ----
     if (fnName === 'guardar_formula') {
       const isEdit = P.p_id != null, rid = isEdit ? Number(P.p_id) : this.nextId('recipes');
-      const recRow = {id: rid, product_id: Number(P.p_product_id), name: P.p_name, yield_qty: Number(P.p_yield || 1), notes: P.p_notes || null, active: true};
+      const oldRec = isEdit ? (this.mem.recipes || []).find(x => Number(x.id) === rid) : null;
+      const calcMode = (P.p_calc_mode === 'batch' && Number(P.p_batch_size) > 0) ? 'batch' : 'yield';
+      const recRow = {
+        ...(oldRec?._uid ? {_uid: oldRec._uid} : {}),
+        id: rid,
+        product_id: Number(P.p_product_id),
+        name: P.p_name,
+        yield_qty: Number(P.p_yield || 1),
+        calc_mode: calcMode,
+        batch_size: calcMode === 'batch' ? Number(P.p_batch_size) : null,
+        batch_unit: calcMode === 'batch' ? (String(P.p_batch_unit || 'g').trim() || 'g') : null,
+        batch_label: calcMode === 'batch' ? (String(P.p_batch_label || '').trim() || null) : null,
+        notes: P.p_notes || null,
+        active: true
+      };
       const recs = (this.mem.recipes || []).filter(x => Number(x.id) !== rid); recs.push(recRow);
       await this.saveTable('recipes', recs);
       const rItems = (P.p_items || []).map(i => ({id: this.nextId('recipe_items'), recipe_id: rid, product_id: Number(i.product_id), quantity: Number(i.quantity)}));
@@ -2689,7 +2703,10 @@ const LDB = {
         if (prodId) await this.addInvMove(prodId, qtyP, qtyP > 0 ? totCost / qtyP : 0, 'produccion_entrada', 'production', oid, P.p_notes || null, true);
       }
       const orders = this.mem.production_orders || [];
-      orders.unshift({id: oid, recipe_id: P.p_recipe_id, product_id: prodId, qty_produced: qtyP, status: finish ? 'completada' : 'en_proceso', total_cost_usd: this.r2(totCost), notes: P.p_notes || null, produced_at: finish ? now : null, created_at: now});
+      const bSize = Number(P.p_batch_size) > 0 ? Number(P.p_batch_size) : null;
+      const bUnit = bSize ? (String(P.p_batch_unit || rec?.batch_unit || 'g').trim() || null) : null;
+      const bLabel = bSize ? (String(P.p_batch_label ?? rec?.batch_label ?? '').trim() || null) : null;
+      orders.unshift({id: oid, recipe_id: P.p_recipe_id, product_id: prodId, qty_produced: qtyP, batch_size: bSize, batch_unit: bUnit, batch_label: bLabel, status: finish ? 'completada' : 'en_proceso', total_cost_usd: this.r2(totCost), notes: P.p_notes || null, produced_at: finish ? now : null, created_at: now});
       await this.saveTable('production_orders', orders);
       await this.saveTable('production_items', [...(this.mem.production_items || []), ...pItems], false);
       return {data: oid, error: null};
@@ -2705,6 +2722,11 @@ const LDB = {
       });
       if (o) {
         o.qty_produced = Number(P.p_qty); o.notes = P.p_notes || null; o.total_cost_usd = this.r2(tot);
+        if (P.p_batch_size !== undefined) {
+          o.batch_size = Number(P.p_batch_size) > 0 ? Number(P.p_batch_size) : null;
+          if (P.p_batch_unit !== undefined) o.batch_unit = o.batch_size ? (String(P.p_batch_unit || '').trim() || null) : null;
+          if (P.p_batch_label !== undefined) o.batch_label = o.batch_size ? (String(P.p_batch_label || '').trim() || null) : null;
+        }
         if (o.status === 'completada') {
           await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'production' && Number(m.ref_id) === oid)), false);
           for (const it of pItems) {
