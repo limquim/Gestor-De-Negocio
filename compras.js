@@ -18,7 +18,7 @@ async function purchaseDetail(id) {
   const [b, items, pays] = await Promise.all([
     q(db.from('purchases').select('*, parties(name,phone)').eq('id', id).single()),
     q(db.from('purchase_items').select('product_id,quantity,unit_cost_usd,products(name,unit)').eq('purchase_id', id).order('id')),
-    q(db.from('payments').select('account_id,method,currency,amount,amount_usd,exchange_rate,reference,accounts(name)').eq('purchase_id', id).order('id'))
+    q(db.from('payments').select('id,account_id,method,currency,amount,amount_usd,exchange_rate,reference,paid_at,created_at,accounts(name)').eq('purchase_id', id).order('id'))
   ]);
   return {b, items, pays};
 }
@@ -798,7 +798,20 @@ async function purchaseSheet(id) {
       <tbody>${items.map(i => `<tr><td>${esc(i.products?.name)}</td><td class="n">${qty(i.quantity)} ${esc(i.products?.unit || '')}</td><td class="n">${fmt(i.unit_cost_usd, 4)}</td><td class="n">${fmt(i.quantity * i.unit_cost_usd)}</td></tr>`).join('')}</tbody>
     </table></div>` : '<p class="mut">Compra de saldo inicial sin detalle de artículos.</p>'}
     <p>${Number(b.tax_usd || 0) > 0 ? `Subtotal ${fmtCur(b.subtotal_usd ?? (b.total_usd - b.tax_usd))} | IVA (${qty(b.iva_percent || 16)}%): ${fmtCur(b.tax_usd)}<br>` : ''}<b>Total ${fmtCur(b.total_usd)}</b> (${fmt(b.total_usd * b.exchange_rate)} Bs a la tasa de la compra)<br>Pagado ${fmtCur(paid)}${open ? `<br><span class="warn">Debes ${fmtCur(bal)} (${fmt(bal * (S.rate || b.exchange_rate))} Bs a la tasa de hoy)</span>` : ''}</p>
-    ${pays.length ? `<p class="mut">${pays.map(p => `${METHODS[p.method] || p.method} (${esc(p.accounts?.name)}): ${money(p.amount, p.currency)} a tasa ${fmt(p.exchange_rate, 2)}`).join('<br>')}</p>` : ''}
+    ${pays.length ? `<div class="stack" id="pcPaysList" style="gap:.35rem;margin:.55rem 0">
+      <small class="mut" style="font-weight:700">Pagos registrados ${!anul ? '(toca para corregir o eliminar)' : ''}</small>
+      ${pays.map(p => `<button type="button" class="pay-row-btn" data-payid="${p.id}" data-nodelay="1">
+        <span style="min-width:0;text-align:left">
+          <b>${esc(METHODS[p.method] || p.method)} · ${esc(p.accounts?.name || 'Cuenta')}</b>
+          <small class="mut" style="display:block">${p.paid_at || p.created_at ? fdate(p.paid_at || p.created_at) : ''}${p.reference ? ' · Ref: ' + esc(p.reference) : ''}</small>
+        </span>
+        <span class="n" style="flex:none">
+          <b>${money(p.amount, p.currency)}</b>
+          ${p.currency === 'VES' ? `<small class="mut" style="display:block">${fmtCur(p.amount_usd)}</small>` : ''}
+          <small class="mut" style="display:block">${!anul ? 'Editar ›' : 'Ver ›'}</small>
+        </span>
+      </button>`).join('')}
+    </div>` : ''}
     <div class="row">
       ${open ? '<button class="btn" id="pcPay">Registrar pago</button>' : ''}
       ${!anul ? '<button class="btn ghost" id="pcEdit">Modificar</button>' : ''}
@@ -806,6 +819,12 @@ async function purchaseSheet(id) {
       ${!anul ? '<button class="btn ghost" id="pcAnu" style="color:var(--bad)">Anular</button>' : ''}
     </div>`);
 
+  if ($('#pcPaysList') && typeof paymentSheet === 'function') {
+    $('#pcPaysList').onclick = (e) => {
+      const b = e.target.closest('[data-payid]');
+      if (b) run(() => paymentSheet(+b.dataset.payid, {backTo: () => purchaseSheet(id)}));
+    };
+  }
   if (open) $('#pcPay').onclick = () => run(() => debtForm({title: 'Registrar pago', label: 'Debes', rpc: 'registrar_pago_compra', args: {p_purchase_id: id}, bal}));
   if (!anul) {
     $('#pcEdit').onclick = () => {

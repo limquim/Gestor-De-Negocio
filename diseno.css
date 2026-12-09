@@ -322,3 +322,20 @@ input,select,textarea{max-width:100%}
 .fm-qty-row{display:grid;grid-template-columns:minmax(0,1fr) 5.8rem;gap:.45rem;align-items:end}
 .fm-swap{padding:.5rem .55rem;border-radius:10px;background:var(--bg);border:1px dashed var(--line)}
 .fm-swap input{background:var(--card)}
+
+/* Historial general de transacciones (Actividad) y filas editables de pagos */
+.act-day{font-size:.76rem;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);padding:.55rem .15rem .15rem}
+.act-day:first-child{padding-top:.1rem}
+.act-item{align-items:center;gap:.65rem;padding:.72rem .8rem}
+.act-badge{display:inline-block;padding:.1rem .45rem;border-radius:99px;font-size:.7rem;font-weight:800;letter-spacing:.01em}
+.act-sale{background:color-mix(in srgb,var(--pri) 16%,var(--card));color:var(--pri)}
+.act-cobro{background:color-mix(in srgb,var(--ok) 18%,var(--card));color:var(--ok)}
+.act-pur{background:color-mix(in srgb,#6366f1 16%,var(--card));color:#6366f1}
+.act-pago{background:color-mix(in srgb,#d97706 18%,var(--card));color:#b45309}
+.act-prod{background:color-mix(in srgb,#0284c7 16%,var(--card));color:#0284c7}
+.act-exp{background:color-mix(in srgb,var(--bad) 15%,var(--card));color:var(--bad)}
+.act-other{background:var(--bg);color:var(--mut);border:1px solid var(--line)}
+.pay-row-btn{width:100%;display:flex;justify-content:space-between;align-items:center;gap:.6rem;padding:.6rem .75rem;border-radius:11px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;cursor:pointer;text-align:left}
+.pay-row-btn:hover{border-color:color-mix(in srgb,var(--pri) 45%,var(--line))}
+.pay-row-btn b{font-size:.88rem}
+.pay-row-btn small{font-size:.76rem}

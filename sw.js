@@ -1,5 +1,5 @@
-// Service Worker — Gestor Emprendedor v47 (100% Local-First)
-const CACHE_NAME = 'gestor-emprendedor-v47';
+// Service Worker — Gestor Emprendedor v48 (100% Local-First)
+const CACHE_NAME = 'gestor-emprendedor-v48';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -41,6 +41,7 @@ const CORE_ASSETS = [
   './pedidos.js',
   './prestamos.js',
   './configuracion.js',
+  './actividad.js',
   './shell.js'
 ];
 const CDN_HOSTS = ['cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];

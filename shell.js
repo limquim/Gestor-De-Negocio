@@ -1,6 +1,6 @@
 // Estructura móvil: navegación, pantalla de inicio y módulos activables (Edición Emprendedores)
 const MAIN = ['inicio', 'ventas', 'inventario', 'produccion', 'mas'];
-const MAS_CHILDREN = ['compras', 'marketing', 'nomina', 'finanzas', 'contabilidad', 'directorios', 'configuracion', 'apertura'];
+const MAS_CHILDREN = ['actividad', 'compras', 'marketing', 'nomina', 'finanzas', 'contabilidad', 'directorios', 'configuracion', 'apertura'];
 const SUB = {};
 const NAV_HIST = [];
 
@@ -39,8 +39,10 @@ const page = (title, fn, back = true) => async () => {
 
 views.inicio = () => viewInicio();
 views.apertura = page('Saldos iniciales (Arranque)', viewApertura);
+views.actividad = page('Actividad del negocio', viewActividad);
 
 const MODS = [
+  ['actividad', 'Actividad', 'Historial general de ventas, cobros y lotes', null],
   ['compras', 'Compras', 'Proveedores y entrada de mercancía', 'purchases'],
   ['marketing', 'Marketing', 'Clientes, ofertas y WhatsApp', 'marketing'],
   ['nomina', 'Nómina', 'Empleados, adelantos y pagos', 'payroll'],

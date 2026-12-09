@@ -166,7 +166,7 @@ async function viewInicio() {
     ${!hasMod('purchases') && hasMod('marketing') ? `<button class="tile" data-go="marketing">${ico('<path d="M4 4h16v12H5.17L4 17.17z"/>')}<span>Marketing</span><small>Clientes y WhatsApp</small></button>` : ''}
   </div>
   ${alertHtml}
-  <h2 class="sec">Hoy</h2>
+  <div class="title-row" style="margin:1.1rem 0 .45rem"><h2 class="sec" style="margin:0">Hoy</h2>${typeof canSee !== 'function' || canSee('actividad') ? '<button class="lnk" data-go="actividad" style="font-size:.85rem;padding:0">Ver actividad &rsaquo;</button>' : ''}</div>
   <div class="stats"><div class="stat"><span>Vendido hoy</span><b>${U(h.ingresos)}</b><span>${h.num_ventas} ${h.num_ventas === 1 ? 'venta' : 'ventas'}${S.rate ? ' | ' + fmt(h.ingresos * S.rate) + ' Bs' : ''}</span></div>
     <div class="stat ${gHoy < 0 ? 'bad' : ''}"><span>Ganancia bruta de hoy</span><b>${U(gHoy)}</b><span>ventas menos costo</span></div></div>
   <h2 class="sec">Tu dinero</h2>

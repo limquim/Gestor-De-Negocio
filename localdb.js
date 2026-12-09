@@ -50,8 +50,10 @@ const LDB_READONLY_RPCS = new Set(['current_rate', 'reporte_resumen', 'recalcula
 
 const LDB_RPC_RESULT_TABLE = {
   registrar_venta: 'sales',
+  registrar_cobro: 'payments',
   registrar_devolucion: 'sale_returns',
   registrar_compra: 'purchases',
+  registrar_pago_compra: 'payments',
   registrar_gasto: 'expenses',
   registrar_cierre_caja: 'cash_closings',
   crear_metodo_pago: 'payment_methods',
@@ -344,6 +346,8 @@ const LDB = {
       (p.p_payments || []).forEach(y => add('accounts', y.account_id));
     } else if (fnName === 'anular_venta') { add('sales', p.p_id); }
     else if (fnName === 'registrar_cobro') { add('sales', p.p_sale_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_pago') { add('payments', p.p_id); add('accounts', p.p_account_id); add('sales', p.p_sale_id); add('purchases', p.p_purchase_id); }
+    else if (fnName === 'anular_pago') { add('payments', p.p_id); add('sales', p.p_sale_id); add('purchases', p.p_purchase_id); }
     else if (fnName === 'cobrar_ventas') { (p.p_sale_ids || []).forEach(id => add('sales', id)); add('accounts', p.p_account_id); }
     else if (fnName === 'registrar_devolucion') { add('sales', p.p_sale_id); add('accounts', p.p_account_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
     else if (fnName === 'anular_devolucion') { add('sale_returns', p.p_id); }
@@ -396,6 +400,17 @@ const LDB = {
       (p.p_payments || []).forEach(y => { if (y.account_id != null) y.account_id = mapId('accounts', y.account_id); });
     } else if (fnName === 'anular_venta') { p.p_id = mapId('sales', p.p_id); }
     else if (fnName === 'registrar_cobro') { p.p_sale_id = mapId('sales', p.p_sale_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_pago') {
+      p.p_id = mapId('payments', p.p_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      if (p.p_sale_id != null) p.p_sale_id = mapId('sales', p.p_sale_id);
+      if (p.p_purchase_id != null) p.p_purchase_id = mapId('purchases', p.p_purchase_id);
+    }
+    else if (fnName === 'anular_pago') {
+      p.p_id = mapId('payments', p.p_id);
+      if (p.p_sale_id != null) p.p_sale_id = mapId('sales', p.p_sale_id);
+      if (p.p_purchase_id != null) p.p_purchase_id = mapId('purchases', p.p_purchase_id);
+    }
     else if (fnName === 'cobrar_ventas') { p.p_sale_ids = (p.p_sale_ids || []).map(id => mapId('sales', id)); p.p_account_id = mapId('accounts', p.p_account_id); }
     else if (fnName === 'registrar_devolucion') {
       p.p_sale_id = mapId('sales', p.p_sale_id);
@@ -2151,13 +2166,105 @@ const LDB = {
       const sid = Number(P.p_sale_id), acc = accById(P.p_account_id), cur = acc?.currency || 'USD';
       const amt = this.r2(P.p_amount), usd = this.r2(this.toUsdLocal(amt, cur, rate));
       const pays = this.mem.payments || [];
-      pays.push({id: this.nextId('payments'), sale_id: sid, purchase_id: null, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: amt, amount_usd: usd, exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
+      const payId = this.nextId('payments');
+      pays.push({id: payId, sale_id: sid, purchase_id: null, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: amt, amount_usd: usd, exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
       await this.saveTable('payments', pays);
       await this.addAccMove(P.p_account_id, amt, 'cobro', 'Cobro venta #' + sid);
       const vr = this.computeView('ventas_resumen').find(x => Number(x.id) === sid);
       const s = (this.mem.sales || []).find(x => Number(x.id) === sid);
       if (s && vr && vr.paid_usd >= vr.total_usd - 0.01) { s.status = 'pagada'; await this.saveTable('sales', this.mem.sales, false); }
-      return {data: true, error: null};
+      return {data: payId, error: null};
+    }
+
+    if (fnName === 'actualizar_pago' || fnName === 'anular_pago') {
+      const pays = this.mem.payments || [];
+      let py = pays.find(x => Number(x.id) === Number(P.p_id));
+      if (!py && (P.p_sale_id != null || P.p_purchase_id != null) && P.p_match_at) {
+        py = pays.find(x =>
+          (P.p_sale_id != null ? Number(x.sale_id) === Number(P.p_sale_id) : Number(x.purchase_id) === Number(P.p_purchase_id)) &&
+          String(x.created_at || x.paid_at || '') === String(P.p_match_at) &&
+          (P.p_match_amount == null || Math.abs(Number(x.amount || 0) - Number(P.p_match_amount)) < 0.01)
+        );
+      }
+      if (!py) return {data: null, error: new Error('Pago no encontrado')};
+
+      const isSale = py.sale_id != null;
+      const isPur = py.purchase_id != null;
+      const parentSale = isSale ? (this.mem.sales || []).find(s => Number(s.id) === Number(py.sale_id)) : null;
+      const parentPur = isPur ? (this.mem.purchases || []).find(b => Number(b.id) === Number(py.purchase_id)) : null;
+      if (parentSale && parentSale.status === 'anulada') return {data: null, error: new Error('No se puede modificar un cobro de una venta anulada')};
+      if (parentPur && parentPur.status === 'anulada') return {data: null, error: new Error('No se puede modificar un pago de una compra anulada')};
+
+      const docLabel = isSale ? ('venta #' + py.sale_id) : (isPur ? ('compra #' + py.purchase_id) : ('pago #' + py.id));
+      const oldSnap = {...py};
+      const oldAccId = Number(py.account_id);
+      const oldAmt = this.r2(py.amount);
+      const sign = isSale ? 1 : -1;
+
+      if (fnName === 'anular_pago') {
+        const kept = pays.filter(x => Number(x.id) !== Number(py.id));
+        await this.saveTable('payments', kept);
+        if (oldAccId && oldAmt > 0) {
+          await this.addAccMove(oldAccId, -sign * oldAmt, 'anulacion', `Anulación ${isSale ? 'cobro' : 'pago'} ${docLabel}`);
+        }
+        if (parentSale) {
+          const vr = this.computeView('ventas_resumen').find(x => Number(x.id) === Number(parentSale.id));
+          parentSale.status = (vr && vr.paid_usd >= vr.total_usd - 0.01) ? 'pagada' : 'pendiente';
+          await this.saveTable('sales', this.mem.sales || [], false);
+        }
+        if (parentPur) {
+          const cr = this.computeView('compras_resumen').find(x => Number(x.id) === Number(parentPur.id));
+          parentPur.status = (cr && cr.paid_usd >= cr.total_usd - 0.01) ? 'pagada' : 'registrada';
+          await this.saveTable('purchases', this.mem.purchases || [], false);
+        }
+        await this.addAudit('DELETE', 'payments', py.id, oldSnap, null);
+        return {data: {ok: true, sale_id: py.sale_id ?? null, purchase_id: py.purchase_id ?? null}, error: null};
+      }
+
+      // actualizar_pago
+      const newAccId = Number(P.p_account_id ?? oldAccId);
+      const newAcc = accById(newAccId);
+      if (!newAcc) return {data: null, error: new Error('Cuenta no encontrada')};
+      const newCur = newAcc.currency || 'USD';
+      const newAmt = this.r2(P.p_amount);
+      if (!(newAmt > 0)) return {data: null, error: new Error('El monto debe ser mayor que cero')};
+      const newRate = Number(P.p_rate || py.exchange_rate || rate || 1);
+      if (newCur === 'VES' && !(newRate > 0)) return {data: null, error: new Error('Indica una tasa de cambio válida')};
+      const newUsd = this.r2(this.toUsdLocal(newAmt, newCur, newRate));
+
+      if (oldAccId === newAccId) {
+        const diff = this.r2(sign * (newAmt - oldAmt));
+        if (Math.abs(diff) >= 0.005) {
+          await this.addAccMove(newAccId, diff, 'ajuste', `Corrección ${isSale ? 'cobro' : 'pago'} ${docLabel}`);
+        }
+      } else {
+        if (oldAccId && oldAmt > 0) {
+          await this.addAccMove(oldAccId, -sign * oldAmt, 'anulacion', `Cambio de cuenta (${isSale ? 'cobro' : 'pago'} ${docLabel})`);
+        }
+        await this.addAccMove(newAccId, sign * newAmt, isSale ? 'cobro' : 'pago', `Corrección ${isSale ? 'cobro' : 'pago'} ${docLabel}`);
+      }
+
+      py.account_id = newAccId;
+      py.method = P.p_method || py.method || 'efectivo';
+      py.currency = newCur;
+      py.amount = newAmt;
+      py.amount_usd = newUsd;
+      py.exchange_rate = newRate;
+      py.reference = P.p_reference !== undefined ? (P.p_reference ? String(P.p_reference).trim() : null) : py.reference;
+      await this.saveTable('payments', pays);
+
+      if (parentSale) {
+        const vr = this.computeView('ventas_resumen').find(x => Number(x.id) === Number(parentSale.id));
+        parentSale.status = (vr && vr.paid_usd >= vr.total_usd - 0.01) ? 'pagada' : 'pendiente';
+        await this.saveTable('sales', this.mem.sales || [], false);
+      }
+      if (parentPur) {
+        const cr = this.computeView('compras_resumen').find(x => Number(x.id) === Number(parentPur.id));
+        parentPur.status = (cr && cr.paid_usd >= cr.total_usd - 0.01) ? 'pagada' : 'registrada';
+        await this.saveTable('purchases', this.mem.purchases || [], false);
+      }
+      await this.addAudit('UPDATE', 'payments', py.id, oldSnap, {...py});
+      return {data: {ok: true, id: py.id, sale_id: py.sale_id ?? null, purchase_id: py.purchase_id ?? null}, error: null};
     }
 
     if (fnName === 'cobrar_ventas') {
@@ -2305,13 +2412,14 @@ const LDB = {
       const pid = Number(P.p_purchase_id), acc = accById(P.p_account_id), cur = acc?.currency || 'USD';
       const amt = this.r2(P.p_amount), usd = this.r2(this.toUsdLocal(amt, cur, rate));
       const pays = this.mem.payments || [];
-      pays.push({id: this.nextId('payments'), sale_id: null, purchase_id: pid, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: amt, amount_usd: usd, exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
+      const payId = this.nextId('payments');
+      pays.push({id: payId, sale_id: null, purchase_id: pid, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: amt, amount_usd: usd, exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
       await this.saveTable('payments', pays);
       await this.addAccMove(P.p_account_id, -amt, 'pago', 'Pago compra #' + pid);
       const cr = this.computeView('compras_resumen').find(x => Number(x.id) === pid);
       const b = (this.mem.purchases || []).find(x => Number(x.id) === pid);
       if (b && cr && cr.paid_usd >= cr.total_usd - 0.01) { b.status = 'pagada'; await this.saveTable('purchases', this.mem.purchases, false); }
-      return {data: true, error: null};
+      return {data: payId, error: null};
     }
 
     if (fnName === 'anular_compra') {

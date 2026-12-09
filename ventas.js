@@ -71,7 +71,7 @@ async function saleDetail(id) {
   const [s, items, pays, ret, rit] = await Promise.all([
     q(db.from('sales').select('*, parties(name,phone)').eq('id', id).single()),
     q(db.from('sale_items').select('product_id,custom_name,quantity,unit_price_usd,unit_cost_usd,tax_percent,products(name,sku)').eq('sale_id', id).order('id')),
-    q(db.from('payments').select('method,currency,amount,amount_usd,reference,account_id,accounts(name)').eq('sale_id', id).order('id')),
+    q(db.from('payments').select('id,method,currency,amount,amount_usd,exchange_rate,reference,account_id,paid_at,created_at,accounts(name)').eq('sale_id', id).order('id')),
     q(db.from('sale_returns').select('total_usd,refund_usd').eq('sale_id', id).eq('status', 'activa')),
     q(db.from('sale_return_items').select('quantity,unit_price_usd,unit_cost_usd,restock,sale_returns!inner(sale_id,status)').eq('sale_returns.sale_id', id).eq('sale_returns.status', 'activa'))
   ]);
@@ -739,7 +739,20 @@ async function saleSheet(id) {
   openSheet('Venta ' + (Number(id) < 0 ? 'LOC-' + Math.abs(id) + ' (Sin subir)' : '#' + id), `<p>${esc(s.parties?.name || 'Cliente general')} | ${dmy(s.sale_date)} | ${(s.doc_type === 'factura' || Number(s.tax_usd || 0) > 0) ? 'Con IVA' : 'Sin IVA'}${anul ? ' | <b class="warn">ANULADA</b>' : ''}</p>
     <div class="scroll"><table><thead><tr><th>Producto</th><th class="n">Cant.</th><th class="n">Precio</th><th class="n">Total</th></tr></thead><tbody>${d.items.map(i => `<tr><td>${esc(i.name)}</td><td class="n">${qty(i.quantity)}</td><td class="n">${fmt(i.unit_price_usd)}</td><td class="n">${fmt(i.quantity * i.unit_price_usd)}</td></tr>`).join('')}</tbody></table></div>
     <p>Subtotal ${fmtCur(s.subtotal_usd)} | Desc. ${fmtCur(s.discount_usd)} | IVA ${fmtCur(s.tax_usd)}<br><b>Total ${fmtCur(s.total_usd)}</b>${showBs ? ` (${fmtSec(s.total_usd * s.exchange_rate)})` : ''}<br>Pagado ${fmtCur(paid)}${!anul && bal > 0.01 ? ` | <span class="warn">Debe ${fmtCur(bal)}${showBs ? ' (' + fmtSec(bal * (S.rate || s.exchange_rate)) + ' a la tasa de hoy)' : ''}</span>` : ''}</p>
-    ${d.pays.length ? `<p class="mut">${d.pays.map(p => `${METHODS[p.method] || p.method} (${esc(p.accounts?.name || '')}): ${money(p.amount, p.currency)}`).join('<br>')}</p>` : ''}
+    ${d.pays.length ? `<div class="stack" id="sPaysList" style="gap:.35rem;margin:.55rem 0">
+      <small class="mut" style="font-weight:700">Pagos registrados ${!anul && canEdit ? '(toca para corregir o eliminar)' : ''}</small>
+      ${d.pays.map(p => `<button type="button" class="pay-row-btn" data-payid="${p.id}" data-nodelay="1">
+        <span style="min-width:0;text-align:left">
+          <b>${esc(METHODS[p.method] || p.method)} · ${esc(p.accounts?.name || 'Cuenta')}</b>
+          <small class="mut" style="display:block">${p.paid_at || p.created_at ? fdate(p.paid_at || p.created_at) : ''}${p.reference ? ' · Ref: ' + esc(p.reference) : ''}</small>
+        </span>
+        <span class="n" style="flex:none">
+          <b>${money(p.amount, p.currency)}</b>
+          ${p.currency === 'VES' ? `<small class="mut" style="display:block">${fmtCur(p.amount_usd)}</small>` : ''}
+          <small class="mut" style="display:block">${!anul && canEdit ? 'Editar ›' : 'Ver ›'}</small>
+        </span>
+      </button>`).join('')}
+    </div>` : ''}
     ${canProfit ? profitHtml(d) : ''}
     <div class="row">
       <button class="btn" id="sT">Ticket</button>
@@ -748,6 +761,12 @@ async function saleSheet(id) {
       ${!anul && canEdit ? '<button class="btn ghost" id="sE">Corregir</button><button class="btn ghost" id="sR">Devolución</button><button class="btn ghost" id="sA" style="color:var(--bad)">Anular</button>' : ''}
     </div>`);
   $('#sT').onclick = () => run(() => showTicket(id));
+  if ($('#sPaysList') && typeof paymentSheet === 'function') {
+    $('#sPaysList').onclick = (e) => {
+      const b = e.target.closest('[data-payid]');
+      if (b) run(() => paymentSheet(+b.dataset.payid, {backTo: () => saleSheet(id)}));
+    };
+  }
   if ($('#sDup')) {
     $('#sDup').onclick = () => {
       V.edit = null;

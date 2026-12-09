@@ -1,5 +1,5 @@
 // Seguridad, Modo Empleado configurable, Recuperación de PIN (2 capas) y bitácora local
-const APP_VERSION = 'E4.18.2';
+const APP_VERSION = 'E4.19';
 const ROLE_NAMES = {admin: 'Dueño / Administrador', vendedor: 'Modo Empleado'};
 const PIN_LS = 'gdn_owner_pin_v1';
 const PIN_REC_LS = 'gdn_owner_pin_rec_v1';
@@ -137,7 +137,7 @@ const canSee = (m) => {
     if (m === 'contabilidad') return staffCan('reportes');
     return false;
   }
-  if (m === 'inicio' || m === 'mas' || m === 'ventas' || m === 'finanzas' || m === 'contabilidad' || m === 'directorios' || m === 'configuracion' || m === 'apertura') return true;
+  if (m === 'inicio' || m === 'mas' || m === 'actividad' || m === 'ventas' || m === 'finanzas' || m === 'contabilidad' || m === 'directorios' || m === 'configuracion' || m === 'apertura') return true;
   if (m === 'inventario') return true;
   if (m === 'compras') return hasMod('purchases');
   if (m === 'produccion') return hasMod('production');
