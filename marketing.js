@@ -1,4 +1,14 @@
 // Marketing y Campañas WhatsApp — conectado al mismo motor de Plantillas de Mensajes que Cuentas por cobrar
+if (typeof diasDesde !== 'function') {
+  window.diasDesde = function diasDesde(d) {
+    if (!d) return null;
+    const s = String(d).slice(0, 10);
+    const t = new Date(s + 'T12:00:00').getTime();
+    if (isNaN(t)) return null;
+    const hoy = new Date(caracasDate() + 'T12:00:00').getTime();
+    return Math.max(0, Math.floor((hoy - t) / 86400000));
+  };
+}
 
 const MK_STATE = {seg: 'all', q: '', tplId: null, showAllTpls: false, incSales: true, incPay: true};
 const MK_SENT_LS = 'gdn_mk_sent_v1';

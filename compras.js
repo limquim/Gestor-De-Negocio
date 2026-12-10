@@ -907,7 +907,7 @@ async function viewDeudasProv() {
     <div class="list" id="dpL">${rows.map((r, i) => `<button class="item" data-i="${i}">
       <span>
         <b>${esc(r.supplier)}</b>
-        <small>${r.num_compras} ${r.num_compras === 1 ? 'compra pendiente' : 'compras pendientes'}${r.vencidas ? ` · <span class="bad">${r.vencidas} ${r.vencidas === 1 ? 'vencida' : 'vencidas'}</span>` : ''} | desde hace ${diasDesde(r.desde)} días</small>
+        <small>${r.num_compras} ${r.num_compras === 1 ? 'compra pendiente' : 'compras pendientes'}${r.vencidas ? ` · <span class="bad">${r.vencidas} ${r.vencidas === 1 ? 'vencida' : 'vencidas'}</span>` : ''} | desde hace ${diasDesde(r.desde) ?? 0} días</small>
       </span>
       <span class="n"><b>${fmtCur(r.debt_usd)}</b><small>${S.rate ? fmt(r.debt_usd * S.rate) + ' Bs hoy' : ''}</small></span>
     </button>`).join('') || '<p class="mut">No le debes a ningún proveedor.</p>'}</div>`;

@@ -99,6 +99,14 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const fmt = (n, d = 2) => Number(n || 0).toLocaleString('es-VE', {minimumFractionDigits: d, maximumFractionDigits: d});
 const qty = (n) => Number(n || 0).toLocaleString('es-VE', {maximumFractionDigits: 3});
 const caracasDate = () => new Date().toLocaleDateString('en-CA', {timeZone: 'America/Caracas'});
+function diasDesde(d) {
+  if (!d) return null;
+  const s = String(d).slice(0, 10);
+  const t = new Date(s + 'T12:00:00').getTime();
+  if (isNaN(t)) return null;
+  const hoy = new Date(caracasDate() + 'T12:00:00').getTime();
+  return Math.max(0, Math.floor((hoy - t) / 86400000));
+}
 const TIPOS = {materia_prima:'Materia prima', envase:'Envase', producto_terminado:'Producto terminado', reventa:'Reventa'};
 const MOV = {compra:'Compra', venta:'Venta', produccion_entrada:'Producción (entra)', produccion_consumo:'Producción (consumo)', ajuste:'Ajuste', merma:'Merma', devolucion:'Devolución'};
 
