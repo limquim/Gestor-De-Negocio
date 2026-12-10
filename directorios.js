@@ -32,9 +32,9 @@ const DIRS = {
       const pct = Number(r.adjust_percent || 0);
       return `${pct > 0 ? '+' : ''}${qty(pct)}% sobre precio normal${n ? ` · ${n} ${n === 1 ? 'precio fijo' : 'precios fijos'}` : ''}`;
     }},
-  plantillas: {label: 'Plantillas de mensajes', desc: 'Textos rápidos para campañas y cobros por WhatsApp', table: 'message_templates', order: 'name', fields: [
-    {k: 'name', l: 'Nombre', req: 1}, {k: 'body', l: 'Mensaje (usa {nombre} {producto} {negocio} {dias} {saldo})', type: 'textarea', req: 1}],
-    title: r => r.name, sub: r => (r.body || '').slice(0, 65)},
+  plantillas: {label: 'Plantillas de mensajes', desc: 'Mensajes editables compartidos entre Marketing y Cuentas por cobrar', table: 'message_templates', order: 'id', fields: [
+    {k: 'name', l: 'Nombre', req: 1}, {k: 'body', l: 'Mensaje', type: 'textarea', req: 1}],
+    title: r => r.name, sub: r => (r.body || '').replace(/\s+/g, ' ').slice(0, 75)},
   metodos: {label: 'Métodos de pago', desc: 'Efectivo, Pago móvil, Zelle, Binance, Cashea, etc.', table: 'payment_methods', order: 'name', fields: [
     {k: 'name', l: 'Nombre (ej: Pago móvil, Binance, Cheque)', req: 1}],
     title: r => r.name, sub: () => 'Se asigna a cada cuenta en Finanzas > Cuentas'},
@@ -52,7 +52,7 @@ const DIRS = {
     title: r => `${r.code} - ${r.name}${r.symbol ? ' (' + r.symbol + ')' : ''}`, sub: r => r.is_base ? 'Predeterminada · Tasa superior activa' : (String(r.code || '').toUpperCase() === 'VES' ? 'Moneda secundaria (Bs)' : 'Disponible')}
 };
 const DIR_LABELS = Object.fromEntries(Object.entries(DIRS).map(([k, c]) => [k, c.label]));
-const DIR_STATE = {hubQ: '', q: '', pType: 'all'};
+const DIR_STATE = {hubQ: '', q: '', pType: 'all', tCat: 'all'};
 
 const DIR_GROUPS = [
   {title: 'Contactos y Equipo', keys: ['terceros', 'empleados']},
@@ -152,6 +152,7 @@ async function viewDir(key) {
   const isParties = key === 'terceros';
   const isLists = key === 'listas';
   const isCurrs = key === 'monedas';
+  const isTpls = key === 'plantillas';
 
   let debtMap = {};
   if (isParties) {
@@ -178,6 +179,11 @@ async function viewDir(key) {
         <button type="button" data-pt="prov" class="${DIR_STATE.pType === 'prov' ? 'on' : ''}">Proveedores (${rows.filter(r => r.is_supplier).length})</button>
         <button type="button" data-pt="debt" class="${DIR_STATE.pType === 'debt' ? 'on' : ''}">Con saldo</button>
       </div>` : ''}
+      ${isTpls ? `<div class="chips" id="dTF">
+        <button type="button" data-tc="all" class="${DIR_STATE.tCat === 'all' ? 'on' : ''}">Todas (${rows.length})</button>
+        <button type="button" data-tc="cobro" class="${DIR_STATE.tCat === 'cobro' ? 'on' : ''}">Cobros (${rows.filter(r => tplCategoryOf(r) === 'cobro' || tplCategoryOf(r) === 'ambos').length})</button>
+        <button type="button" data-tc="marketing" class="${DIR_STATE.tCat === 'marketing' ? 'on' : ''}">Marketing (${rows.filter(r => tplCategoryOf(r) === 'marketing' || tplCategoryOf(r) === 'ambos').length})</button>
+      </div>` : ''}
       <small class="mut" id="dCount"></small>
     </div>
     <div class="list" id="dList"></div>
@@ -190,6 +196,11 @@ async function viewDir(key) {
         if (DIR_STATE.pType === 'cli' && !r.is_customer) return false;
         if (DIR_STATE.pType === 'prov' && !r.is_supplier) return false;
         if (DIR_STATE.pType === 'debt' && !debtMap[r.id]?.cxc && !debtMap[r.id]?.cxp) return false;
+      }
+      if (isTpls && DIR_STATE.tCat !== 'all') {
+        const tc = tplCategoryOf(r);
+        if (DIR_STATE.tCat === 'cobro' && tc !== 'cobro' && tc !== 'ambos') return false;
+        if (DIR_STATE.tCat === 'marketing' && tc !== 'marketing' && tc !== 'ambos') return false;
       }
       if (!t) return true;
       return (String(c.title(r) || '') + ' ' + String(c.sub(r) || '') + ' ' + String(r.rif || '') + ' ' + String(r.phone || '') + ' ' + String(r.email || '')).toLowerCase().includes(t);
@@ -234,6 +245,21 @@ async function viewDir(key) {
           </div>
         </div>`;
       }
+      if (isTpls) {
+        const tc = tplCategoryOf(r);
+        const catLbl = tc === 'cobro' ? 'Cobros' : tc === 'ambos' ? 'Ambos' : 'Marketing';
+        const catCls = tc === 'cobro' ? 'low' : tc === 'ambos' ? 'ok' : 'prep';
+        return `<button class="item" data-id="${r.id}">
+          <span style="flex:1;min-width:0">
+            <span class="row0" style="gap:.35rem;flex-wrap:wrap;margin-bottom:.1rem">
+              <b>${esc(r.name)}</b>
+              <span class="badge ${catCls}" style="font-size:.66rem;padding:.08rem .42rem">${catLbl}</span>
+            </span>
+            <small>${esc(c.sub(r))}</small>
+          </span>
+          <span class="mut">&rsaquo;</span>
+        </button>`;
+      }
       const dm = isParties ? debtMap[r.id] : null;
       const right = dm && (dm.cxc || dm.cxp)
         ? `<span class="n" style="flex:none">
@@ -255,7 +281,15 @@ async function viewDir(key) {
       draw();
     };
   }
-  if (!c.noAdd) $('#dAdd').onclick = () => run(() => isLists ? priceListForm(null) : dirForm(c, null));
+  if (isTpls && $('#dTF')) {
+    $('#dTF').onclick = (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      DIR_STATE.tCat = b.dataset.tc;
+      document.querySelectorAll('#dTF button').forEach(x => x.classList.toggle('on', x === b));
+      draw();
+    };
+  }
+  if (!c.noAdd) $('#dAdd').onclick = () => run(() => isLists ? priceListForm(null) : isTpls ? openTemplateForm(null) : dirForm(c, null));
   $('#dList').onclick = (e) => {
     if (isCurrs) {
       const cb = e.target.closest('[data-curbase]');
@@ -289,6 +323,7 @@ async function viewDir(key) {
     const row = rows.find(r => String(r.id) === b.dataset.id);
     if (!row) return;
     if (isParties) run(() => partySheet(row, c));
+    else if (isTpls) run(() => openTemplateForm(row));
     else run(() => dirForm(c, row));
   };
 }
@@ -1229,4 +1264,278 @@ function mountPartyPicker({
     },
     refresh: paint
   };
+}
+
+// ---------- Motor unificado de Plantillas de Mensajes (compartido entre Marketing, Cuentas por cobrar y Directorios) ----------
+const DEFAULT_DEBT_TEMPLATES = {
+  cobro_cordial: {
+    name: 'Cordial',
+    category: 'cobro',
+    body: '¡Hola {nombre}! Te saludamos de *{negocio}* 😊\nTe escribimos con un recordatorio cordial de tu saldo pendiente por *{saldo_completo}*.\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!'
+  },
+  cobro_estado: {
+    name: 'Estado de cuenta',
+    category: 'cobro',
+    body: '*ESTADO DE CUENTA — {negocio_mayus}*\nFecha: {fecha}\nCliente: {cliente}\n\nHola {nombre}, te compartimos el detalle actualizado de tu saldo pendiente:\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!'
+  },
+  cobro_vencida: {
+    name: 'Saldo vencido',
+    category: 'cobro',
+    body: 'Hola {nombre}, te saludamos de *{negocio}*.\nNotamos que tienes un saldo vencido pendiente de pago por *{saldo_completo}*{nota_vencido}.\n\n{detalle_ventas}\n\n{datos_pago}\n\nAgradecemos nos envíes tu comprobante apenas realices el pago o nos indiques cuándo puedes ponerte al día. ¡Muchas gracias!'
+  }
+};
+
+const MSG_TEMPLATE_VARS = [
+  {tok: '{nombre}', lbl: 'Nombre', grp: 'all'},
+  {tok: '{cliente}', lbl: 'Nombre completo', grp: 'all'},
+  {tok: '{negocio}', lbl: 'Negocio', grp: 'all'},
+  {tok: '{fecha}', lbl: 'Fecha hoy', grp: 'all'},
+  {tok: '{saldo}', lbl: 'Saldo ($)', grp: 'cobro'},
+  {tok: '{saldo_bs}', lbl: 'Saldo (Bs)', grp: 'cobro'},
+  {tok: '{saldo_completo}', lbl: 'Saldo ($ + Bs)', grp: 'cobro'},
+  {tok: '{vencido}', lbl: 'Vencido', grp: 'cobro'},
+  {tok: '{detalle_ventas}', lbl: 'Detalle ventas', grp: 'cobro'},
+  {tok: '{datos_pago}', lbl: 'Datos de pago', grp: 'all'},
+  {tok: '{producto}', lbl: 'Prod. favorito', grp: 'marketing'},
+  {tok: '{dias}', lbl: 'Días sin venir', grp: 'marketing'},
+  {tok: '{tasa}', lbl: 'Tasa hoy', grp: 'all'}
+];
+
+function tplCategoryOf(t) {
+  if (!t) return 'marketing';
+  if (['cobro', 'marketing', 'ambos'].includes(t.category)) return t.category;
+  if (t.system_key && String(t.system_key).startsWith('cobro_')) return 'cobro';
+  const txt = `${t.name || ''} ${t.body || ''}`.toLowerCase();
+  return /(cobro|saldo|deuda|vencid|estado de cuenta|pendiente|abono)/.test(txt) ? 'cobro' : 'marketing';
+}
+
+function sortMessageTemplates(list, prefer = 'cobro') {
+  const sysOrder = {cobro_cordial: 1, cobro_estado: 2, cobro_vencida: 3};
+  const rankCat = (t) => {
+    const c = tplCategoryOf(t);
+    if (prefer === 'cobro') return c === 'cobro' ? 0 : c === 'ambos' ? 1 : 2;
+    if (prefer === 'marketing') return c === 'marketing' ? 0 : c === 'ambos' ? 1 : 2;
+    return 0;
+  };
+  return [...(list || [])].sort((a, b) =>
+    rankCat(a) - rankCat(b) ||
+    (sysOrder[a.system_key] || 99) - (sysOrder[b.system_key] || 99) ||
+    Number(a.id || 0) - Number(b.id || 0)
+  );
+}
+
+function formatPendingSalesList(sales, totalUsd, showBs, totBs) {
+  if (!Array.isArray(sales) || !sales.length) return '';
+  const hoy = caracasDate();
+  const lines = ['*Detalle de ventas pendientes:*'];
+  sales.slice(0, 12).forEach(s => {
+    const rem = Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0));
+    const isOver = s.due_date && s.due_date < hoy;
+    const dueStr = s.due_date ? (isOver ? ` · Vencida (${dmy(s.due_date)})` : ` · Vence ${dmy(s.due_date)}`) : '';
+    lines.push(`• Venta #${s.id} (${dmy(s.sale_date)}): *${fmtCur(rem)}*${dueStr}`);
+  });
+  if (sales.length > 12) lines.push(`• ...y ${sales.length - 12} venta(s) más.`);
+  lines.push(`*Total pendiente: ${fmtCur(totalUsd)}*${showBs ? ` (${totBs})` : ''}`);
+  return lines.join('\n');
+}
+
+function renderMessageTemplate(templateBody, ctx = {}) {
+  const hoy = caracasDate();
+  const fullName = String(ctx.customer || 'Cliente general').trim() || 'Cliente general';
+  const firstName = fullName.split(/\s+/)[0] || 'cliente';
+  const bizName = String(ctx.bizName || S.bizName || 'Mi negocio').trim();
+  const totalUsd = Number(ctx.totalUsd || 0);
+  const overdueUsd = Number(ctx.overdueUsd || 0);
+  const rate = Number(S.rate || 0);
+  const showBs = (ctx.includeBs !== false) && S.bimoneda !== false && rate > 0;
+  const totBsNum = showBs ? fmt(totalUsd * rate) : '';
+  const totBsFmt = showBs ? fmtSec(totalUsd * rate) : '';
+  const tasaTxt = showBs ? `${fmt(rate, 2)} ${secSym()}/${curLabel()}` : '';
+  const saldoCompleto = `${fmtCur(totalUsd)}${showBs ? ` (${totBsFmt} a la tasa de hoy: ${tasaTxt})` : ''}`;
+  const notaVencido = (overdueUsd > 0.01 && overdueUsd < totalUsd - 0.01)
+    ? ` (de los cuales ${fmtCur(overdueUsd)} ya están vencidos)`
+    : '';
+  const detalleVentas = (ctx.includeSales !== false)
+    ? formatPendingSalesList(ctx.sales || [], totalUsd, showBs, totBsFmt)
+    : '';
+  const datosPago = (ctx.includePay !== false && ctx.payTxt && String(ctx.payTxt).trim())
+    ? String(ctx.payTxt).trim()
+    : '';
+
+  let out = String(templateBody || '');
+  const hasDetalleTok = /\{detalle_ventas\}/i.test(out);
+  const hasPayTok = /\{datos_pago\}/i.test(out);
+
+  // Compatibilidad con plantillas viejas que escriben "{saldo} USD ({saldo_bs} Bs)"
+  if (!showBs) {
+    out = out.replace(/\s*\(\s*\{saldo_bs\}\s*(?:Bs|VES)?\s*\)/gi, '');
+  } else {
+    out = out.replace(/\{saldo_bs\}(\s*(?:Bs|VES)\b)/gi, `${totBsNum}$1`);
+  }
+  out = out.replace(/\{saldo\}(\s*(?:USD|EUR|US\$|\$)\b)/gi, `${fmt(totalUsd)}$1`);
+
+  const map = {
+    '{nombre}': firstName,
+    '{cliente}': fullName,
+    '{negocio}': bizName,
+    '{negocio_mayus}': bizName.toUpperCase(),
+    '{fecha}': dmy(hoy),
+    '{saldo}': fmtCur(totalUsd),
+    '{saldo_bs}': showBs ? totBsFmt : '',
+    '{saldo_completo}': saldoCompleto,
+    '{vencido}': fmtCur(overdueUsd > 0.01 ? overdueUsd : totalUsd),
+    '{nota_vencido}': notaVencido,
+    '{detalle_ventas}': detalleVentas,
+    '{datos_pago}': datosPago,
+    '{producto}': String(ctx.product || 'nuestros productos'),
+    '{dias}': ctx.days != null ? String(ctx.days) : 'unos',
+    '{tasa}': tasaTxt
+  };
+
+  Object.entries(map).forEach(([k, v]) => {
+    out = out.replace(new RegExp(k.replace(/[{}]/g, '\\$&'), 'gi'), v);
+  });
+
+  // Si la plantilla personalizada no incluye los bloques {detalle_ventas} o {datos_pago} y el usuario marcó las casillas, los añade al final
+  if (ctx.autoAppendExtras) {
+    const extras = [];
+    if (!hasDetalleTok && detalleVentas) extras.push(detalleVentas);
+    if (!hasPayTok && datosPago) extras.push(datosPago);
+    if (extras.length) out = `${out.trim()}\n\n${extras.join('\n\n')}`;
+  }
+
+  return out.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function openTemplateForm(tpl = null, opts = {}) {
+  const isEdit = !!(tpl && tpl.id != null);
+  const initCat = tpl ? tplCategoryOf(tpl) : (opts.defaultCategory || 'cobro');
+  const sysDef = tpl?.system_key ? DEFAULT_DEBT_TEMPLATES[tpl.system_key] : null;
+  const initName = tpl?.name || opts.defaultName || '';
+  const initBody = tpl?.body || opts.defaultBody || '';
+  const [set, payTxt] = await Promise.all([
+    q(db.from('settings').select('business_name').eq('id', 1).single()).catch(() => ({})),
+    typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve('')
+  ]);
+
+  openSheet(isEdit ? 'Editar plantilla de mensaje' : 'Nueva plantilla de mensaje', `
+    <form id="tplForm" class="stack">
+      <label>Nombre de la plantilla
+        <input name="name" value="${esc(initName)}" placeholder="Ej: Cobro amable, Promo fin de semana..." required>
+      </label>
+      <label>Dónde se usa esta plantilla
+        <select name="category">
+          <option value="cobro" ${initCat === 'cobro' ? 'selected' : ''}>Cobros y Cuentas por cobrar</option>
+          <option value="marketing" ${initCat === 'marketing' ? 'selected' : ''}>Marketing y campañas WhatsApp</option>
+          <option value="ambos" ${initCat === 'ambos' ? 'selected' : ''}>Ambos (Marketing y Cuentas por cobrar)</option>
+        </select>
+      </label>
+      <div class="stack" style="gap:.35rem">
+        <small class="mut"><b>Insertar dato automático</b> (toca para agregar donde está el cursor):</small>
+        <div class="chips" id="tplVars">
+          ${MSG_TEMPLATE_VARS.map(v => `<button type="button" data-vtok="${v.tok}" data-nodelay="1" style="font-size:.76rem;padding:.22rem .55rem;min-height:30px">+ ${esc(v.lbl)}</button>`).join('')}
+        </div>
+      </div>
+      <label>Texto del mensaje
+        <textarea name="body" id="tplBodyInp" rows="7" required placeholder="Escribe tu mensaje usando *negritas* y variables como {nombre}, {saldo_completo}, {datos_pago}...">${esc(initBody)}</textarea>
+      </label>
+      <details class="pf-adv">
+        <summary>Vista previa con datos de ejemplo</summary>
+        <pre id="tplPrevBox" class="ticket" style="max-width:none;margin:.5rem 0 0;white-space:pre-wrap;font-family:inherit;font-size:.84rem;background:var(--bg);padding:.65rem .75rem;border-radius:10px"></pre>
+      </details>
+      <div class="row" style="margin:.2rem 0 0">
+        <button class="btn" type="submit">${isEdit ? 'Guardar cambios' : 'Crear plantilla'}</button>
+        ${sysDef ? '<button type="button" class="btn ghost" id="tplResetDef" data-nodelay="1">Restaurar original</button>' : ''}
+        ${isEdit && !sysDef ? '<button type="button" class="btn ghost" id="tplDel" style="color:var(--bad)">Desactivar</button>' : ''}
+      </div>
+      ${opts.onCancel ? '<button type="button" class="lnk" id="tplBack" style="padding:0;font-size:.85rem">&lsaquo; Volver sin guardar</button>' : ''}
+    </form>`);
+
+  const f = $('#tplForm'), el = f.elements, ta = $('#tplBodyInp');
+  const paintPrev = () => {
+    const pv = $('#tplPrevBox');
+    if (!pv) return;
+    const hoy = caracasDate();
+    pv.textContent = renderMessageTemplate(ta.value, {
+      customer: 'María González',
+      bizName: set?.business_name || S.bizName || 'Mi negocio',
+      totalUsd: 45,
+      overdueUsd: 20,
+      sales: [{id: 108, sale_date: hoy, total_usd: 45, paid_usd: 0, due_date: hoy}],
+      payTxt: payTxt || '*Datos de pago:*\nPago Móvil: Banco Venezuela (0102) · 0414-0000000',
+      product: 'Producto estrella',
+      days: 18,
+      includeSales: true,
+      includePay: true,
+      includeBs: true,
+      autoAppendExtras: false
+    });
+  };
+  paintPrev();
+  ta.oninput = paintPrev;
+
+  $('#tplVars').onclick = (e) => {
+    const b = e.target.closest('[data-vtok]'); if (!b) return;
+    const tok = b.dataset.vtok;
+    const stPos = ta.selectionStart ?? ta.value.length;
+    const enPos = ta.selectionEnd ?? ta.value.length;
+    ta.value = ta.value.slice(0, stPos) + tok + ta.value.slice(enPos);
+    ta.focus();
+    ta.setSelectionRange(stPos + tok.length, stPos + tok.length);
+    paintPrev();
+  };
+
+  if ($('#tplResetDef') && sysDef) {
+    $('#tplResetDef').onclick = () => {
+      if (!confirm('¿Restaurar el texto original predeterminado de esta plantilla?')) return;
+      el.name.value = sysDef.name;
+      el.category.value = sysDef.category;
+      ta.value = sysDef.body;
+      paintPrev();
+      toast('Texto original cargado · pulsa Guardar cambios para aplicarlo');
+    };
+  }
+
+  if ($('#tplBack') && typeof opts.onCancel === 'function') {
+    $('#tplBack').onclick = () => run(() => opts.onCancel());
+  }
+
+  f.onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const payload = {
+        name: el.name.value.trim(),
+        category: el.category.value || 'cobro',
+        body: ta.value.trim()
+      };
+      if (!payload.name || !payload.body) throw new Error('Completa el nombre y el texto del mensaje');
+      let saved = null;
+      if (isEdit) {
+        saved = await q(db.from('message_templates').update(payload).eq('id', tpl.id).select('*').single());
+      } else {
+        saved = await q(db.from('message_templates').insert({...payload, active: true}).select('*').single());
+      }
+      toast(isEdit ? 'Plantilla actualizada' : 'Plantilla creada');
+      if (typeof opts.onSaved === 'function') {
+        await opts.onSaved(saved);
+      } else {
+        closeSheet();
+        render();
+      }
+    });
+  };
+
+  if ($('#tplDel') && isEdit && !sysDef) {
+    $('#tplDel').onclick = () => run(async () => {
+      if (!confirm('¿Desactivar esta plantilla de mensaje?')) return;
+      await q(db.from('message_templates').update({active: false}).eq('id', tpl.id));
+      toast('Plantilla desactivada');
+      if (typeof opts.onDeleted === 'function') {
+        await opts.onDeleted(tpl.id);
+      } else {
+        closeSheet();
+        render();
+      }
+    });
+  }
 }

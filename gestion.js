@@ -855,56 +855,30 @@ function dcMarkSent(key) {
 }
 const dcCustKey = (c) => (c?.customer_id != null ? String(c.customer_id) : ('gen:' + String(c?.customer || 'general').toLowerCase()));
 
-function buildDebtReminderText({customer, sales, totalUsd, overdueUsd, bizName, payTxt, tone = 'cordial', includeSales = true, includePay = true, includeBs = true}) {
-  const hoy = caracasDate();
-  const firstName = String(customer || 'cliente').trim().split(/\s+/)[0] || 'cliente';
-  const showBs = includeBs && S.bimoneda !== false && Number(S.rate || 0) > 0;
-  const totBs = showBs ? fmtSec(totalUsd * S.rate) : '';
-  const balLine = `${fmtCur(totalUsd)}${showBs ? ` (${totBs} a la tasa de hoy: ${fmt(S.rate, 2)} ${secSym()}/${curLabel()})` : ''}`;
-  const lines = [];
-
-  if (tone === 'estado') {
-    lines.push(`*ESTADO DE CUENTA — ${String(bizName || 'MI NEGOCIO').toUpperCase()}*`);
-    lines.push(`Fecha: ${dmy(hoy)}`);
-    lines.push(`Cliente: ${customer || 'Cliente general'}`);
-    lines.push('');
-    lines.push(`Hola ${firstName}, te compartimos el detalle actualizado de tu saldo pendiente:`);
-  } else if (tone === 'vencida') {
-    lines.push(`Hola ${firstName}, te saludamos de *${bizName || 'nuestro negocio'}*.`);
-    lines.push(`Notamos que tienes un saldo vencido pendiente de pago por *${balLine}*${overdueUsd > 0.01 && overdueUsd < totalUsd - 0.01 ? ` (de los cuales ${fmtCur(overdueUsd)} ya están vencidos)` : ''}.`);
-  } else {
-    lines.push(`¡Hola ${firstName}! Te saludamos de *${bizName || 'nuestro negocio'}* 😊`);
-    lines.push(`Te escribimos con un recordatorio cordial de tu saldo pendiente por *${balLine}*.`);
-  }
-
-  if (includeSales && Array.isArray(sales) && sales.length) {
-    lines.push('');
-    lines.push('*Detalle de ventas pendientes:*');
-    sales.slice(0, 12).forEach(s => {
-      const rem = Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0));
-      const isOver = s.due_date && s.due_date < hoy;
-      const dueStr = s.due_date ? (isOver ? ` · Vencida (${dmy(s.due_date)})` : ` · Vence ${dmy(s.due_date)}`) : '';
-      lines.push(`• Venta #${s.id} (${dmy(s.sale_date)}): *${fmtCur(rem)}*${dueStr}`);
+function buildDebtReminderText({customer, sales, totalUsd, overdueUsd, bizName, payTxt, tone = 'cordial', templateBody = null, includeSales = true, includePay = true, includeBs = true}) {
+  const keyMap = {cordial: 'cobro_cordial', estado: 'cobro_estado', vencida: 'cobro_vencida'};
+  const fallbackDef = (typeof DEFAULT_DEBT_TEMPLATES !== 'undefined' && DEFAULT_DEBT_TEMPLATES[keyMap[tone] || 'cobro_cordial'])
+    ? DEFAULT_DEBT_TEMPLATES[keyMap[tone] || 'cobro_cordial'].body
+    : 'Hola {nombre}, te saludamos de *{negocio}*. Te recordamos tu saldo pendiente por *{saldo_completo}*.\n\n{detalle_ventas}\n\n{datos_pago}';
+  const body = (templateBody && String(templateBody).trim()) ? templateBody : fallbackDef;
+  if (typeof renderMessageTemplate === 'function') {
+    return renderMessageTemplate(body, {
+      customer,
+      sales,
+      totalUsd,
+      overdueUsd,
+      bizName,
+      payTxt,
+      includeSales,
+      includePay,
+      includeBs,
+      autoAppendExtras: true
     });
-    if (sales.length > 12) lines.push(`• ...y ${sales.length - 12} venta(s) más.`);
-    lines.push(`*Total pendiente: ${fmtCur(totalUsd)}*${showBs ? ` (${totBs})` : ''}`);
   }
-
-  if (includePay && payTxt && payTxt.trim()) {
-    lines.push('');
-    lines.push(payTxt.trim());
-  }
-
-  lines.push('');
-  if (tone === 'vencida') {
-    lines.push('Agradecemos nos envíes tu comprobante apenas realices el pago o nos indiques cuándo puedes ponerte al día. ¡Muchas gracias!');
-  } else {
-    lines.push('Cuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!');
-  }
-  return lines.join('\n');
+  return body;
 }
 
-async function openDebtReminderSheet(c, singleSale = null) {
+async function openDebtReminderSheet(c, singleSale = null, opts = {}) {
   let sales = [];
   if (singleSale) {
     sales = [singleSale];
@@ -913,18 +887,36 @@ async function openDebtReminderSheet(c, singleSale = null) {
     qb = c.customer_id === null || c.customer_id === undefined ? qb.is('customer_id', null) : qb.eq('customer_id', c.customer_id);
     sales = await q(qb);
   }
-  const [set, payTxt] = await Promise.all([
+  const [set, payTxt, allTplsRaw] = await Promise.all([
     q(db.from('settings').select('business_name').eq('id', 1).single()).catch(() => ({})),
-    typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve('')
+    typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve(''),
+    db.from('message_templates').select('*').eq('active', true).order('id').then(r => r.error ? [] : (r.data || []))
   ]);
+
+  const sortedAll = typeof sortMessageTemplates === 'function' ? sortMessageTemplates(allTplsRaw, 'cobro') : allTplsRaw;
+  const cobroTpls = sortedAll.filter(t => {
+    const cat = typeof tplCategoryOf === 'function' ? tplCategoryOf(t) : 'cobro';
+    return cat === 'cobro' || cat === 'ambos';
+  });
+  const activeList = cobroTpls.length ? cobroTpls : sortedAll;
 
   const hoy = caracasDate();
   const totalUsd = sales.reduce((a, s) => a + Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), 0);
   const overdueUsd = sales.filter(s => s.due_date && s.due_date < hoy).reduce((a, s) => a + Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), 0);
   const bizName = set?.business_name || 'Mi negocio';
   const bi = S.bimoneda !== false && Number(S.rate || 0) > 0;
-  let tone = overdueUsd > 0.01 ? 'vencida' : 'cordial';
   let curPhone = c.phone || '';
+
+  // Elegir plantilla inicial (respetando opts.selectedTplId si vuelve de editar, o vencida/cordial por defecto)
+  let selectedTpl = null;
+  if (opts.selectedTplId != null) {
+    selectedTpl = activeList.find(t => String(t.id) === String(opts.selectedTplId)) || null;
+  }
+  if (!selectedTpl) {
+    const defSysKey = overdueUsd > 0.01 ? 'cobro_vencida' : 'cobro_cordial';
+    selectedTpl = activeList.find(t => t.system_key === defSysKey) || activeList[0] || null;
+  }
+  let fallbackTone = overdueUsd > 0.01 ? 'vencida' : 'cordial';
 
   openSheet(`Cobrar por WhatsApp · ${esc(c.customer || 'Cliente')}`, `
     <div class="stack">
@@ -945,12 +937,20 @@ async function openDebtReminderSheet(c, singleSale = null) {
       </div>` : ''}
 
       <div class="stack" style="gap:.35rem">
-        <small class="mut"><b>Tono del mensaje:</b></small>
-        <div class="chips" id="drTone">
-          <button type="button" data-t="cordial" class="${tone === 'cordial' ? 'on' : ''}">Cordial</button>
-          <button type="button" data-t="estado" class="${tone === 'estado' ? 'on' : ''}">Estado de cuenta</button>
-          <button type="button" data-t="vencida" class="${tone === 'vencida' ? 'on' : ''}">Saldo vencido</button>
+        <div class="title-row" style="gap:.4rem">
+          <small class="mut"><b>Plantilla del mensaje:</b></small>
+          <span class="row0" style="gap:.55rem">
+            ${selectedTpl ? '<button type="button" class="lnk" id="drEditTpl" data-nodelay="1" style="font-size:.8rem;padding:0">Editar plantilla</button>' : ''}
+            <button type="button" class="lnk" id="drNewTpl" data-nodelay="1" style="font-size:.8rem;padding:0">+ Nueva</button>
+          </span>
         </div>
+        ${activeList.length ? `<div class="chips" id="drTone">
+          ${activeList.map(t => `<button type="button" data-tplid="${t.id}" class="${selectedTpl && String(selectedTpl.id) === String(t.id) ? 'on' : ''}">${esc(t.name)}</button>`).join('')}
+        </div>` : `<div class="chips" id="drTone">
+          <button type="button" data-t="cordial" class="${fallbackTone === 'cordial' ? 'on' : ''}">Cordial</button>
+          <button type="button" data-t="estado" class="${fallbackTone === 'estado' ? 'on' : ''}">Estado de cuenta</button>
+          <button type="button" data-t="vencida" class="${fallbackTone === 'vencida' ? 'on' : ''}">Saldo vencido</button>
+        </div>`}
       </div>
 
       <div class="stack" style="gap:.4rem">
@@ -971,6 +971,9 @@ async function openDebtReminderSheet(c, singleSale = null) {
         <button type="button" class="btn" id="drSendWa" data-nodelay="1">Enviar por WhatsApp</button>
         <button type="button" class="btn ghost" id="drCopy" data-nodelay="1">Copiar mensaje</button>
       </div>
+      <div style="text-align:center">
+        <button type="button" class="lnk" id="drManageTpls" style="font-size:.82rem;padding:0;color:var(--mut)">Administrar todas las plantillas en Directorios &rsaquo;</button>
+      </div>
     </div>`);
 
   const build = () => {
@@ -981,7 +984,8 @@ async function openDebtReminderSheet(c, singleSale = null) {
       overdueUsd,
       bizName,
       payTxt,
-      tone,
+      tone: fallbackTone,
+      templateBody: selectedTpl?.body || null,
       includeSales: !!$('#drIncSales')?.checked,
       includePay: !!$('#drIncPay')?.checked,
       includeBs: !!$('#drIncBs')?.checked
@@ -990,14 +994,47 @@ async function openDebtReminderSheet(c, singleSale = null) {
   build();
 
   $('#drTone').onclick = (e) => {
-    const b = e.target.closest('[data-t]'); if (!b) return;
-    tone = b.dataset.t;
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.tplid) {
+      selectedTpl = activeList.find(t => String(t.id) === b.dataset.tplid) || selectedTpl;
+    } else if (b.dataset.t) {
+      fallbackTone = b.dataset.t;
+      selectedTpl = null;
+    }
     document.querySelectorAll('#drTone button').forEach(x => x.classList.toggle('on', x === b));
     build();
   };
   ['drIncSales', 'drIncPay', 'drIncBs'].forEach(id => {
     if ($('#' + id)) $('#' + id).onchange = build;
   });
+
+  if ($('#drEditTpl') && typeof openTemplateForm === 'function') {
+    $('#drEditTpl').onclick = () => {
+      if (!selectedTpl) return;
+      run(() => openTemplateForm(selectedTpl, {
+        onSaved: (saved) => openDebtReminderSheet(c, singleSale, {selectedTplId: saved?.id ?? selectedTpl.id}),
+        onDeleted: () => openDebtReminderSheet(c, singleSale),
+        onCancel: () => openDebtReminderSheet(c, singleSale, {selectedTplId: selectedTpl.id})
+      }));
+    };
+  }
+  if ($('#drNewTpl') && typeof openTemplateForm === 'function') {
+    $('#drNewTpl').onclick = () => {
+      run(() => openTemplateForm(null, {
+        defaultCategory: 'cobro',
+        defaultBody: selectedTpl?.body || '¡Hola {nombre}! Te saludamos de *{negocio}*.\nTe recordamos tu saldo pendiente por *{saldo_completo}*.\n\n{detalle_ventas}\n\n{datos_pago}',
+        onSaved: (saved) => openDebtReminderSheet(c, singleSale, {selectedTplId: saved?.id}),
+        onCancel: () => openDebtReminderSheet(c, singleSale, {selectedTplId: selectedTpl?.id})
+      }));
+    };
+  }
+  if ($('#drManageTpls')) {
+    $('#drManageTpls').onclick = () => {
+      closeSheet();
+      SUB.dir = 'plantillas';
+      go('directorios');
+    };
+  }
 
   if ($('#drGoPay')) {
     $('#drGoPay').onclick = () => {

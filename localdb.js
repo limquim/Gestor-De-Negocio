@@ -246,6 +246,57 @@ const LDB = {
           await this.idbPut('kv', this.seqs, 'seqs');
         }
       }
+      // Migración única y no destructiva: unificar plantillas de cobro (Cordial, Estado de cuenta, Saldo vencido) y marketing
+      if ((this.mem.settings || []).length > 0 && !this.meta.msgTemplatesV421) {
+        const tpls = this.mem.message_templates || (this.mem.message_templates = []);
+        let changedTpl = false;
+        const guessCat = (t) => {
+          if (t.category && ['cobro', 'marketing', 'ambos'].includes(t.category)) return t.category;
+          const txt = `${t.name || ''} ${t.body || ''}`.toLowerCase();
+          return /(cobro|saldo|deuda|vencid|estado de cuenta|pendiente|abono)/.test(txt) ? 'cobro' : 'marketing';
+        };
+        tpls.forEach(t => {
+          if (!t.category) {
+            t.category = guessCat(t);
+            changedTpl = true;
+          }
+        });
+        const sysDefaults = [
+          {
+            _uid: 'base_msg_tpl_cobro_cordial',
+            system_key: 'cobro_cordial',
+            category: 'cobro',
+            name: 'Cordial',
+            body: '¡Hola {nombre}! Te saludamos de *{negocio}* 😊\nTe escribimos con un recordatorio cordial de tu saldo pendiente por *{saldo_completo}*.\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!'
+          },
+          {
+            _uid: 'base_msg_tpl_cobro_estado',
+            system_key: 'cobro_estado',
+            category: 'cobro',
+            name: 'Estado de cuenta',
+            body: '*ESTADO DE CUENTA — {negocio_mayus}*\nFecha: {fecha}\nCliente: {cliente}\n\nHola {nombre}, te compartimos el detalle actualizado de tu saldo pendiente:\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!'
+          },
+          {
+            _uid: 'base_msg_tpl_cobro_vencida',
+            system_key: 'cobro_vencida',
+            category: 'cobro',
+            name: 'Saldo vencido',
+            body: 'Hola {nombre}, te saludamos de *{negocio}*.\nNotamos que tienes un saldo vencido pendiente de pago por *{saldo_completo}*{nota_vencido}.\n\n{detalle_ventas}\n\n{datos_pago}\n\nAgradecemos nos envíes tu comprobante apenas realices el pago o nos indiques cuándo puedes ponerte al día. ¡Muchas gracias!'
+          }
+        ];
+        sysDefaults.forEach(def => {
+          const hit = tpls.find(t => t.system_key === def.system_key || t._uid === def._uid);
+          if (!hit) {
+            tpls.push({id: this.nextId('message_templates'), ...def, active: true});
+            changedTpl = true;
+          }
+        });
+        this.meta.msgTemplatesV421 = true;
+        if (changedTpl) {
+          await this.idbPut('tables', tpls, 'message_templates');
+          await this.idbPut('kv', this.seqs, 'seqs');
+        }
+      }
       // Cargar estado del motor Append-Only Log (epoch, cola pendiente, opIds aplicados y mapa de IDs)
       const savedSync = kv?.sync_state && typeof kv.sync_state === 'object' ? kv.sync_state : {};
       this.sync = {
@@ -865,10 +916,13 @@ const LDB = {
     ];
 
     this.mem.message_templates = [
-      {id: 1, name: 'Seguimiento / Reactivación', body: 'Hola {nombre}, ¡te saludamos desde {negocio}! Hace {dias} días de tu última visita. Tenemos novedades en {producto} para ti.', active: true},
-      {id: 2, name: 'Recordatorio de cobro', body: 'Hola {nombre}, te saludamos de {negocio}. Te recordamos tu saldo pendiente de {saldo} USD ({saldo_bs} Bs).\n\n{datos_pago}\n\n¡Muchas gracias!', active: true},
-      {id: 3, name: 'Promoción clientes VIP', body: '¡Hola {nombre}! Gracias por tu preferencia en {negocio}. Por ser cliente frecuente tienes atención especial esta semana en {producto}.', active: true}
+      {id: 1, _uid: 'base_msg_tpl_cobro_cordial', system_key: 'cobro_cordial', category: 'cobro', name: 'Cordial', body: '¡Hola {nombre}! Te saludamos de *{negocio}* 😊\nTe escribimos con un recordatorio cordial de tu saldo pendiente por *{saldo_completo}*.\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!', active: true},
+      {id: 2, _uid: 'base_msg_tpl_cobro_estado', system_key: 'cobro_estado', category: 'cobro', name: 'Estado de cuenta', body: '*ESTADO DE CUENTA — {negocio_mayus}*\nFecha: {fecha}\nCliente: {cliente}\n\nHola {nombre}, te compartimos el detalle actualizado de tu saldo pendiente:\n\n{detalle_ventas}\n\n{datos_pago}\n\nCuando realices el pago, por favor envíanos el comprobante por aquí para actualizar tu cuenta. ¡Gracias por tu preferencia!', active: true},
+      {id: 3, _uid: 'base_msg_tpl_cobro_vencida', system_key: 'cobro_vencida', category: 'cobro', name: 'Saldo vencido', body: 'Hola {nombre}, te saludamos de *{negocio}*.\nNotamos que tienes un saldo vencido pendiente de pago por *{saldo_completo}*{nota_vencido}.\n\n{detalle_ventas}\n\n{datos_pago}\n\nAgradecemos nos envíes tu comprobante apenas realices el pago o nos indiques cuándo puedes ponerte al día. ¡Muchas gracias!', active: true},
+      {id: 4, category: 'marketing', name: 'Seguimiento / Reactivación', body: 'Hola {nombre}, ¡te saludamos desde *{negocio}*! Hace {dias} días de tu última visita. Tenemos novedades en {producto} para ti.', active: true},
+      {id: 5, category: 'marketing', name: 'Promoción clientes VIP', body: '¡Hola {nombre}! Gracias por tu preferencia en *{negocio}*. Por ser cliente frecuente tienes atención especial esta semana en {producto}.', active: true}
     ];
+    this.meta.msgTemplatesV421 = true;
 
     // Paquete completo de datos de ejemplo (adaptado al perfil y módulos activos; todos marcados con is_demo: true para borrado limpio)
     if (opts.loadDemo) {
