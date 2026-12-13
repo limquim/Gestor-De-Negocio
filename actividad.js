@@ -227,6 +227,237 @@ async function paymentSheet(payId, opts = {}) {
   });
 }
 
+
+// ---------- Ficha consolidada de un cobro/pago múltiple (varias notas/compras en un solo ingreso/egreso) ----------
+async function paymentBatchSheet(payIds) {
+  const cleanIds = [...new Set((payIds || []).map(Number).filter(Boolean))];
+  if (!cleanIds.length) { closeSheet(); render(); return; }
+
+  const [allRows, accs] = await Promise.all([
+    q(db.from('payments').select('*, accounts(name,currency)').in('id', cleanIds).order('id')),
+    loadActiveAccounts()
+  ]);
+
+  if (!allRows.length) { closeSheet(); render(); return; }
+  if (allRows.length === 1) {
+    return paymentSheet(allRows[0].id);
+  }
+
+  const isSale = allRows[0].sale_id != null;
+  const isPur = !isSale && allRows[0].purchase_id != null;
+  const docIds = [...new Set(allRows.map(p => Number(isSale ? p.sale_id : p.purchase_id)).filter(Boolean))].sort((a, b) => a - b);
+
+  let docs = [], sums = [];
+  if (isSale && docIds.length) {
+    [docs, sums] = await Promise.all([
+      q(db.from('sales').select('id,sale_date,total_usd,status,parties(name,phone)').in('id', docIds)).catch(() => []),
+      q(db.from('ventas_resumen').select('id,customer,total_usd,paid_usd,status').in('id', docIds)).catch(() => [])
+    ]);
+  } else if (isPur && docIds.length) {
+    [docs, sums] = await Promise.all([
+      q(db.from('purchases').select('id,purchase_date,total_usd,status,parties(name,phone)').in('id', docIds)).catch(() => []),
+      q(db.from('compras_resumen').select('id,supplier,total_usd,paid_usd,status').in('id', docIds)).catch(() => [])
+    ]);
+  }
+
+  const docMap = new Map(docs.map(d => [Number(d.id), d]));
+  const sumMap = new Map(sums.map(d => [Number(d.id), d]));
+  const firstDoc = docs[0] || null;
+  const firstSum = sums[0] || null;
+  const partyName = firstDoc?.parties?.name || (isSale ? firstSum?.customer : firstSum?.supplier) || (isSale ? 'Cliente general' : 'Sin proveedor');
+  const partyPhone = firstDoc?.parties?.phone || '';
+
+  const firstP = allRows[0];
+  const cur = firstP.currency || 'USD';
+  const sameCur = allRows.every(p => (p.currency || 'USD') === cur);
+  const totAmt = Math.round(allRows.reduce((a, p) => a + Number(p.amount || 0), 0) * 100) / 100;
+  const totUsd = Math.round(allRows.reduce((a, p) => a + Number(p.amount_usd || 0), 0) * 100) / 100;
+  const anyAnul = docs.some(d => d.status === 'anulada');
+  const canEdit = !anyAnul && (typeof staffCan === 'function' ? staffCan('anular_corregir') : S.role !== 'vendedor');
+  const bi = S.bimoneda !== false;
+  const isOut = isPur;
+
+  const accList = [...accs];
+  if (firstP.account_id != null && !accList.some(a => Number(a.id) === Number(firstP.account_id))) {
+    accList.push({id: firstP.account_id, name: firstP.accounts?.name || ('Cuenta #' + firstP.account_id), currency: cur, balance: 0, methods: []});
+  }
+  const initRateVal = (Number(firstP.exchange_rate) > 1.0001) ? Number(firstP.exchange_rate) : (bi ? Number(S.rate || firstP.exchange_rate || 1) : 1);
+  const titleTxt = isSale ? `Cobro múltiple (${allRows.length} ventas)` : `Pago múltiple (${allRows.length} compras)`;
+  const docListStr = docIds.map(id => '#' + id).join(', ');
+  const totDisplay = sameCur ? money(totAmt, cur) : fmtCur(totUsd);
+
+  openSheet(titleTxt, `
+    <div class="stack">
+      <div class="pf-sec stack" style="gap:.28rem">
+        <div class="title-row" style="gap:.5rem;align-items:flex-start">
+          <div style="flex:1;min-width:130px">
+            <b>${esc(partyName)}</b>
+            <small class="mut" style="display:block">${firstP.paid_at || firstP.created_at ? fdate(firstP.paid_at || firstP.created_at) : ''}</small>
+          </div>
+          <div class="n" style="flex:none">
+            <b class="${isSale ? 'in' : 'outq'}" style="font-size:1.05rem">${isSale ? '+' : '-'}${totDisplay}</b>
+            ${sameCur && cur === 'VES' ? `<small class="mut" style="display:block">${fmtCur(totUsd)}</small>` : ''}
+          </div>
+        </div>
+        <div class="rl"><span>Cuenta</span><b>${esc(firstP.accounts?.name || 'Cuenta')}</b></div>
+        <div class="rl"><span>Método</span><b>${esc(METHODS[firstP.method] || firstP.method || 'Pago')}</b></div>
+        ${sameCur && cur === 'VES' && Number(firstP.exchange_rate) > 0 ? `<div class="rl"><span>Tasa aplicada</span><b>${fmt(firstP.exchange_rate, 2)} ${esc(secSym())}/${esc(curLabel())}</b></div>` : ''}
+        ${firstP.reference ? `<div class="rl"><span>Referencia</span><b>${esc(firstP.reference)}</b></div>` : ''}
+      </div>
+
+      <div class="stack" id="pbList" style="gap:.35rem">
+        <small class="mut" style="font-weight:700">${isSale ? 'Ventas cubiertas' : 'Compras cubiertas'} (${allRows.length}) · toca para editar o ver detalle</small>
+        ${allRows.map(p => {
+          const did = Number(isSale ? p.sale_id : p.purchase_id);
+          const d = docMap.get(did);
+          const ds = sumMap.get(did);
+          const dDate = d ? dmy(isSale ? d.sale_date : d.purchase_date) : '';
+          const remNow = ds ? Math.max(0, Math.round((Number(ds.total_usd || 0) - Number(ds.paid_usd || 0)) * 100) / 100) : null;
+          const stTxt = remNow != null ? (remNow <= 0.01 ? 'Pagada' : `Resta ${fmtCur(remNow)}`) : '';
+          return `<button type="button" class="pay-row-btn" data-pbpid="${p.id}" data-nodelay="1">
+            <span style="min-width:0;text-align:left">
+              <b>${isSale ? 'Venta' : 'Compra'} #${did}</b>
+              <small class="mut" style="display:block">${[dDate, stTxt].filter(Boolean).join(' · ')}</small>
+            </span>
+            <span class="n" style="flex:none">
+              <b>${money(p.amount, p.currency)}</b>
+              ${p.currency === 'VES' ? `<small class="mut" style="display:block">${fmtCur(p.amount_usd)}</small>` : ''}
+              <small class="mut" style="display:block">${canEdit ? 'Editar ›' : 'Ver ›'}</small>
+            </span>
+          </button>`;
+        }).join('')}
+      </div>
+
+      ${canEdit ? `
+        <details class="pf-adv">
+          <summary>Corregir cuenta, método o referencia de todo el ${isSale ? 'cobro' : 'pago'}</summary>
+          <form id="pbEditForm" class="stack" style="margin-top:.55rem">
+            <label>Cuenta<select name="acc">${acctOpts(accList, firstP.account_id)}</select></label>
+            <div id="pbRateW" class="${bi ? '' : 'hidden'}">
+              <label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})
+                <input name="rate" type="number" step="any" min="0.0001" value="${initRateVal}">
+              </label>
+            </div>
+            <label>Método de pago<select name="method"></select></label>
+            <label>Referencia (opcional)<input name="ref" value="${esc(firstP.reference || '')}" placeholder="Ej: últimos 4 dígitos"></label>
+            <small class="mut" id="pbEditHint" style="display:block"></small>
+            <button type="submit" class="btn">Aplicar a las ${allRows.length} ${isSale ? 'ventas' : 'compras'}</button>
+          </form>
+        </details>` : ''}
+
+      <div class="row" style="margin:.1rem 0 0">
+        ${isSale && typeof showPaymentReceipt === 'function' ? '<button type="button" class="btn" id="pbRec" data-nodelay="1">Ver comprobante</button>' : ''}
+        ${canEdit ? `<button type="button" class="btn ghost" id="pbDelAll" style="color:var(--bad)">${isSale ? 'Eliminar cobro completo' : 'Eliminar pago completo'}</button>` : ''}
+      </div>
+    </div>`);
+
+  $('#pbList').onclick = (e) => {
+    const b = e.target.closest('[data-pbpid]');
+    if (b) run(() => paymentSheet(+b.dataset.pbpid, {backTo: () => paymentBatchSheet(cleanIds)}));
+  };
+
+  if ($('#pbRec') && isSale && typeof showPaymentReceipt === 'function') {
+    $('#pbRec').onclick = () => run(() => {
+      const remAll = sums.reduce((a, s) => a + Math.max(0, Number(s.total_usd || 0) - Number(s.paid_usd || 0)), 0);
+      const prevBal = Math.round((remAll + totUsd) * 100) / 100;
+      return showPaymentReceipt({
+        customer: partyName,
+        phone: partyPhone,
+        date: String(firstP.paid_at || firstP.created_at || caracasDate()).slice(0, 10),
+        created_at: firstP.paid_at || firstP.created_at || new Date().toISOString(),
+        concept: `Abono a ${docIds.length} ventas (${docListStr})`,
+        prevBalanceUsd: prevBal,
+        paidUsd: totUsd,
+        paidOrig: sameCur ? totAmt : totUsd,
+        paidCur: sameCur ? cur : 'USD',
+        methodLabel: METHODS[firstP.method] || firstP.method || 'Pago',
+        accountName: firstP.accounts?.name || 'Cuenta',
+        reference: firstP.reference || null,
+        remainingUsd: Math.max(0, Math.round(remAll * 100) / 100),
+        rate: Number(firstP.exchange_rate || S.rate || 1)
+      });
+    });
+  }
+
+  if (canEdit && $('#pbEditForm')) {
+    const f = $('#pbEditForm'), el = f.elements;
+    const curAcc = () => accList.find(a => String(a.id) === el.acc.value) || accList[0];
+    const accCur = () => curAcc()?.currency || 'USD';
+    const fillMethods = (keep = null) => {
+      const mMap = accMethods(curAcc());
+      const selM = keep && mMap[keep] ? keep : Object.keys(mMap)[0];
+      el.method.innerHTML = optList(mMap, selM);
+    };
+    const syncUi = () => {
+      const needR = bi && accCur() === 'VES';
+      $('#pbRateW')?.classList.toggle('hidden', !needR);
+      if (el.rate) el.rate.disabled = !needR;
+      const r = needR ? (+el.rate.value || 0) : 1;
+      const eqTot = accCur() === 'USD' ? fmtCur(totUsd) : (r > 0 ? `${fmtSec(totUsd * r)} (${fmtCur(totUsd)})` : 'Indica una tasa válida');
+      if ($('#pbEditHint')) {
+        $('#pbEditHint').innerHTML = `Se actualizarán los ${allRows.length} registros del lote manteniendo el monto equivalente (${eqTot}).`;
+      }
+    };
+    fillMethods(firstP.method);
+    syncUi();
+    el.acc.onchange = () => { fillMethods(el.method.value); syncUi(); };
+    if (el.rate) el.rate.oninput = syncUi;
+
+    f.onsubmit = (e) => {
+      e.preventDefault();
+      run(async () => {
+        const a = curAcc();
+        const nextCur = a.currency || 'USD';
+        const rt = bi ? (+el.rate.value || initRateVal) : 1;
+        if (nextCur === 'VES' && !(rt > 0)) throw new Error('Indica una tasa de cambio válida');
+        const nextRef = el.ref.value.trim() || null;
+        for (const py of allRows) {
+          const sameAsBefore = (py.currency || 'USD') === nextCur && (nextCur === 'USD' || Math.abs(Number(py.exchange_rate || 0) - rt) < 0.0001);
+          const nextAmt = sameAsBefore
+            ? Number(py.amount || 0)
+            : (nextCur === 'USD' ? Math.round(Number(py.amount_usd || 0) * 100) / 100 : Math.round(Number(py.amount_usd || 0) * rt * 100) / 100);
+          await q(db.rpc('actualizar_pago', {
+            p_id: py.id,
+            p_account_id: +el.acc.value,
+            p_method: el.method.value,
+            p_amount: Math.max(0.01, nextAmt),
+            p_rate: rt,
+            p_reference: nextRef,
+            p_sale_id: py.sale_id ?? null,
+            p_purchase_id: py.purchase_id ?? null,
+            p_match_at: py.created_at || py.paid_at || null,
+            p_match_amount: Number(py.amount || 0)
+          }));
+        }
+        toast(isSale ? 'Cobro múltiple actualizado en todas las ventas' : 'Pago múltiple actualizado en todas las compras');
+        render();
+        await paymentBatchSheet(cleanIds);
+      });
+    };
+  }
+
+  if (canEdit && $('#pbDelAll')) {
+    $('#pbDelAll').onclick = () => run(async () => {
+      const msg = isSale
+        ? `¿Eliminar este cobro múltiple de ${totDisplay}?\n\nSe descontará el dinero de ${firstP.accounts?.name || 'la cuenta'} y el saldo volverá a quedar pendiente en las ventas ${docListStr}.`
+        : `¿Eliminar este pago múltiple de ${totDisplay}?\n\nEl dinero volverá a ${firstP.accounts?.name || 'la cuenta'} y el saldo volverá a quedar por pagar en las compras ${docListStr}.`;
+      if (!confirm(msg)) return;
+      for (const py of allRows) {
+        await q(db.rpc('anular_pago', {
+          p_id: py.id,
+          p_sale_id: py.sale_id ?? null,
+          p_purchase_id: py.purchase_id ?? null,
+          p_match_at: py.created_at || py.paid_at || null,
+          p_match_amount: Number(py.amount || 0)
+        }));
+      }
+      closeSheet();
+      toast(isSale ? 'Cobro múltiple eliminado y saldos revertidos' : 'Pago múltiple eliminado y saldos revertidos');
+      render();
+    });
+  }
+}
+
 // ---------- Ficha rápida de Gasto (abierta desde Actividad) ----------
 async function openExpenseDetailSheet(expId) {
   const g = await q(db.from('expenses').select('*, expense_types(name,is_fixed), accounts(name)').eq('id', expId).single());
@@ -262,7 +493,7 @@ async function viewActividad() {
   const [sales, purchases, payments, prodsOrd, expenses, returns, accMoves, payrolls, loans, loanPays] = await Promise.all([
     safeQ(db.from('sales').select('id,customer_id,sale_date,doc_type,total_usd,exchange_rate,status,notes,created_at,parties(name)').order('created_at', {ascending: false}).limit(250)),
     purOn ? safeQ(db.from('purchases').select('id,supplier_id,purchase_date,currency,total_usd,exchange_rate,status,notes,created_at,parties(name)').order('created_at', {ascending: false}).limit(250)) : Promise.resolve([]),
-    safeQ(db.from('payments').select('id,sale_id,purchase_id,account_id,method,currency,amount,amount_usd,exchange_rate,reference,paid_at,created_at,accounts(name)').order('created_at', {ascending: false}).limit(350)),
+    safeQ(db.from('payments').select('id,sale_id,purchase_id,account_id,method,currency,amount,amount_usd,exchange_rate,reference,paid_at,created_at,batch_id,accounts(name)').order('created_at', {ascending: false}).limit(350)),
     prodOn ? safeQ(db.from('production_orders').select('id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at,products(name,unit)').order('created_at', {ascending: false}).limit(150)) : Promise.resolve([]),
     safeQ(db.from('expenses').select('id,expense_type_id,description,account_id,currency,amount,amount_usd,expense_date,status,loan_payment_id,created_at,expense_types(name),accounts(name)').order('created_at', {ascending: false}).limit(200)),
     safeQ(db.from('sale_returns').select('id,sale_id,return_date,total_usd,refund_usd,status,notes,created_at').order('created_at', {ascending: false}).limit(100)),
@@ -275,6 +506,18 @@ async function viewActividad() {
   const saleMap = new Map(sales.map(s => [Number(s.id), s]));
   const purMap = new Map(purchases.map(b => [Number(b.id), b]));
   const loanMap = new Map(loans.map(l => [Number(l.id), l]));
+
+  // Si un cobro/pago reciente cubre una venta o compra más antigua fuera del límite de 250, traer su cabecera para agrupar y nombrar bien
+  const missSaleIds = [...new Set(payments.map(p => Number(p.sale_id)).filter(id => id > 0 && !saleMap.has(id)))];
+  const missPurIds = purOn ? [...new Set(payments.map(p => Number(p.purchase_id)).filter(id => id > 0 && !purMap.has(id)))] : [];
+  if (missSaleIds.length || missPurIds.length) {
+    const [extraS, extraP] = await Promise.all([
+      missSaleIds.length ? safeQ(db.from('sales').select('id,customer_id,sale_date,status,created_at,parties(name)').in('id', missSaleIds)) : Promise.resolve([]),
+      missPurIds.length ? safeQ(db.from('purchases').select('id,supplier_id,purchase_date,status,created_at,parties(name)').in('id', missPurIds)) : Promise.resolve([])
+    ]);
+    extraS.forEach(s => saleMap.set(Number(s.id), s));
+    extraP.forEach(b => purMap.set(Number(b.id), b));
+  }
 
   const toDay = (iso, fallbackDate) => {
     if (iso && typeof iso === 'string' && iso.length >= 10) {
@@ -332,40 +575,150 @@ async function viewActividad() {
     });
   });
 
-  // 2. Cobros a clientes y pagos a proveedores
+  // 2. Cobros a clientes y pagos a proveedores (agrupa cobros/pagos múltiples en un solo ingreso/egreso real)
+  const validPays = [];
   payments.forEach(p => {
     const isSale = p.sale_id != null;
     const isPur = p.purchase_id != null;
     if (!isSale && !isPur) return;
     if (isPur && !purOn) return;
-    const pMs = toMs(p.paid_at || p.created_at);
     const parent = isSale ? saleMap.get(Number(p.sale_id)) : purMap.get(Number(p.purchase_id));
     if (parent && parent.status === 'anulada') return; // Evitar ruido de pagos cuya venta/compra fue anulada
+    const pMs = toMs(p.paid_at || p.created_at);
     const parentMs = parent ? toMs(parent.created_at, isSale ? parent.sale_date : parent.purchase_date) : 0;
     const isInitial = !!(parent && parentMs > 0 && Math.abs(pMs - parentMs) <= 120000);
+    const partyId = isSale ? (parent?.customer_id ?? null) : (parent?.supplier_id ?? null);
     const party = parent?.parties?.name || (isSale ? 'Cliente general' : 'Sin proveedor');
-    const met = METHODS[p.method] || p.method || 'Pago';
-    const accNm = p.accounts?.name || 'Cuenta';
+    validPays.push({
+      p,
+      isSale,
+      parent,
+      docId: Number(isSale ? p.sale_id : p.purchase_id),
+      pMs,
+      isInitial,
+      partyKey: partyId != null ? ('id:' + partyId) : ('nm:' + party.toLowerCase()),
+      party,
+      refNorm: String(p.reference || '').trim().toLowerCase()
+    });
+  });
+
+  // Agrupar por batch_id explícito (v4.23+) o por ráfaga simultánea de cobrar_ventas/pagar_compras (histórico)
+  const payGroups = [];
+  const byBatchKey = new Map();
+  validPays.forEach(it => {
+    const {p, isSale, docId, pMs, partyKey, refNorm} = it;
+    const dir = isSale ? 's' : 'p';
+    const cur = p.currency || 'USD';
+    const accId = Number(p.account_id || 0);
+
+    if (p.batch_id) {
+      const bk = `${p.batch_id}|${dir}|${accId}|${cur}`;
+      let grp = byBatchKey.get(bk);
+      if (!grp) {
+        grp = {items: [], docSet: new Set()};
+        byBatchKey.set(bk, grp);
+        payGroups.push(grp);
+      }
+      grp.items.push(it);
+      grp.docSet.add(docId);
+      return;
+    }
+
+    // Compatibilidad histórica: unir pagos del mismo instante (<= 2.5s) del mismo cliente/proveedor, cuenta, método, moneda y referencia sobre documentos distintos
+    const hit = payGroups.find(g => {
+      if (!g.items.length || g.items[0].p.batch_id) return false;
+      const g0 = g.items[0];
+      if (g0.isSale !== isSale) return false;
+      if (g0.partyKey !== partyKey) return false;
+      if (Number(g0.p.account_id || 0) !== accId) return false;
+      if ((g0.p.currency || 'USD') !== cur) return false;
+      if (String(g0.p.method || '') !== String(p.method || '')) return false;
+      if (g0.refNorm !== refNorm) return false;
+      if (Math.abs(g0.pMs - pMs) > 2500) return false;
+      if (g.docSet.has(docId)) return false;
+      return true;
+    });
+
+    if (hit) {
+      hit.items.push(it);
+      hit.docSet.add(docId);
+    } else {
+      payGroups.push({items: [it], docSet: new Set([docId])});
+    }
+  });
+
+  const amtSearchTokens = (amtVal, curCode, usdVal) => {
+    const a = Number(amtVal || 0);
+    const u = Number(usdVal || 0);
+    const parts = [a, a.toFixed(2), fmt(a)];
+    if (curCode === 'VES') parts.push(u, u.toFixed(2), fmt(u));
+    return parts.join(' ');
+  };
+
+  payGroups.forEach(g => {
+    const items = g.items;
+    const first = items[0];
+    const p0 = first.p;
+    const isSale = first.isSale;
+    const party = first.party;
+    const met = METHODS[p0.method] || p0.method || 'Pago';
+    const accNm = p0.accounts?.name || 'Cuenta';
+    const cur = p0.currency || 'USD';
+
+    if (items.length === 1) {
+      txAll.push({
+        uid: 'pay_' + p0.id,
+        type: isSale ? 'cobro' : 'pago',
+        group: 'pagos',
+        hideInAll: first.isInitial, // En "Todos" no duplica la venta/compra de contado; en "Cobros / Pagos" SÍ aparecen todos
+        badge: isSale ? 'Cobro' : 'Pago',
+        badgeCls: isSale ? 'act-cobro' : 'act-pago',
+        ts: first.pMs,
+        day: toDay(p0.paid_at || p0.created_at),
+        time: toTime(p0.paid_at || p0.created_at),
+        title: isSale ? `Cobro · Venta #${p0.sale_id} · ${party}` : `Pago · Compra #${p0.purchase_id} · ${party}`,
+        sub: [first.isInitial ? (isSale ? 'Pago en venta' : 'Pago en compra') : (isSale ? 'Abono a deuda' : 'Abono a proveedor'), met, accNm, p0.reference ? 'Ref ' + p0.reference : ''].filter(Boolean).join(' · '),
+        amtTxt: (isSale ? '+' : '-') + money(p0.amount, cur),
+        amtSub: cur === 'VES' ? fmtCur(p0.amount_usd) : '',
+        amtCls: isSale ? 'in' : 'outq',
+        flow: Number(p0.amount_usd || 0),
+        flowDir: isSale ? 'in' : 'out',
+        search: `${isSale ? 'cobro abono venta' : 'pago proveedor compra'} #${first.docId} #${p0.id} ${party} ${accNm} ${met} ${p0.reference || ''} ${amtSearchTokens(p0.amount, cur, p0.amount_usd)}`,
+        open: () => paymentSheet(p0.id)
+      });
+      return;
+    }
+
+    // Cobro o pago múltiple consolidado en UNA sola actividad con el ingreso/egreso total
+    const sortedItems = [...items].sort((a, b) => a.docId - b.docId);
+    const payIds = sortedItems.map(x => Number(x.p.id));
+    const docIds = sortedItems.map(x => x.docId);
+    const totAmt = Math.round(sortedItems.reduce((a, x) => a + Number(x.p.amount || 0), 0) * 100) / 100;
+    const totUsd = Math.round(sortedItems.reduce((a, x) => a + Number(x.p.amount_usd || 0), 0) * 100) / 100;
+    const maxTs = Math.max(...sortedItems.map(x => x.pMs));
+    const docShort = docIds.length <= 3
+      ? docIds.map(id => '#' + id).join(', ')
+      : docIds.slice(0, 3).map(id => '#' + id).join(', ') + ` +${docIds.length - 3} más`;
 
     txAll.push({
-      uid: 'pay_' + p.id,
+      uid: 'payb_' + payIds.join('_'),
       type: isSale ? 'cobro' : 'pago',
       group: 'pagos',
-      hideInAll: isInitial, // En "Todos" no duplica la venta/compra de contado; en "Cobros / Pagos" SÍ aparecen todos
+      hideInAll: false, // Un cobro/pago múltiple siempre representa un ingreso/egreso consolidado visible en Todos y en Cobros/Pagos
       badge: isSale ? 'Cobro' : 'Pago',
       badgeCls: isSale ? 'act-cobro' : 'act-pago',
-      ts: pMs,
-      day: toDay(p.paid_at || p.created_at),
-      time: toTime(p.paid_at || p.created_at),
-      title: isSale ? `Cobro · Venta #${p.sale_id} · ${party}` : `Pago · Compra #${p.purchase_id} · ${party}`,
-      sub: [isInitial ? (isSale ? 'Pago en venta' : 'Pago en compra') : (isSale ? 'Abono a deuda' : 'Abono a proveedor'), met, accNm, p.reference ? 'Ref ' + p.reference : ''].filter(Boolean).join(' · '),
-      amtTxt: (isSale ? '+' : '-') + money(p.amount, p.currency),
-      amtSub: p.currency === 'VES' ? fmtCur(p.amount_usd) : '',
+      ts: maxTs,
+      day: toDay(p0.paid_at || p0.created_at),
+      time: toTime(p0.paid_at || p0.created_at),
+      title: isSale ? `Cobro (${docIds.length} ventas) · ${party}` : `Pago (${docIds.length} compras) · ${party}`,
+      sub: [`${isSale ? 'Ventas' : 'Compras'} ${docShort}`, met, accNm, p0.reference ? 'Ref ' + p0.reference : ''].filter(Boolean).join(' · '),
+      amtTxt: (isSale ? '+' : '-') + money(totAmt, cur),
+      amtSub: cur === 'VES' ? fmtCur(totUsd) : '',
       amtCls: isSale ? 'in' : 'outq',
-      flow: Number(p.amount_usd || 0),
+      flow: totUsd,
       flowDir: isSale ? 'in' : 'out',
-      search: `${isSale ? 'cobro abono venta' : 'pago proveedor compra'} #${p.sale_id || p.purchase_id} #${p.id} ${party} ${accNm} ${met} ${p.reference || ''} ${p.amount}`,
-      open: () => paymentSheet(p.id)
+      search: `${isSale ? 'cobro multiple abono deuda ventas notas' : 'pago multiple proveedor compras'} ${docIds.map(id => '#' + id).join(' ')} ${party} ${accNm} ${met} ${p0.reference || ''} ${amtSearchTokens(totAmt, cur, totUsd)} ${sortedItems.map(x => x.p.amount).join(' ')}`,
+      open: () => paymentBatchSheet(payIds)
     });
   });
 

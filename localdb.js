@@ -2326,6 +2326,7 @@ const LDB = {
       const amt = this.r2(P.p_amount);
       let remUsd = this.r2(this.toUsdLocal(amt, cur, rate)), pagadas = 0, abonadas = 0, pendUsd = 0;
       const pays = this.mem.payments || [], vrList = this.computeView('ventas_resumen');
+      const batchPays = [];
       for (const sid of ids) {
         const vr = vrList.find(x => Number(x.id) === sid);
         if (!vr || vr.status !== 'pendiente') continue;
@@ -2334,7 +2335,7 @@ const LDB = {
         remUsd = this.r2(remUsd - app);
         if (app > 0.004) {
           const origAmt = cur === 'USD' ? this.r2(app) : this.r2(app * rate);
-          pays.push({id: this.nextId('payments'), sale_id: sid, purchase_id: null, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: origAmt, amount_usd: this.r2(app), exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
+          batchPays.push({id: this.nextId('payments'), sale_id: sid, purchase_id: null, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: origAmt, amount_usd: this.r2(app), exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
           if (app >= bal - 0.01) {
             pagadas++;
             const s = (this.mem.sales || []).find(x => Number(x.id) === sid);
@@ -2343,9 +2344,15 @@ const LDB = {
         }
         pendUsd += Math.max(0, bal - app);
       }
+      if (batchPays.length > 1) {
+        const batchId = this.genUid('pbg');
+        batchPays.forEach(bp => { bp.batch_id = batchId; });
+      }
+      pays.push(...batchPays);
       await this.saveTable('payments', pays);
       await this.saveTable('sales', this.mem.sales || [], false);
-      await this.addAccMove(P.p_account_id, amt, 'cobro', 'Cobro múltiple de deudas');
+      const docTag = batchPays.length ? (' (' + batchPays.map(bp => '#' + bp.sale_id).join(', ') + ')') : '';
+      await this.addAccMove(P.p_account_id, amt, 'cobro', batchPays.length > 1 ? ('Cobro múltiple' + docTag) : ('Cobro venta' + docTag));
       return {data: {pagadas, abonadas, pendiente_usd: this.r2(pendUsd)}, error: null};
     }
 
@@ -2499,6 +2506,7 @@ const LDB = {
       const amt = this.r2(P.p_amount);
       let remUsd = this.r2(this.toUsdLocal(amt, cur, rate)), pagadas = 0, abonadas = 0, pendUsd = 0;
       const pays = this.mem.payments || [], crList = this.computeView('compras_resumen');
+      const batchPays = [];
       for (const pid of ids) {
         const cr = crList.find(x => Number(x.id) === pid);
         if (!cr || cr.status !== 'registrada') continue;
@@ -2507,7 +2515,7 @@ const LDB = {
         remUsd = this.r2(remUsd - app);
         if (app > 0.004) {
           const origAmt = cur === 'USD' ? this.r2(app) : this.r2(app * rate);
-          pays.push({id: this.nextId('payments'), sale_id: null, purchase_id: pid, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: origAmt, amount_usd: this.r2(app), exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
+          batchPays.push({id: this.nextId('payments'), sale_id: null, purchase_id: pid, account_id: Number(P.p_account_id), method: P.p_method || 'efectivo', currency: cur, amount: origAmt, amount_usd: this.r2(app), exchange_rate: rate, reference: P.p_reference || null, paid_at: now, created_at: now});
           if (app >= bal - 0.01) {
             pagadas++;
             const b = (this.mem.purchases || []).find(x => Number(x.id) === pid);
@@ -2516,9 +2524,15 @@ const LDB = {
         }
         pendUsd += Math.max(0, bal - app);
       }
+      if (batchPays.length > 1) {
+        const batchId = this.genUid('pbg');
+        batchPays.forEach(bp => { bp.batch_id = batchId; });
+      }
+      pays.push(...batchPays);
       await this.saveTable('payments', pays);
       await this.saveTable('purchases', this.mem.purchases || [], false);
-      await this.addAccMove(P.p_account_id, -amt, 'pago', 'Pago múltiple a proveedor');
+      const docTag = batchPays.length ? (' (' + batchPays.map(bp => '#' + bp.purchase_id).join(', ') + ')') : '';
+      await this.addAccMove(P.p_account_id, -amt, 'pago', batchPays.length > 1 ? ('Pago múltiple' + docTag) : ('Pago compra' + docTag));
       return {data: {pagadas, abonadas, pendiente_usd: this.r2(pendUsd)}, error: null};
     }
 
