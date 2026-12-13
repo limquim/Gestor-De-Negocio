@@ -800,28 +800,57 @@ async function viewSettings(kind) {
   const s = await q(db.from('settings').select('*').eq('id', 1).single());
 
   if (kind === 'negocio') {
-    const F = [['business_name', 'Nombre del negocio'], ['business_rif', 'RIF'], ['business_phone', 'Teléfono'], ['business_email', 'Correo'], ['business_address', 'Dirección']];
-    const inputs = F.map(([k, l]) => `<label>${l}<input name="${k}" value="${esc(s[k] ?? '')}"></label>`).join('');
-    const extra = `<label class="chk"><input type="checkbox" name="enable_product_photos" ${s.enable_product_photos ? 'checked' : ''}> Permitir fotos en los productos</label>
-      <label>Logo del negocio<input name="logo" type="file" accept="image/*"></label>${s.logo_data ? `<img class="thumb big" src="${s.logo_data}" alt=""><label class="chk"><input type="checkbox" name="rmlogo"> Quitar el logo actual</label>` : ''}<label class="chk"><input type="checkbox" name="ticket_show_logo" ${s.ticket_show_logo ? 'checked' : ''}> Mostrar el logo en el ticket en foto</label>
-      <label>Costo automático de los productos<select name="cost_method"><option value="avg" ${(s.cost_method || 'avg') === 'avg' ? 'selected' : ''}>Costo promedio</option><option value="last" ${s.cost_method === 'last' ? 'selected' : ''}>Costo de la última compra o fabricación</option><option value="max" ${s.cost_method === 'max' ? 'selected' : ''}>Costo más alto</option></select></label>
-      <b class="mut">Módulos opcionales</b>
-      <label class="chk"><input type="checkbox" name="enable_planning" ${s.enable_planning === false ? '' : 'checked'}> Planificación de fabricación (¿alcanza el material para todo?)</label>
-      <label class="chk"><input type="checkbox" name="enable_payroll" ${s.enable_payroll === false ? '' : 'checked'}> Nómina de pagos</label>`;
-    $('#view').innerHTML = `<form id="sForm" class="card stack"><h2>Información del negocio</h2>${inputs}${extra}<button class="btn" type="submit">Guardar</button></form>`;
+    const F = [
+      ['business_name', 'Nombre del negocio', 'Ej: Inversiones La Estrella'],
+      ['business_rif', 'RIF / Identificación', 'Ej: J-12345678-9'],
+      ['business_phone', 'Teléfono / WhatsApp', 'Ej: 0414-0000000'],
+      ['business_email', 'Correo electrónico', 'Ej: ventas@minegocio.com'],
+      ['business_address', 'Dirección', 'Ej: Av. Principal, Local 4']
+    ];
+    const inputs = F.map(([k, l, ph]) => `<label>${l}<input name="${k}" value="${esc(s[k] ?? '')}" placeholder="${esc(ph)}"></label>`).join('');
+
+    $('#view').innerHTML = `
+      <form id="sForm" class="stack">
+        <div class="card stack">
+          <h2>Datos del negocio</h2>
+          <p class="mut" style="margin:0">Esta información identifica tu negocio en tickets, cotizaciones, catálogo y mensajes de WhatsApp.</p>
+          ${inputs}
+        </div>
+
+        <div class="card stack">
+          <h2>Logo del negocio</h2>
+          <p class="mut" style="margin:0">Sube tu logo aquí para usarlo en recibos, cotizaciones, catálogo y hojas de producción.</p>
+          ${s.logo_data ? `
+            <div class="row0" style="gap:.8rem;align-items:center;flex-wrap:wrap">
+              <img class="thumb big" src="${s.logo_data}" alt="Logo del negocio">
+              <label class="chk" style="margin:0"><input type="checkbox" name="rmlogo"> Quitar el logo actual</label>
+            </div>` : '<small class="mut">Aún no has cargado un logo.</small>'}
+          <label style="margin:0">${s.logo_data ? 'Cambiar logo' : 'Subir logo'}<input name="logo" type="file" accept="image/*"></label>
+          <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.4rem;padding-top:.2rem">
+            <small class="mut">La visibilidad, tamaño y posición del logo en recibos se ajustan en <b>Diseño del ticket</b>.</small>
+            <button type="button" class="lnk" id="negGoTk" style="font-size:.82rem;padding:0">Ir a Diseño del ticket &rsaquo;</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <button class="btn" type="submit">Guardar información</button>
+        </div>
+      </form>`;
+
+    if ($('#negGoTk')) {
+      $('#negGoTk').onclick = () => { SUB.cfg = 'ticket'; render(); };
+    }
     $('#sForm').onsubmit = (e) => {
       e.preventDefault();
       const el = e.target.elements, obj = {updated_at: new Date().toISOString()};
       F.forEach(([k]) => obj[k] = el[k].value.trim() || null);
-      obj.enable_product_photos = el.enable_product_photos.checked;
       run(async () => {
-        obj.ticket_show_logo = el.ticket_show_logo.checked;
-        obj.cost_method = el.cost_method.value; obj.enable_planning = el.enable_planning.checked; obj.enable_payroll = el.enable_payroll.checked;
         if (el.rmlogo?.checked) obj.logo_data = null;
         const lf = el.logo.files[0]; if (lf) obj.logo_data = await logoDataUrl(lf);
         await q(db.from('settings').update(obj).eq('id', 1));
-        if (obj.cost_method !== (s.cost_method || 'avg')) { await q(db.rpc('recalcular_costos')); }
-        await loadFlags(); toast('Guardado'); render();
+        if (obj.business_name) S.bizName = obj.business_name;
+        toast('Información del negocio guardada');
+        render();
       });
     };
     return;
@@ -893,6 +922,10 @@ async function viewSettings(kind) {
             </select>
           </label>
         </div>
+        ${!s.logo_data ? `<div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.4rem;padding:.5rem .7rem;background:var(--bg);border:1px dashed var(--line);border-radius:10px">
+          <small class="mut">Aún no has cargado un logo para tus recibos.</small>
+          <button type="button" class="lnk" id="tkGoLogo" style="font-size:.82rem;padding:0">Subir en Información del negocio &rsaquo;</button>
+        </div>` : ''}
       </div>
 
       <div class="card stack">
@@ -1038,6 +1071,7 @@ async function viewSettings(kind) {
     }, 220);
   };
 
+  if ($('#tkGoLogo')) $('#tkGoLogo').onclick = () => { SUB.cfg = 'negocio'; render(); };
   f.querySelectorAll('.cswatch').forEach(btn => {
     btn.onclick = () => { e0.ticket_color.value = btn.dataset.col; paint(); };
   });

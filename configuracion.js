@@ -88,6 +88,8 @@ function shareExecutiveSummaryWhatsApp(info) {
 async function viewReglasYMetas() {
   const s = await q(db.from('settings').select('*').eq('id', 1).single());
   const r = applyRulesObj(s);
+  const curCostMethod = s.cost_method || 'avg';
+  const curPhotosOn = s.enable_product_photos !== false;
   $('#view').innerHTML = `
     <form id="rmForm" class="stack">
       <div class="card stack">
@@ -102,6 +104,22 @@ async function viewReglasYMetas() {
           </label>
         </div>
         <p class="mut" style="margin:0">Si defines un margen mínimo (ej: 30%), al crear o editar un producto verás el precio de venta sugerido con un toque y un aviso si estás vendiendo por debajo.</p>
+      </div>
+
+      <div class="card stack">
+        <h2>Inventario y cálculo de costos</h2>
+        <label>Método de costo automático de los productos
+          <select name="cost_method">
+            <option value="avg" ${curCostMethod === 'avg' ? 'selected' : ''}>Costo promedio ponderado (recomendado)</option>
+            <option value="last" ${curCostMethod === 'last' ? 'selected' : ''}>Costo de la última compra o fabricación</option>
+            <option value="max" ${curCostMethod === 'max' ? 'selected' : ''}>Costo más alto registrado</option>
+          </select>
+        </label>
+        <p class="mut" style="margin:0">Define cómo se actualiza el costo de cada producto al registrar compras o producciones. Si lo cambias, el sistema recalcula los costos de todo tu inventario al guardar.</p>
+        <label class="chk" style="margin-top:.15rem">
+          <input type="checkbox" name="enable_product_photos" ${curPhotosOn ? 'checked' : ''}>
+          <span><b>Permitir fotos en los productos</b><br><small class="mut">Activa la carga de imágenes al crear o editar productos para mostrarlas en inventario y catálogo.</small></span>
+        </label>
       </div>
 
       <div class="card stack">
@@ -136,16 +154,19 @@ async function viewReglasYMetas() {
       </div>
 
       <div class="row">
-        <button class="btn" type="submit">Guardar reglas y metas</button>
+        <button class="btn" type="submit">Guardar reglas, costos y metas</button>
       </div>
     </form>`;
 
   $('#rmForm').onsubmit = (e) => {
     e.preventDefault();
     const el = e.target.elements;
+    const nextCostMethod = el.cost_method.value || 'avg';
     const obj = {
       monthly_sales_goal_usd: Math.max(0, num(el.monthly_sales_goal_usd.value) || 0),
       min_margin_percent: Math.max(0, Math.min(95, num(el.min_margin_percent.value) || 0)),
+      cost_method: nextCostMethod,
+      enable_product_photos: !!el.enable_product_photos.checked,
       default_doc_type: el.default_doc_type.value,
       default_credit_days: Math.max(0, parseInt(el.default_credit_days.value, 10) || 0),
       max_discount_percent: Math.max(0, Math.min(100, num(el.max_discount_percent.value) || 0)),
@@ -157,7 +178,11 @@ async function viewReglasYMetas() {
       try {
         await q(db.from('settings').update(obj).eq('id', 1));
         applyRulesObj(obj);
-        toast('Reglas y metas guardadas');
+        const costChanged = nextCostMethod !== curCostMethod;
+        if (costChanged) {
+          await q(db.rpc('recalcular_costos'));
+        }
+        toast(costChanged ? 'Reglas guardadas y costos de inventario recalculados' : 'Reglas, costos y metas guardados');
         render();
       } catch (err) {
         if (/monthly_sales_goal_usd|block_negative_stock|default_credit_days|max_discount_percent/i.test(err.message || '')) {
@@ -223,7 +248,7 @@ const CFG_MAP = {
   modulos: {title: 'Módulos del negocio', fn: () => viewModulos()},
   tasa: {title: 'Tasa del dólar', fn: () => viewTasa()},
   negocio: {title: 'Información del negocio', fn: () => viewSettings('negocio')},
-  reglas: {title: 'Reglas de venta y Metas', fn: () => viewReglasYMetas()},
+  reglas: {title: 'Reglas de venta, costos y metas', fn: () => viewReglasYMetas()},
   ticket: {title: 'Diseño del ticket', fn: () => viewSettings('ticket')},
   apertura: {title: 'Saldos iniciales (Apertura)', fn: () => viewApertura()},
   importar: {title: 'Importar datos (Excel / CSV)', fn: () => viewImportar()},
@@ -268,7 +293,7 @@ async function viewConfiguracion() {
       items: [
         {
           k: 'modulos', name: 'Módulos del negocio y moneda',
-          desc: 'Activa o desactiva inventario, compras, producción, nómina, catálogo y modo bimoneda',
+          desc: 'Activa o desactiva inventario, compras, producción, planificación, nómina, catálogo y modo bimoneda',
           pill: `${activeModCnt} de ${MOD_CATALOG.length} activos`,
           pillCls: 'ok'
         },
@@ -280,19 +305,19 @@ async function viewConfiguracion() {
         }] : []),
         {
           k: 'negocio', name: 'Información del negocio',
-          desc: 'Nombre, RIF, logo, teléfono, dirección y método de costo',
+          desc: 'Nombre comercial, RIF, teléfono, correo, dirección y logo del negocio',
           pill: set.business_name ? set.business_name.slice(0, 18) : 'Configurar',
           pillCls: ''
         },
         {
-          k: 'reglas', name: 'Reglas de venta y Metas',
-          desc: 'Meta mensual, margen mínimo objetivo, días de crédito y control de stock',
-          pill: activeControls.length ? activeControls[0] : 'Opcional',
+          k: 'reglas', name: 'Reglas de venta, costos y metas',
+          desc: 'Método de costo (promedio/último/máximo), fotos de productos, meta mensual, margen y control de stock',
+          pill: activeControls.length ? activeControls[0] : (set.cost_method === 'last' ? 'Último costo' : set.cost_method === 'max' ? 'Costo máx.' : 'Promedio'),
           pillCls: activeControls.length ? 'ok' : ''
         },
         {
           k: 'ticket', name: 'Diseño del ticket y recibo',
-          desc: 'Estilo moderno, minimalista o clásico, color de marca, datos de pago y firma',
+          desc: 'Estilo, color de marca, mostrar logo en recibo, datos de pago, firma y vista previa',
           pill: set.ticket_style === 'clasico' ? 'Clásico' : set.ticket_style === 'minimal' ? 'Minimal' : 'Moderno',
           pillCls: ''
         }
@@ -382,7 +407,7 @@ async function viewConfiguracion() {
       <h1 class="pt">Configuración</h1>
       <button class="lnk" data-go="mas">Volver a Más</button>
     </div>
-    <input id="cfgQ" type="search" placeholder="Buscar ajuste (ej: módulos, tasa, meta, ticket, respaldo...)" value="${esc(CFG_STATE.q)}" style="margin-bottom:.9rem">
+    <input id="cfgQ" type="search" placeholder="Buscar ajuste (ej: módulos, tasa, costos, logo, ticket, respaldo...)" value="${esc(CFG_STATE.q)}" style="margin-bottom:.9rem">
     <div id="cfgHub"></div>`;
 
   const drawHub = () => {
