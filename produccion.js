@@ -308,7 +308,7 @@ const costLine = (tot, unitCost, fp, pm) => {
 
 // ---------- Fórmulas (con conversión de unidades, duplicación rápida y clonación de variante) ----------
 const FM = {q: ''};
-const PH = {q: '', status: 'all', from: '', to: ''};
+const PH = {q: '', status: 'all'};
 let PR_PRE_REC_ID = null;
 
 async function viewFormulas() {
@@ -1556,19 +1556,6 @@ async function viewHistorialProd() {
     .order('id', {ascending: false})
     .limit(200));
 
-  const dayOf = (o) => {
-    const iso = o.produced_at || o.created_at || '';
-    if (!iso) return '';
-    try {
-      const d = new Date(iso);
-      if (!isNaN(d.getTime())) {
-        const f = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Caracas', year: 'numeric', month: '2-digit', day: '2-digit'}).format(d);
-        if (/^\d{4}-\d{2}-\d{2}$/.test(f)) return f;
-      }
-    } catch (e) {}
-    return String(iso).slice(0, 10);
-  };
-
   const counts = {
     all: rows.length,
     en_proceso: rows.filter(o => o.status === 'en_proceso').length,
@@ -1585,10 +1572,6 @@ async function viewHistorialProd() {
         <button type="button" data-st="completada" class="${PH.status === 'completada' ? 'on' : ''}">Completadas (${counts.completada})</button>
         ${counts.anulada ? `<button type="button" data-st="anulada" class="${PH.status === 'anulada' ? 'on' : ''}">Anuladas (${counts.anulada})</button>` : ''}
       </div>
-      <div class="grid">
-        <label style="margin:0">Desde<input id="phFrom" type="date" value="${esc(PH.from)}"></label>
-        <label style="margin:0">Hasta<input id="phTo" type="date" value="${esc(PH.to)}"></label>
-      </div>
       <div class="title-row" style="gap:.5rem">
         <small class="mut" id="phSum"></small>
         <button type="button" class="lnk hidden" id="phClr" style="font-size:.82rem;padding:0">Limpiar filtros</button>
@@ -1598,14 +1581,11 @@ async function viewHistorialProd() {
 
   const draw = () => {
     const t = normTxt(PH.q.trim());
-    const hasFilter = !!(t || PH.status !== 'all' || PH.from || PH.to);
+    const hasFilter = !!(t || PH.status !== 'all');
     if ($('#phClr')) $('#phClr').classList.toggle('hidden', !hasFilter);
 
     const list = rows.filter(o => {
       if (PH.status !== 'all' && o.status !== PH.status) return false;
-      const d = dayOf(o);
-      if (PH.from && d && d < PH.from) return false;
-      if (PH.to && d && d > PH.to) return false;
       if (!t) return true;
       return normTxt(`#${o.id} ${o.products?.name || ''} ${o.batch_label || ''} ${o.notes || ''}`).includes(t);
     });
@@ -1634,8 +1614,6 @@ async function viewHistorialProd() {
   draw();
 
   $('#phQ').oninput = (e) => { PH.q = e.target.value; draw(); };
-  $('#phFrom').onchange = (e) => { PH.from = e.target.value; draw(); };
-  $('#phTo').onchange = (e) => { PH.to = e.target.value; draw(); };
   $('#phSt').onclick = (e) => {
     const b = e.target.closest('[data-st]'); if (!b) return;
     PH.status = b.dataset.st;
@@ -1643,8 +1621,8 @@ async function viewHistorialProd() {
     draw();
   };
   $('#phClr').onclick = () => {
-    PH.q = ''; PH.status = 'all'; PH.from = ''; PH.to = '';
-    $('#phQ').value = ''; $('#phFrom').value = ''; $('#phTo').value = '';
+    PH.q = ''; PH.status = 'all';
+    $('#phQ').value = '';
     document.querySelectorAll('#phSt button').forEach(x => x.classList.toggle('on', x.dataset.st === 'all'));
     draw();
   };
