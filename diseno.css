@@ -211,6 +211,8 @@ input,select,textarea{max-width:100%}
 .pl-top-info{flex:1;min-width:140px;word-break:break-word}
 .pl-top-acts{display:flex;align-items:center;gap:.3rem;flex-wrap:wrap;flex:none}
 .pl-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;align-items:end}
+.pl-fields.pl-fields3{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:420px){.pl-fields.pl-fields3{grid-template-columns:repeat(2,minmax(0,1fr))}.pl-fields.pl-fields3 .pl-tot-f{grid-column:1/-1}}
 @media(max-width:350px){.pl-fields{grid-template-columns:1fr}}
 .pl-fields label{margin:0;min-width:0}
 .pl-fields .aj-step{width:100%;margin-top:.25rem}

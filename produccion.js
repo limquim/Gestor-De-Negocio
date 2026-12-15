@@ -308,6 +308,8 @@ const costLine = (tot, unitCost, fp, pm) => {
 
 // ---------- Fórmulas (con conversión de unidades, duplicación rápida y clonación de variante) ----------
 const FM = {q: ''};
+const PH = {q: '', status: 'all', from: '', to: ''};
+let PR_PRE_REC_ID = null;
 
 async function viewFormulas() {
   const D = await prData(), {recipes, pm} = D;
@@ -338,8 +340,11 @@ async function viewFormulas() {
           <span class="mut">&rsaquo;</span>
         </button>
         <div class="loan-item-foot">
-          <button type="button" class="lnk" data-id="${r.id}" style="font-size:.82rem;padding:0">Editar</button>
-          <button type="button" class="btn ghost" data-fdup="${r.id}" data-nodelay="1" style="min-height:34px;padding:.2rem .7rem;font-size:.82rem">Duplicar fórmula</button>
+          <span class="row0" style="gap:.65rem">
+            <button type="button" class="lnk" data-id="${r.id}" style="font-size:.82rem;padding:0">Editar</button>
+            <button type="button" class="lnk" data-fdup="${r.id}" data-nodelay="1" style="font-size:.82rem;padding:0;color:var(--mut)">Duplicar</button>
+          </span>
+          <button type="button" class="btn" data-fprod="${r.id}" data-nodelay="1" style="min-height:34px;padding:.2rem .8rem;font-size:.82rem">Producir</button>
         </div>
       </div>`;
     }).join('') || `<p class="mut">${t ? 'No hay fórmulas que coincidan con esa búsqueda.' : 'Aún no hay fórmulas. Pulsa el botón + para crear la primera.'}</p>`;
@@ -350,6 +355,13 @@ async function viewFormulas() {
   $('#fAdd').onclick = () => formulaForm(null, D);
   if ($('#fAddTop')) $('#fAddTop').onclick = () => formulaForm(null, D);
   $('#fList').onclick = (e) => {
+    const prodB = e.target.closest('[data-fprod]');
+    if (prodB) {
+      PR_PRE_REC_ID = +prodB.dataset.fprod;
+      SUB.prod = 'producir';
+      render();
+      return;
+    }
     const dupB = e.target.closest('[data-fdup]');
     if (dupB) {
       const rec = recipes.find(r => String(r.id) === dupB.dataset.fdup);
@@ -757,8 +769,11 @@ function formulaForm(r, D, copyFrom = null) {
 async function viewProducir() {
   const {products, recipes, units, pm, um, st} = await prData();
   const hasRecipes = recipes.length > 0;
-  let mode = hasRecipes ? 'formula' : 'free'; // 'formula' | 'free'
-  let curRec = null;
+  const preRecId = PR_PRE_REC_ID;
+  PR_PRE_REC_ID = null;
+  const preRec = preRecId ? (recipes.find(x => Number(x.id) === Number(preRecId)) || null) : null;
+  let mode = (preRec || hasRecipes) ? 'formula' : 'free'; // 'formula' | 'free'
+  let curRec = preRec;
   let rows = []; // {uid, pid, baseRecipeQty, planned, rawQty, unit, isExtra, touched}
   let rowSeq = 1;
   let outTouched = false;
@@ -1225,29 +1240,32 @@ async function viewProducir() {
     drawRows();
   };
 
+  const applyPickedRecipe = (picked) => {
+    curRec = picked;
+    rows = [];
+    outTouched = false;
+    if (picked && isBatchRecipe(picked)) {
+      fillBatchUnitSelector(picked);
+      $('#pBatchQty').value = Number(picked.batch_size);
+      $('#pQty').value = Number(picked.yield_qty || 1);
+    } else {
+      $('#pBatchQty').value = '';
+      $('#pQty').value = picked ? Number(picked.yield_qty || 1) : '';
+    }
+    syncView({reloadRecipe: true});
+  };
+
   if (hasRecipes) {
     mountRecipePicker({
       wrapEl: $('#pRecPicker'),
       hiddenInput: $('#pRec'),
       recipes,
       pm,
-      initialId: null,
+      initialId: preRec ? preRec.id : null,
       placeholder: 'Escribe para buscar la fórmula o producto...',
-      onChange: (picked) => {
-        curRec = picked;
-        rows = [];
-        outTouched = false;
-        if (picked && isBatchRecipe(picked)) {
-          fillBatchUnitSelector(picked);
-          $('#pBatchQty').value = Number(picked.batch_size);
-          $('#pQty').value = Number(picked.yield_qty || 1);
-        } else {
-          $('#pBatchQty').value = '';
-          $('#pQty').value = picked ? Number(picked.yield_qty || 1) : '';
-        }
-        syncView({reloadRecipe: true});
-      }
+      onChange: applyPickedRecipe
     });
+    if (preRec) applyPickedRecipe(preRec);
   }
 
   mountProductPicker({
@@ -1529,20 +1547,229 @@ async function showProdSheet(o, L, pm) {
   };
 }
 
-// ---------- Historial y edición de órdenes ----------
+// ---------- Historial con buscador, filtros y comparación de lotes ----------
 const PST = {en_proceso: ['En proceso', 'low'], completada: ['Completada', 'ok'], anulada: ['Anulada', 'out'], borrador: ['Borrador', 'low']};
+
 async function viewHistorialProd() {
-  const rows = await q(db.from('production_orders').select('id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at,products(name,unit)').order('id', {ascending: false}).limit(40));
-  rows.sort((a, b) => (b.status === 'en_proceso') - (a.status === 'en_proceso'));
-  $('#view').innerHTML = `<div class="list" id="hList">${rows.map(o => { const st = PST[o.status] || [o.status, 'low']; const bt = orderBatchTxt(o); return `<button class="item" data-id="${o.id}"><span><b>${Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : '#' + o.id} ${esc(o.products?.name)}</b>
-    <small>${bt ? `Base: ${esc(bt)} → ` : ''}${qty(o.qty_produced)} ${esc(o.products?.unit)} | ${fdate(o.produced_at || o.created_at)}</small>
-    <small>${o.status === 'en_proceso' ? 'Orden abierta: puedes seguir modificando el consumo' : 'Costo: ' + fmtCur(o.total_cost_usd) + ' (' + fmtCur(o.total_cost_usd / o.qty_produced) + ' por unidad)'}</small></span>
-    <span class="badge ${st[1]}">${st[0]}</span></button>`; }).join('') || '<p class="mut">Aún no hay producciones registradas.</p>'}</div>`;
-  $('#hList').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => prDetail(rows.find(o => String(o.id) === b.dataset.id))); };
+  const rows = await q(db.from('production_orders')
+    .select('id,recipe_id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at,products(name,unit)')
+    .order('id', {ascending: false})
+    .limit(200));
+
+  const dayOf = (o) => {
+    const iso = o.produced_at || o.created_at || '';
+    if (!iso) return '';
+    try {
+      const d = new Date(iso);
+      if (!isNaN(d.getTime())) {
+        const f = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Caracas', year: 'numeric', month: '2-digit', day: '2-digit'}).format(d);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(f)) return f;
+      }
+    } catch (e) {}
+    return String(iso).slice(0, 10);
+  };
+
+  const counts = {
+    all: rows.length,
+    en_proceso: rows.filter(o => o.status === 'en_proceso').length,
+    completada: rows.filter(o => o.status === 'completada').length,
+    anulada: rows.filter(o => o.status === 'anulada').length
+  };
+
+  $('#view').innerHTML = `
+    <div class="card stack" style="margin-bottom:.8rem;gap:.55rem">
+      <input id="phQ" type="search" placeholder="Buscar lote por producto, #, base o nota..." value="${esc(PH.q)}" style="margin:0">
+      <div class="chips" id="phSt">
+        <button type="button" data-st="all" class="${PH.status === 'all' ? 'on' : ''}">Todos (${counts.all})</button>
+        <button type="button" data-st="en_proceso" class="${PH.status === 'en_proceso' ? 'on' : ''}">En proceso (${counts.en_proceso})</button>
+        <button type="button" data-st="completada" class="${PH.status === 'completada' ? 'on' : ''}">Completadas (${counts.completada})</button>
+        ${counts.anulada ? `<button type="button" data-st="anulada" class="${PH.status === 'anulada' ? 'on' : ''}">Anuladas (${counts.anulada})</button>` : ''}
+      </div>
+      <div class="grid">
+        <label style="margin:0">Desde<input id="phFrom" type="date" value="${esc(PH.from)}"></label>
+        <label style="margin:0">Hasta<input id="phTo" type="date" value="${esc(PH.to)}"></label>
+      </div>
+      <div class="title-row" style="gap:.5rem">
+        <small class="mut" id="phSum"></small>
+        <button type="button" class="lnk hidden" id="phClr" style="font-size:.82rem;padding:0">Limpiar filtros</button>
+      </div>
+    </div>
+    <div class="list" id="hList"></div>`;
+
+  const draw = () => {
+    const t = normTxt(PH.q.trim());
+    const hasFilter = !!(t || PH.status !== 'all' || PH.from || PH.to);
+    if ($('#phClr')) $('#phClr').classList.toggle('hidden', !hasFilter);
+
+    const list = rows.filter(o => {
+      if (PH.status !== 'all' && o.status !== PH.status) return false;
+      const d = dayOf(o);
+      if (PH.from && d && d < PH.from) return false;
+      if (PH.to && d && d > PH.to) return false;
+      if (!t) return true;
+      return normTxt(`#${o.id} ${o.products?.name || ''} ${o.batch_label || ''} ${o.notes || ''}`).includes(t);
+    });
+
+    if (PH.status === 'all') {
+      list.sort((a, b) => (b.status === 'en_proceso') - (a.status === 'en_proceso') || Number(b.id) - Number(a.id));
+    }
+
+    const activeTot = list.filter(o => o.status !== 'anulada').reduce((a, o) => a + Number(o.total_cost_usd || 0), 0);
+    $('#phSum').innerHTML = `Mostrando <b>${list.length}</b> ${list.length === 1 ? 'lote' : 'lotes'}${activeTot > 0 ? ` · Costo acumulado: <b>${fmtCur(activeTot)}</b>` : ''}`;
+
+    $('#hList').innerHTML = list.map(o => {
+      const st = PST[o.status] || [o.status, 'low'];
+      const bt = orderBatchTxt(o);
+      const uCost = Number(o.qty_produced) > 0 ? Number(o.total_cost_usd || 0) / Number(o.qty_produced) : 0;
+      return `<button class="item" data-id="${o.id}">
+        <span>
+          <b>${Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : '#' + o.id} ${esc(o.products?.name)}</b>
+          <small>${bt ? `Base: ${esc(bt)} → ` : ''}${qty(o.qty_produced)} ${esc(o.products?.unit)} | ${fdate(o.produced_at || o.created_at)}</small>
+          <small>${o.status === 'en_proceso' ? 'Orden abierta: puedes seguir modificando el consumo' : 'Costo: ' + fmtCur(o.total_cost_usd) + ' (' + fmtCur(uCost) + ' por ' + esc(o.products?.unit || 'und') + ')'}${o.notes ? ' · ' + esc(o.notes) : ''}</small>
+        </span>
+        <span class="badge ${st[1]}">${st[0]}</span>
+      </button>`;
+    }).join('') || `<p class="mut">${hasFilter ? 'No hay lotes que coincidan con esos filtros.' : 'Aún no hay producciones registradas.'}</p>`;
+  };
+  draw();
+
+  $('#phQ').oninput = (e) => { PH.q = e.target.value; draw(); };
+  $('#phFrom').onchange = (e) => { PH.from = e.target.value; draw(); };
+  $('#phTo').onchange = (e) => { PH.to = e.target.value; draw(); };
+  $('#phSt').onclick = (e) => {
+    const b = e.target.closest('[data-st]'); if (!b) return;
+    PH.status = b.dataset.st;
+    document.querySelectorAll('#phSt button').forEach(x => x.classList.toggle('on', x === b));
+    draw();
+  };
+  $('#phClr').onclick = () => {
+    PH.q = ''; PH.status = 'all'; PH.from = ''; PH.to = '';
+    $('#phQ').value = ''; $('#phFrom').value = ''; $('#phTo').value = '';
+    document.querySelectorAll('#phSt button').forEach(x => x.classList.toggle('on', x.dataset.st === 'all'));
+    draw();
+  };
+  $('#hList').onclick = (e) => {
+    const b = e.target.closest('[data-id]');
+    if (b) run(() => prDetail(rows.find(o => String(o.id) === b.dataset.id)));
+  };
 }
+
+// Comparador lado a lado entre dos lotes del mismo producto
+async function compareProdSheet(o, curItems, peers, D) {
+  const {pm} = D;
+  const prod = pm[o.product_id];
+  const unit = o.products?.unit || prod?.unit || 'und';
+  const prodName = o.products?.name || prod?.name || ('Producto #' + o.product_id);
+  const idA = Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : '#' + o.id;
+
+  // Preferir el lote inmediatamente anterior al actual como selección por defecto
+  const earlier = peers.find(x => Number(x.id) < Number(o.id) && x.status !== 'anulada');
+  const firstValid = earlier || peers.find(x => x.status !== 'anulada') || peers[0];
+  let selPeerId = firstValid?.id;
+
+  const optLabel = (x) => {
+    const idLbl = Number(x.id) < 0 ? 'LOC-' + Math.abs(x.id) : '#' + x.id;
+    const bt = orderBatchTxt(x);
+    const uC = Number(x.qty_produced) > 0 ? Number(x.total_cost_usd || 0) / Number(x.qty_produced) : 0;
+    return `${idLbl} · ${fdate(x.produced_at || x.created_at)} · ${bt ? bt + ' → ' : ''}${qty(x.qty_produced)} ${unit} (${fmtCur(uC)}/${unit})`;
+  };
+
+  openSheet(`Comparar lotes · ${esc(prodName)}`, `
+    <div class="stack">
+      <div class="pf-sec stack" style="gap:.4rem">
+        <div class="pf-sec-title">Comparando Lote ${esc(idA)} contra:</div>
+        <select id="cmpPeerSel">${peers.map(x => `<option value="${x.id}" ${String(x.id) === String(selPeerId) ? 'selected' : ''}>${esc(optLabel(x))}</option>`).join('')}</select>
+      </div>
+      <div id="cmpBody" class="stack"><p class="mut">Cargando comparación...</p></div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn ghost" id="cmpBack" data-nodelay="1">&lsaquo; Volver al lote ${esc(idA)}</button>
+      </div>
+    </div>`);
+
+  const paintCmp = async () => {
+    const peer = peers.find(x => String(x.id) === String(selPeerId));
+    if (!peer || !$('#cmpBody')) return;
+    const peerItemsRaw = await q(db.from('production_items').select('product_id,planned_qty,actual_qty').eq('production_id', peer.id).order('id'));
+    const idB = Number(peer.id) < 0 ? 'LOC-' + Math.abs(peer.id) : '#' + peer.id;
+
+    const qtyA = Number(o.qty_produced || 0);
+    const qtyB = Number(peer.qty_produced || 0);
+    const totA = Number(o.total_cost_usd || 0) || curItems.reduce((a, l) => a + Number(l.act || 0) * costOf(pm, l.pid), 0);
+    const totB = Number(peer.total_cost_usd || 0) || peerItemsRaw.reduce((a, l) => a + Number(l.actual_qty || 0) * costOf(pm, l.product_id), 0);
+    const uA = qtyA > 0 ? totA / qtyA : 0;
+    const uB = qtyB > 0 ? totB / qtyB : 0;
+    const diffU = uA - uB;
+    const diffPct = uB > 0 ? ((uA - uB) / uB) * 100 : null;
+    const diffCls = Math.abs(diffU) < 0.0005 ? 'mut' : (diffU > 0 ? 'bad' : 'in');
+    const btA = orderBatchTxt(o), btB = orderBatchTxt(peer);
+
+    const mapA = new Map(curItems.map(l => [Number(l.pid), Number(l.act || 0)]));
+    const mapB = new Map(peerItemsRaw.map(l => [Number(l.product_id), Number(l.actual_qty || 0)]));
+    const allPids = [...new Set([...mapA.keys(), ...mapB.keys()])];
+
+    const matRows = allPids.map(pid => {
+      const p = pm[pid];
+      const aQ = mapA.get(pid) || 0;
+      const bQ = mapB.get(pid) || 0;
+      const dQ = Math.round((aQ - bQ) * 10000) / 10000;
+      const pU = p?.unit || 'und';
+      const dCls = Math.abs(dQ) < 0.0001 ? 'mut' : (dQ > 0 ? 'outq' : 'in');
+      return `<tr>
+        <td><b>${esc(p?.name || ('Material #' + pid))}</b></td>
+        <td class="n">${aQ > 0 ? `${qty(aQ)} ${esc(pU)}` : '<span class="mut">—</span>'}</td>
+        <td class="n">${bQ > 0 ? `${qty(bQ)} ${esc(pU)}` : '<span class="mut">—</span>'}</td>
+        <td class="n ${dCls}">${Math.abs(dQ) < 0.0001 ? '0' : `${dQ > 0 ? '+' : ''}${qty(dQ)} ${esc(pU)}`}</td>
+      </tr>`;
+    }).join('');
+
+    $('#cmpBody').innerHTML = `
+      <div class="card" style="margin:0;padding:.75rem .9rem;background:var(--bg)">
+        <div class="rl"><span>Variación costo por ${esc(unit)}</span><b class="${diffCls}">${diffU > 0 ? '+' : ''}${fmtCur(diffU, 4)}${diffPct != null ? ` (${diffPct > 0 ? '+' : ''}${fmt(diffPct, 1)}%)` : ''}</b></div>
+        <small class="mut" style="display:block;margin-top:.15rem">${Math.abs(diffU) < 0.0005 ? 'Ambos lotes tuvieron prácticamente el mismo costo unitario.' : diffU > 0 ? `El lote ${esc(idA)} resultó más costoso por ${esc(unit)} que el ${esc(idB)}.` : `El lote ${esc(idA)} resultó más económico por ${esc(unit)} que el ${esc(idB)}.`}</small>
+      </div>
+
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Indicador</th><th class="n">Lote ${esc(idA)}</th><th class="n">Lote ${esc(idB)}</th></tr></thead>
+          <tbody>
+            <tr><td>Fecha</td><td class="n">${esc(fdate(o.produced_at || o.created_at))}</td><td class="n">${esc(fdate(peer.produced_at || peer.created_at))}</td></tr>
+            ${(btA || btB) ? `<tr><td>Lote base</td><td class="n">${esc(btA || '—')}</td><td class="n">${esc(btB || '—')}</td></tr>` : ''}
+            <tr><td>Resultado</td><td class="n"><b>${qty(qtyA)} ${esc(unit)}</b></td><td class="n">${qty(qtyB)} ${esc(unit)}</td></tr>
+            <tr><td>Costo total</td><td class="n"><b>${fmtCur(totA)}</b></td><td class="n">${fmtCur(totB)}</td></tr>
+            <tr><td>Costo / ${esc(unit)}</td><td class="n"><b>${fmtCur(uA, 4)}</b></td><td class="n">${fmtCur(uB, 4)}</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="stack" style="gap:.35rem">
+        <b style="font-size:.88rem">Comparación de insumos usados</b>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Material</th><th class="n">${esc(idA)}</th><th class="n">${esc(idB)}</th><th class="n">Dif.</th></tr></thead>
+            <tbody>${matRows || '<tr><td colspan="4" class="mut">Sin materiales registrados.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>`;
+  };
+
+  await paintCmp();
+  $('#cmpPeerSel').onchange = (e) => { selPeerId = e.target.value; run(paintCmp); };
+  $('#cmpBack').onclick = () => run(() => prDetail(o));
+}
+
 async function prDetail(o) {
-  const [items, D] = await Promise.all([q(db.from('production_items').select('product_id,planned_qty,actual_qty').eq('production_id', o.id).order('id')), prData()]);
+  const [items, D, sameProdOrds] = await Promise.all([
+    q(db.from('production_items').select('product_id,planned_qty,actual_qty').eq('production_id', o.id).order('id')),
+    prData(),
+    db.from('production_orders')
+      .select('id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at')
+      .eq('product_id', o.product_id)
+      .order('id', {ascending: false})
+      .limit(40)
+      .then(r => r.error ? [] : (r.data || []))
+  ]);
   const {products, pm, st} = D, off = o.status === 'anulada', L = items.map(i => ({pid: i.product_id, plan: +i.planned_qty, act: +i.actual_qty})), ps = PST[o.status] || [o.status, 'low'];
+  const peers = sameProdOrds.filter(x => Number(x.id) !== Number(o.id));
   const bt = orderBatchTxt(o);
   openSheet('Producción #' + (Number(o.id) < 0 ? 'LOC-' + Math.abs(o.id) : o.id), `<p><b>${esc(o.products?.name)}</b> | <span class="badge ${ps[1]}">${ps[0]}</span>${bt ? `<br><small class="mut">Lote base: <b>${esc(bt)}</b></small>` : ''}</p><div class="stack">
     <label>${bt ? 'Resultado obtenido' : 'Cantidad producida'} (${esc(o.products?.unit)})<input id="oQty" type="number" step="0.001" min="0.001" value="${o.qty_produced}" ${off ? 'disabled' : ''}></label>
@@ -1559,6 +1786,7 @@ async function prDetail(o) {
     <p id="oSum"></p><label>Nota<input id="oNotes" value="${esc(o.notes || '')}" ${off ? 'disabled' : ''}></label>
     <div class="row">
       <button type="button" class="btn ghost" id="oSheet">Hoja de lote</button>
+      ${peers.length ? '<button type="button" class="btn ghost" id="oCmp" data-nodelay="1">Comparar</button>' : ''}
       ${off ? '' : `<button class="btn" id="oSave">Guardar cambios</button>${o.status === 'en_proceso' ? '<button class="btn ghost" id="oFin">Finalizar</button>' : ''}<button class="btn ghost" id="oAnu" style="color:var(--bad)">Anular</button>`}
     </div>
     ${off ? '' : `<p class="mut">${o.status === 'completada' ? 'Al guardar, se rehace el consumo en el inventario y se recalcula el costo.' : 'Mientras esté en proceso no se mueve el inventario. Al finalizar se descuentan los materiales con stock y entra el producto terminado.'}</p>`}</div>`);
@@ -1574,6 +1802,7 @@ async function prDetail(o) {
   };
   draw();
   $('#oSheet').onclick = () => run(() => showProdSheet(o, L, pm));
+  if ($('#oCmp') && peers.length) $('#oCmp').onclick = () => run(() => compareProdSheet(o, L, peers, D));
   if (off) return;
   $('#oL').addEventListener('input', (e) => { if (e.target.dataset.a !== undefined) { L[+e.target.dataset.a].act = +e.target.value || 0; sum(); } });
   $('#oL').addEventListener('click', (e) => { if (e.target.dataset.rm !== undefined && L.length > 1) { L.splice(+e.target.dataset.rm, 1); draw(); } });

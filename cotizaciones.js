@@ -10,16 +10,68 @@ function quoteText(d, set, payDetails = '') {
   return docText(quoteDoc(d, set, payDetails), set);
 }
 
+const QH = {q: '', status: 'all'};
+
 async function viewCotizaciones() {
-  const rows = await q(db.from('quotes').select('id,quote_date,valid_until,status,total_usd,exchange_rate,parties(name)').order('id', {ascending: false}).limit(60));
+  const rows = await q(db.from('quotes').select('id,quote_date,valid_until,status,total_usd,exchange_rate,notes,parties(name)').order('id', {ascending: false}).limit(120));
   const hoy = caracasDate(), ST = {abierta: 'Abierta', convertida: 'Vendida', anulada: 'Anulada'};
-  $('#view').innerHTML = `<div class="list" id="qL">${rows.map(r => {
-    const venc = r.status === 'abierta' && r.valid_until && r.valid_until < hoy;
-    return `<button class="item" data-id="${r.id}"><span><b>#${r.id} ${esc(r.parties?.name || 'Cliente general')}</b>
-      <small>${r.quote_date}${r.valid_until ? ' | válida hasta ' + r.valid_until : ''}</small><small>${fmtCur(r.total_usd)} (${fmt(r.total_usd * r.exchange_rate)} Bs)</small></span>
-      <span class="badge ${r.status === 'convertida' ? 'ok' : r.status === 'abierta' && !venc ? 'low' : 'out'}">${venc ? 'Vencida' : ST[r.status]}</span></button>`;
-  }).join('') || '<p class="mut">Aún no hay cotizaciones. Pulsa + para crear la primera.</p>'}</div>
-  <button class="fab" id="qAdd" aria-label="Nueva cotización">+</button>`;
+  const isVenc = (r) => r.status === 'abierta' && r.valid_until && r.valid_until < hoy;
+  const counts = {
+    all: rows.length,
+    abierta: rows.filter(r => r.status === 'abierta' && !isVenc(r)).length,
+    vencida: rows.filter(isVenc).length,
+    convertida: rows.filter(r => r.status === 'convertida').length,
+    anulada: rows.filter(r => r.status === 'anulada').length
+  };
+
+  $('#view').innerHTML = `
+    <div class="card stack" style="margin-bottom:.8rem;gap:.55rem">
+      <input id="qhQ" type="search" placeholder="Buscar cotización por cliente, # o nota..." value="${esc(QH.q)}" style="margin:0">
+      <div class="chips" id="qhSt">
+        <button type="button" data-st="all" class="${QH.status === 'all' ? 'on' : ''}">Todas (${counts.all})</button>
+        <button type="button" data-st="abierta" class="${QH.status === 'abierta' ? 'on' : ''}">Abiertas (${counts.abierta})</button>
+        ${counts.vencida ? `<button type="button" data-st="vencida" class="${QH.status === 'vencida' ? 'on' : ''}">Vencidas (${counts.vencida})</button>` : ''}
+        <button type="button" data-st="convertida" class="${QH.status === 'convertida' ? 'on' : ''}">Vendidas (${counts.convertida})</button>
+        ${counts.anulada ? `<button type="button" data-st="anulada" class="${QH.status === 'anulada' ? 'on' : ''}">Anuladas (${counts.anulada})</button>` : ''}
+      </div>
+      <small class="mut" id="qhSum" style="display:block"></small>
+    </div>
+    <div class="list" id="qL"></div>
+    <button class="fab" id="qAdd" aria-label="Nueva cotización">+</button>`;
+
+  const draw = () => {
+    const t = normTxt(QH.q.trim());
+    const list = rows.filter(r => {
+      const venc = isVenc(r);
+      if (QH.status === 'abierta' && !(r.status === 'abierta' && !venc)) return false;
+      if (QH.status === 'vencida' && !venc) return false;
+      if (QH.status === 'convertida' && r.status !== 'convertida') return false;
+      if (QH.status === 'anulada' && r.status !== 'anulada') return false;
+      if (!t) return true;
+      return normTxt(`#${r.id} ${r.parties?.name || 'Cliente general'} ${r.quote_date || ''} ${r.notes || ''}`).includes(t);
+    });
+
+    const totAct = list.filter(r => r.status !== 'anulada').reduce((a, r) => a + Number(r.total_usd || 0), 0);
+    $('#qhSum').innerHTML = `Mostrando <b>${list.length}</b> ${list.length === 1 ? 'cotización' : 'cotizaciones'}${totAct > 0 ? ` · Total: <b>${fmtCur(totAct)}</b>` : ''}`;
+
+    $('#qL').innerHTML = list.map(r => {
+      const venc = isVenc(r);
+      const showBs = S.bimoneda !== false && Number(r.exchange_rate || 0) > 0;
+      return `<button class="item" data-id="${r.id}"><span><b>#${r.id} ${esc(r.parties?.name || 'Cliente general')}</b>
+        <small>${dmy(r.quote_date)}${r.valid_until ? ' | válida hasta ' + dmy(r.valid_until) : ''}</small>
+        <small>${fmtCur(r.total_usd)}${showBs ? ' (' + fmt(r.total_usd * r.exchange_rate) + ' Bs)' : ''}${r.notes ? ' · ' + esc(r.notes) : ''}</small></span>
+        <span class="badge ${r.status === 'convertida' ? 'ok' : r.status === 'abierta' && !venc ? 'low' : 'out'}">${venc ? 'Vencida' : (ST[r.status] || r.status)}</span></button>`;
+    }).join('') || `<p class="mut">${(t || QH.status !== 'all') ? 'No hay cotizaciones con ese filtro.' : 'Aún no hay cotizaciones. Pulsa + para crear la primera.'}</p>`;
+  };
+  draw();
+
+  $('#qhQ').oninput = (e) => { QH.q = e.target.value; draw(); };
+  $('#qhSt').onclick = (e) => {
+    const b = e.target.closest('[data-st]'); if (!b) return;
+    QH.status = b.dataset.st;
+    document.querySelectorAll('#qhSt button').forEach(x => x.classList.toggle('on', x === b));
+    draw();
+  };
   $('#qAdd').onclick = () => run(() => quoteForm(null));
   $('#qL').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => quoteSheet(+b.dataset.id)); };
 }
