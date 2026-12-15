@@ -136,7 +136,6 @@ async function viewInventario2() {
   if (!hasAnyExpiry) INV.exp = false;
   const cats = [...new Map(rows.filter(x => x.category_id).map(x => [x.category_id, x.category])).entries()];
   const chips = cats.map(([k, v]) => `<button data-t="${k}">${esc(v)}</button>`).join('');
-  const opts = rows.map(s => `<option value="${s.product_id}">${esc(s.name)} (${esc(s.unit)}) — Stock: ${qty(s.stock)}</option>`).join('');
   const mrows = moves.map(m => `<tr><td>${fdate(m.created_at)}</td><td>${esc(m.products?.name)}</td><td>${MOV[m.movement_type]}</td>
     <td>${refLabel(m)}</td><td class="n ${m.quantity > 0 ? 'in' : 'outq'}">${m.quantity > 0 ? '+' : ''}${qty(m.quantity)}</td>
     <td class="n">${m.unit_cost_usd != null ? fmt(m.unit_cost_usd) : '-'}</td><td>${esc(m.notes)}</td></tr>`).join('');
@@ -165,7 +164,11 @@ async function viewInventario2() {
   <div class="card hidden" id="kardex"></div>
   <details class="card" id="movBox"><summary>Registrar movimiento o conteo físico</summary>
     ${rows.length ? `<form id="mForm"><div class="grid">
-      <label>Producto<select name="product_id">${opts}</select></label>
+      <div class="stack" style="gap:.3rem;grid-column:1/-1">
+        <span style="font-size:.85rem;font-weight:600;color:var(--mut)">Producto</span>
+        <input type="hidden" name="product_id" id="mProdId" value="">
+        <div id="mProdPicker"></div>
+      </div>
       <label>Movimiento<select name="kind">
         <option value="in">Entrada / ajuste de ingreso</option>
         <option value="out">Salida o corrección</option>
@@ -231,8 +234,12 @@ async function viewInventario2() {
     if (!form) return;
     const pid = +form.elements.product_id.value;
     const kind = form.elements.kind.value;
-    const p = INV.rows.find(x => x.product_id === pid);
-    if (!p) return;
+    const p = INV.rows.find(x => Number(x.product_id) === pid);
+    if (!p) {
+      if ($('#mModeW')) $('#mModeW').classList.add('hidden');
+      if ($('#mValInfo')) $('#mValInfo').innerHTML = '<span class="mut">Busca y selecciona un producto arriba para ver su stock y costo actual.</span>';
+      return;
+    }
     const curCost = Number(p.avg_cost_usd || 0);
     const curStock = Number(p.stock || 0);
     const costInp = $('#mCost');
@@ -290,9 +297,96 @@ async function viewInventario2() {
     }
   };
 
+  let movPicker = null;
   if (form) {
+    // Buscador compacto de productos para movimientos / conteo físico (sin lista desplegable larga)
+    const mountInvMovePicker = () => {
+      const wrapEl = $('#mProdPicker'), hid = $('#mProdId');
+      if (!wrapEl || !hid) return {setSelected() {}};
+      let openSearch = true;
+      const findRow = (id) => id ? (INV.rows.find(x => String(x.product_id) === String(id)) || null) : null;
+      const subRow = (x) => [x.sku || '', `Stock: ${qty(x.stock)} ${x.unit || 'und'}`, Number(x.avg_cost_usd) > 0 ? `Costo: ${fmtCur(x.avg_cost_usd, 4)}` : ''].filter(Boolean).join(' · ');
+
+      const setSelected = (id, opts = {}) => {
+        const hit = findRow(id);
+        hid.value = hit ? String(hit.product_id) : '';
+        openSearch = !hit;
+        paint();
+        if ($('#mMode')) $('#mMode').value = 'unit';
+        syncMovUI(true);
+        if (hit && opts.focusQty) setTimeout(() => form.elements.qty?.focus(), 40);
+      };
+
+      const paintRes = (qStr = '') => {
+        const resEl = wrapEl.querySelector('.fp-res');
+        if (!resEl) return;
+        const t = normTxt(qStr.trim());
+        if (!t) { resEl.innerHTML = ''; return; }
+        const hits = INV.rows.filter(x => normTxt(`${x.name} ${x.sku || ''} ${x.category || ''}`).includes(t));
+        const shown = hits.slice(0, 6);
+        if (!shown.length) {
+          resEl.innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin productos con esa búsqueda.</small>';
+          return;
+        }
+        resEl.innerHTML = shown.map(x => `<button type="button" class="item fp-opt" data-mpid="${x.product_id}">
+            <span><b>${esc(x.name)}</b><small>${esc(subRow(x))}</small></span>
+            <span class="mut">Elegir</span>
+          </button>`).join('') + (hits.length > shown.length
+          ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${hits.length - shown.length} más · escribe más letras</small>`
+          : '');
+      };
+
+      const paint = () => {
+        const sel = findRow(hid.value);
+        if (sel && !openSearch) {
+          wrapEl.innerHTML = `<div class="fp-sel">
+            <div style="flex:1;min-width:130px">
+              <b>${esc(sel.name)}</b>
+              <small class="mut" style="display:block">${esc(subRow(sel))}</small>
+            </div>
+            <div class="row0" style="gap:.35rem;flex:none">
+              <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+              <button type="button" class="btn ghost fp-clr" data-nodelay="1" title="Quitar selección" aria-label="Quitar producto" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+            </div>
+          </div>`;
+          wrapEl.querySelector('.fp-chg').onclick = () => { openSearch = true; paint(); setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30); };
+          wrapEl.querySelector('.fp-clr').onclick = () => setSelected('');
+        } else {
+          wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.35rem">
+            <div class="row0" style="gap:.4rem">
+              <input type="search" class="fp-q" placeholder="Escribe nombre o código del producto..." autocomplete="off" style="flex:1;margin:0">
+              ${sel ? '<button type="button" class="lnk fp-cancel" style="padding:0 .25rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
+            </div>
+            <div class="list fp-res" style="gap:.35rem"></div>
+          </div>`;
+          const qInp = wrapEl.querySelector('.fp-q');
+          const cBtn = wrapEl.querySelector('.fp-cancel');
+          qInp.oninput = (e) => paintRes(e.target.value);
+          qInp.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const first = wrapEl.querySelector('[data-mpid]');
+              if (first) setSelected(first.dataset.mpid, {focusQty: true});
+            } else if (e.key === 'Escape' && sel) {
+              e.preventDefault();
+              openSearch = false;
+              paint();
+            }
+          });
+          if (cBtn) cBtn.onclick = () => { openSearch = false; paint(); };
+          wrapEl.querySelector('.fp-res').onclick = (e) => {
+            const b = e.target.closest('[data-mpid]');
+            if (b) setSelected(b.dataset.mpid, {focusQty: true});
+          };
+        }
+      };
+
+      paint();
+      return {setSelected};
+    };
+
+    movPicker = mountInvMovePicker();
     syncMovUI(true);
-    form.elements.product_id.onchange = () => { if ($('#mMode')) $('#mMode').value = 'unit'; syncMovUI(true); };
     form.elements.kind.onchange = () => syncMovUI(true);
     if ($('#mMode')) $('#mMode').onchange = () => syncMovUI(true);
     form.elements.qty.oninput = () => syncMovUI(false);
@@ -301,7 +395,8 @@ async function viewInventario2() {
     form.onsubmit = (e) => {
       e.preventDefault();
       const f = new FormData(form), kind = f.get('kind'), rawN = +f.get('qty'), pid = +f.get('product_id');
-      const p = INV.rows.find(x => x.product_id === pid);
+      const p = INV.rows.find(x => Number(x.product_id) === pid);
+      if (!pid || !p) return toast('Busca y selecciona un producto primero', true);
       const upk = (typeof hasMod === 'function' && hasMod('packs') && Number(p?.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
       const usePack = upk > 1 && f.get('qty_mode') === 'pack';
       const mult = usePack ? upk : 1;
@@ -336,15 +431,15 @@ async function viewInventario2() {
     if (b.dataset.kx) run(() => showKardex(b.dataset.kx));
     if (b.dataset.adj && $('#mForm')) {
       $('#movBox').open = true;
-      $('#mForm').elements.product_id.value = b.dataset.adj;
-      syncMovUI(true);
+      if (movPicker) movPicker.setSelected(b.dataset.adj, {focusQty: true});
+      else { $('#mForm').elements.product_id.value = b.dataset.adj; syncMovUI(true); }
       $('#movBox').scrollIntoView({behavior: 'smooth'});
     }
   };
 }
 
 function drawInvTable() {
-  const t = INV.q.toLowerCase();
+  const t = normTxt(INV.q.trim());
   const rows = INV.rows.filter(x => {
     if (INV.type !== 'all' && String(x.category_id) !== INV.type) return false;
     if (INV.low && !x.bajo_minimo) return false;
@@ -352,7 +447,7 @@ function drawInvTable() {
       const eb = expiryBadge(x.expiry_date);
       if (!eb || (eb.state !== 'expired' && eb.state !== 'soon')) return false;
     }
-    return !t || (x.name + ' ' + (x.sku || '')).toLowerCase().includes(t);
+    return !t || normTxt(`${x.name} ${x.sku || ''} ${x.category || ''}`).includes(t);
   });
   const body = rows.map(x => {
     const st = Number(x.stock), mn = Number(x.min_stock);
@@ -474,13 +569,13 @@ async function viewProductos2() {
   };
 
   const draw = () => {
-    const t = PR2.q.trim().toLowerCase();
+    const t = normTxt(PR2.q.trim());
     const filtered = regProds.filter(p => {
       if (PR2.cat !== 'all') {
         const pidCat = (p.category_id == null || !validCatIds.has(String(p.category_id))) ? 'null' : String(p.category_id);
         if (pidCat !== String(PR2.cat)) return false;
       }
-      return !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t);
+      return !t || normTxt(`${p.name} ${p.sku || ''}`).includes(t);
     });
     syncCatUI(filtered.length);
     $('#prList').innerHTML = filtered.map(p => {
@@ -878,8 +973,8 @@ async function viewCombos() {
     <button class="fab" id="cbAdd" aria-label="Nuevo combo">+</button>`;
 
   const draw = () => {
-    const t = CMB.q.trim().toLowerCase();
-    const list = combos.filter(c => !t || (c.name + ' ' + (c.sku || '') + ' ' + comboSummaryText(c, prodMap)).toLowerCase().includes(t));
+    const t = normTxt(CMB.q.trim());
+    const list = combos.filter(c => !t || normTxt(`${c.name} ${c.sku || ''} ${comboSummaryText(c, prodMap)}`).includes(t));
     $('#cbList').innerHTML = list.map(c => {
       const cost = comboCost(c, prodMap);
       const pr = Number(c.sale_price_usd || 0);
@@ -1179,13 +1274,13 @@ async function viewPreciosMasivo() {
   };
 
   const visible = () => {
-    const t = PM.q.trim().toLowerCase();
+    const t = normTxt(PM.q.trim());
     return listAll.filter(p => {
       if (PM.cat !== 'all' && String(p.category_id) !== PM.cat) return false;
       const pr = Number(p.sale_price_usd || 0), c = costOfP(p), mg = curMarginOf(p);
       if (PM.flt === 'low' && !(c > 0 && (pr <= 0 || mg < targetMin - 0.1))) return false;
       if (PM.flt === 'loss' && !(c > 0 && pr < c)) return false;
-      return !t || (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t);
+      return !t || normTxt(`${p.name} ${p.sku || ''}`).includes(t);
     });
   };
 

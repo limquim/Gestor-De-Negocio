@@ -117,10 +117,9 @@ async function viewCompra() {
     placeholder: 'Buscar proveedor por nombre, teléfono o RIF...',
     kindLabel: 'proveedor',
     onCreate: async (prefill) => {
-      const name = prompt('Nombre del proveedor', prefill || '');
-      if (!name || !name.trim()) return null;
-      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
-      const s = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_supplier: true, is_customer: false}).select('id,name,phone,rif').single());
+      const data = await openQuickPartyModal({kind: 'supplier', prefill: prefill || ''});
+      if (!data) return null;
+      const s = await q(db.from('parties').insert({name: data.name, phone: data.phone, rif: data.rif, is_supplier: true, is_customer: false}).select('id,name,phone,rif').single());
       toast(`Proveedor "${s.name}" creado y seleccionado`);
       return s;
     }
@@ -218,8 +217,8 @@ async function viewCompra() {
   if ($('#cCancel')) $('#cCancel').onclick = () => { CV.edit = null; render(); };
 
   $('#cSearch').oninput = (e) => {
-    const t = e.target.value.trim().toLowerCase();
-    $('#cRes').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => `<button class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>Último costo: ${fmtCur(p.last_cost_usd || p.avg_cost_usd)}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
+    const t = normTxt(e.target.value.trim());
+    $('#cRes').innerHTML = t ? (D.products.filter(p => normTxt(`${p.name} ${p.sku || ''}`).includes(t)).slice(0, 6).map(p => `<button class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>Último costo: ${fmtCur(p.last_cost_usd || p.avg_cost_usd)}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
   };
   const addCompraByCode = (code) => {
     const p = findBySku(D.products, code);
@@ -722,8 +721,7 @@ async function viewHistCompras() {
       if (CH.from && r.purchase_date && r.purchase_date < CH.from) return false;
       if (CH.to && r.purchase_date && r.purchase_date > CH.to) return false;
       if (!t) return true;
-      const hay = `#${r.id} ${r.supplier || 'Sin proveedor'} ${r.purchase_date || ''}`.toLowerCase();
-      return hay.includes(t);
+      return normTxt(`#${r.id} ${r.supplier || 'Sin proveedor'} ${r.purchase_date || ''}`).includes(normTxt(t));
     });
 
     const actList = list.filter(r => r.status !== 'anulada');
@@ -769,7 +767,7 @@ async function viewHistCompras() {
       if (CH.from && r.purchase_date && r.purchase_date < CH.from) return false;
       if (CH.to && r.purchase_date && r.purchase_date > CH.to) return false;
       if (!t) return true;
-      return (`#${r.id} ${r.supplier || 'Sin proveedor'} ${r.purchase_date || ''}`).toLowerCase().includes(t);
+      return normTxt(`#${r.id} ${r.supplier || 'Sin proveedor'} ${r.purchase_date || ''}`).includes(normTxt(t));
     });
     if (!list.length) return toast('No hay compras para exportar', true);
     const cc = curCode(), sc = secSym();
@@ -847,9 +845,15 @@ async function purchaseSheet(id) {
   }
   if (!anul) {
     $('#pcAnu').onclick = () => run(async () => {
-      const msg = '¿Anular esta compra? Se descontará del inventario lo recibido y se devolverán a tus cuentas los pagos registrados.';
-      if (!confirm(msg)) return;
-      const reason = prompt('Motivo de la anulación (opcional):') || null;
+      const reason = await openMiniPrompt({
+        title: 'Anular compra ' + idLbl,
+        label: 'Motivo de la anulación (opcional)',
+        placeholder: 'Ej: factura duplicada o error de proveedor',
+        required: false,
+        submitLabel: 'Confirmar anulación',
+        hint: 'Se descontará del inventario lo recibido y se devolverán a tus cuentas los pagos registrados.'
+      });
+      if (reason === null) return;
       try {
         await q(db.rpc('anular_compra', {p_id: id, p_reason: reason ? reason.trim() : null}));
       } catch (err) {

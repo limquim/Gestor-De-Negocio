@@ -17,20 +17,166 @@ function go(t, opts = {}) {
 }
 document.addEventListener('click', (e) => { const g = e.target.closest('[data-go]'); if (g) go(g.dataset.go); });
 
+function syncBodyModalLock() {
+  const sh = $('#sheet');
+  const mm = $('#miniModal');
+  const anyOpen = (sh && !sh.classList.contains('hidden')) || (mm && !mm.classList.contains('hidden'));
+  document.body.classList.toggle('modal-open', !!anyOpen);
+}
+
 function openSheet(title, html) {
   let s = $('#sheet');
   if (!s) { s = document.createElement('div'); s.id = 'sheet'; document.body.appendChild(s); }
-  s.innerHTML = `<div class="sheet-bg" data-close="1"></div><div class="sheet-box"><div class="title-row"><h2>${title}</h2><button class="lnk" data-close="1">Cerrar</button></div>${html}</div>`;
+  const cleanLbl = String(title || '').replace(/<[^>]+>/g, '').trim() || 'Ventana';
+  s.innerHTML = `<div class="sheet-bg" data-close="1"></div><div class="sheet-box" role="dialog" aria-modal="true" aria-label="${esc(cleanLbl)}"><div class="title-row"><h2>${title}</h2><button type="button" class="lnk" data-close="1" aria-label="Cerrar ventana">Cerrar</button></div>${html}</div>`;
   s.classList.remove('hidden');
   s.onclick = (e) => { if (e.target.dataset.close) closeSheet(); };
+  if (typeof enhanceDecimalInputs === 'function') enhanceDecimalInputs(s);
+  syncBodyModalLock();
+  setTimeout(() => {
+    const af = s.querySelector('[autofocus]');
+    if (af && typeof af.focus === 'function') af.focus();
+  }, 45);
 }
-function closeSheet() { $('#sheet')?.classList.add('hidden'); }
+function closeSheet() {
+  $('#sheet')?.classList.add('hidden');
+  syncBodyModalLock();
+}
+
+// ---------- Mini diálogo apilable (#miniModal): se abre encima de #sheet sin perder formularios ----------
+let _miniModalResolve = null;
+function closeMiniModal(result = null) {
+  const m = $('#miniModal');
+  if (m) {
+    m.classList.add('hidden');
+    m.innerHTML = '';
+  }
+  const fn = _miniModalResolve;
+  _miniModalResolve = null;
+  syncBodyModalLock();
+  if (typeof fn === 'function') fn(result);
+}
+
+function openMiniPrompt({
+  title = 'Ingresar dato',
+  label = 'Valor',
+  value = '',
+  placeholder = '',
+  type = 'text',
+  step = 'any',
+  inputmode = '',
+  required = true,
+  submitLabel = 'Guardar',
+  hint = ''
+} = {}) {
+  return new Promise((resolve) => {
+    if (_miniModalResolve) closeMiniModal(null);
+    _miniModalResolve = resolve;
+    let m = $('#miniModal');
+    if (!m) { m = document.createElement('div'); m.id = 'miniModal'; m.className = 'mini-modal hidden'; document.body.appendChild(m); }
+    const im = inputmode || (type === 'number' ? (step === '1' ? 'numeric' : 'decimal') : type === 'tel' ? 'tel' : '');
+    m.innerHTML = `<div class="mini-modal-bg" data-mclose="1"></div>
+      <div class="mini-modal-box" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="title-row"><h2>${esc(title)}</h2><button type="button" class="lnk" data-mclose="1" aria-label="Cerrar">Cerrar</button></div>
+        <form id="mmPromptForm" class="stack">
+          ${hint ? `<p class="mut" style="margin:0;font-size:.86rem;line-height:1.4">${esc(hint)}</p>` : ''}
+          <label>${esc(label)}
+            <input name="val" type="${esc(type)}" ${type === 'number' ? `step="${esc(step)}"` : ''} ${im ? `inputmode="${esc(im)}"` : ''} value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? 'required' : ''} autocomplete="off" autofocus>
+          </label>
+          <div class="row" style="margin:0">
+            <button type="submit" class="btn" data-nodelay="1">${esc(submitLabel)}</button>
+            <button type="button" class="btn ghost" data-mclose="1">Cancelar</button>
+          </div>
+        </form>
+      </div>`;
+    m.classList.remove('hidden');
+    m.onclick = (e) => { if (e.target.dataset.mclose) closeMiniModal(null); };
+    syncBodyModalLock();
+    const inp = m.querySelector('input[name="val"]');
+    setTimeout(() => { if (inp) { inp.focus(); if (inp.select) inp.select(); } }, 45);
+    m.querySelector('#mmPromptForm').onsubmit = (e) => {
+      e.preventDefault();
+      const raw = inp ? inp.value : '';
+      if (required && !String(raw).trim()) return;
+      closeMiniModal(raw);
+    };
+  });
+}
+
+function openQuickPartyModal({kind = 'customer', prefill = ''} = {}) {
+  const isSup = kind === 'supplier';
+  const lbl = isSup ? 'proveedor' : 'cliente';
+  return new Promise((resolve) => {
+    if (_miniModalResolve) closeMiniModal(null);
+    _miniModalResolve = resolve;
+    let m = $('#miniModal');
+    if (!m) { m = document.createElement('div'); m.id = 'miniModal'; m.className = 'mini-modal hidden'; document.body.appendChild(m); }
+    m.innerHTML = `<div class="mini-modal-bg" data-mclose="1"></div>
+      <div class="mini-modal-box" role="dialog" aria-modal="true" aria-label="Nuevo ${esc(lbl)}">
+        <div class="title-row"><h2>Nuevo ${esc(lbl)}</h2><button type="button" class="lnk" data-mclose="1" aria-label="Cerrar">Cerrar</button></div>
+        <form id="mmPartyForm" class="stack">
+          <label>Nombre del ${esc(lbl)}
+            <input name="name" value="${esc(prefill)}" placeholder="${isSup ? 'Ej: Distribuidora Central' : 'Ej: María Pérez'}" required autocomplete="off" autofocus>
+          </label>
+          <label>Teléfono / WhatsApp (opcional)
+            <input name="phone" type="tel" inputmode="tel" placeholder="Ej: 0414-0000000" autocomplete="tel">
+          </label>
+          <label>RIF / Cédula (opcional)
+            <input name="rif" placeholder="${isSup ? 'Ej: J-12345678-9' : 'Ej: V-18500123'}" autocomplete="off">
+          </label>
+          <div class="row" style="margin:0">
+            <button type="submit" class="btn" data-nodelay="1">Crear ${esc(lbl)}</button>
+            <button type="button" class="btn ghost" data-mclose="1">Cancelar</button>
+          </div>
+        </form>
+      </div>`;
+    m.classList.remove('hidden');
+    m.onclick = (e) => { if (e.target.dataset.mclose) closeMiniModal(null); };
+    syncBodyModalLock();
+    const nInp = m.querySelector('input[name="name"]');
+    const pInp = m.querySelector('input[name="phone"]');
+    setTimeout(() => {
+      if (prefill && pInp) pInp.focus();
+      else if (nInp) nInp.focus();
+    }, 45);
+    m.querySelector('#mmPartyForm').onsubmit = (e) => {
+      e.preventDefault();
+      const el = e.target.elements;
+      const name = el.name.value.trim();
+      if (!name) return;
+      closeMiniModal({
+        name,
+        phone: el.phone.value.trim() || null,
+        rif: el.rif.value.trim() || null
+      });
+    };
+  });
+}
+
+// Tecla Escape: cierra el diálogo superior activo (#miniModal > escáner > tutorial > #sheet)
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  const mm = $('#miniModal');
+  if (mm && !mm.classList.contains('hidden')) { closeMiniModal(null); return; }
+  const scanM = $('#scanModal');
+  if (scanM && !scanM.classList.contains('hidden')) { if (typeof closeScanner === 'function') closeScanner(); return; }
+  const tm = $('#tutModal');
+  if (tm && !tm.classList.contains('hidden')) { if (typeof closeTutorial === 'function') closeTutorial(); return; }
+  const sh = $('#sheet');
+  if (sh && !sh.classList.contains('hidden')) { closeSheet(); }
+});
 
 const withSubs = (key, opts, fns) => async () => {
   const cur = SUB[key] && opts[SUB[key]] ? SUB[key] : Object.keys(opts)[0];
   await fns[cur]();
   $('#view').insertAdjacentHTML('afterbegin', `<div class="chips sub" id="subChips">${Object.entries(opts).map(([k, v]) => `<button data-s="${k}" class="${k === cur ? 'on' : ''}">${v}</button>`).join('')}</div>`);
   $('#subChips').onclick = (e) => { const b = e.target.closest('button'); if (b) { SUB[key] = b.dataset.s; render(); } };
+  requestAnimationFrame(() => {
+    const activeChip = $('#subChips button.on');
+    if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+      activeChip.scrollIntoView({behavior: 'smooth', inline: 'center', block: 'nearest'});
+    }
+  });
 };
 const page = (title, fn, back = true) => async () => {
   await fn();
@@ -189,6 +335,14 @@ document.addEventListener('click', (e) => {
   window.addEventListener('popstate', () => {
     if (allowingExit) return;
 
+    // 0. Si el mini-diálogo apilable está abierto, cerrarlo primero sin tocar el formulario debajo
+    const mm = document.querySelector('#miniModal');
+    if (mm && !mm.classList.contains('hidden')) {
+      closeMiniModal(null);
+      armGuard();
+      return;
+    }
+
     // 1. Si el escáner de cámara está abierto, cerrarlo primero
     const scanM = document.querySelector('#scanModal');
     if (scanM && !scanM.classList.contains('hidden')) {
@@ -294,16 +448,16 @@ async function openGlobalSearch() {
 
   const draw = () => {
     const raw = ($('#gsIn')?.value || '').trim();
-    const t = raw.toLowerCase();
+    const t = normTxt(raw);
     const cleanNum = raw.replace(/^#/, '');
     if (!t) {
       $('#gsRes').innerHTML = `<p class="mut" style="margin:0">Escribe el nombre o código de un <b>producto</b>, un <b>cliente/proveedor</b> o un <b>número de venta</b> (ej: #12). También puedes escanear un código de barras.</p>`;
       return;
     }
 
-    const hitP = prods.filter(p => (p.name + ' ' + (p.sku || '') + ' ' + (p.product_categories?.name || '')).toLowerCase().includes(t)).slice(0, 6);
-    const hitC = canDir ? parties.filter(p => (p.name + ' ' + (p.phone || '') + ' ' + (p.rif || '')).toLowerCase().includes(t)).slice(0, 5) : [];
-    const hitS = sales.filter(s => (String(s.id) === cleanNum) || (`#${s.id} ${s.customer || ''}`).toLowerCase().includes(t)).slice(0, 4);
+    const hitP = prods.filter(p => normTxt(`${p.name} ${p.sku || ''} ${p.product_categories?.name || ''}`).includes(t)).slice(0, 6);
+    const hitC = canDir ? parties.filter(p => normTxt(`${p.name} ${p.phone || ''} ${p.rif || ''}`).includes(t)).slice(0, 5) : [];
+    const hitS = sales.filter(s => (String(s.id) === cleanNum) || normTxt(`#${s.id} ${s.customer || ''}`).includes(t)).slice(0, 4);
 
     let html = '';
     if (hitP.length) {

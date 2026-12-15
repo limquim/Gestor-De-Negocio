@@ -53,10 +53,10 @@ function formatPickerSub(p, mode = 'manufacture', st = null) {
 }
 
 function searchProdMatches(products, query, mode = 'manufacture', limit = 6) {
-  const t = String(query || '').trim().toLowerCase();
+  const t = normTxt(String(query || '').trim());
   if (!t) return {shown: [], total: 0};
   const sorted = sortProductsByRole(products, mode);
-  const hits = sorted.filter(p => `${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`.toLowerCase().includes(t));
+  const hits = sorted.filter(p => normTxt(`${p.name || ''} ${p.sku || ''} ${p.product_categories?.name || ''}`).includes(t));
   return {shown: hits.slice(0, limit), total: hits.length};
 }
 
@@ -320,11 +320,11 @@ async function viewFormulas() {
     <button class="fab" id="fAdd" aria-label="Nueva fórmula">+</button>`;
 
   const draw = () => {
-    const t = FM.q.trim().toLowerCase();
+    const t = normTxt(FM.q.trim());
     const list = recipes.filter(r => {
       if (!t) return true;
       const fp = pm[r.product_id];
-      return `${r.name || ''} ${fp?.name || ''} ${r.batch_label || ''} ${r.notes || ''}`.toLowerCase().includes(t);
+      return normTxt(`${r.name || ''} ${fp?.name || ''} ${r.batch_label || ''} ${r.notes || ''}`).includes(t);
     });
     $('#fList').innerHTML = list.map(r => {
       const tot = r.recipe_items.reduce((a, i) => a + i.quantity * costOf(pm, i.product_id), 0), u = tot / r.yield_qty, fp = pm[r.product_id], pr = Number(fp?.sale_price_usd || 0);

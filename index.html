@@ -96,6 +96,34 @@ th.n{text-align:right}
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const normTxt = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function enhanceDecimalInputs(root = document) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('input[type="number"]:not([inputmode])').forEach(inp => {
+    const st = String(inp.getAttribute('step') || '').trim();
+    inp.setAttribute('inputmode', st === '1' ? 'numeric' : 'decimal');
+  });
+}
+if (typeof MutationObserver !== 'undefined') {
+  const _numObs = new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.addedNodes) {
+        if (n && n.nodeType === 1) {
+          if (n.matches && n.matches('input[type="number"]:not([inputmode])')) {
+            const st = String(n.getAttribute('step') || '').trim();
+            n.setAttribute('inputmode', st === '1' ? 'numeric' : 'decimal');
+          }
+          if (n.querySelectorAll) enhanceDecimalInputs(n);
+        }
+      }
+    }
+  });
+  if (document.body) _numObs.observe(document.body, {childList: true, subtree: true});
+  else document.addEventListener('DOMContentLoaded', () => {
+    enhanceDecimalInputs(document);
+    _numObs.observe(document.body, {childList: true, subtree: true});
+  });
+}
 const fmt = (n, d = 2) => Number(n || 0).toLocaleString('es-VE', {minimumFractionDigits: d, maximumFractionDigits: d});
 const qty = (n) => Number(n || 0).toLocaleString('es-VE', {maximumFractionDigits: 3});
 const caracasDate = () => new Date().toLocaleDateString('en-CA', {timeZone: 'America/Caracas'});

@@ -100,9 +100,9 @@ async function viewPedidos() {
         if (ORD.f === 'activos' && !['pendiente', 'preparacion', 'listo'].includes(r.status)) return false;
         if (ORD.f !== 'activos' && r.status !== ORD.f) return false;
         if (!t) return true;
-        const cname = (r.customer_name || r.parties?.name || '').toLowerCase();
-        const itTxt = (itemsByOrder[r.id] || []).join(' ').toLowerCase();
-        return (`#${r.id} ${cname} ${r.notes || ''} ${itTxt}`).toLowerCase().includes(t);
+        const cname = r.customer_name || r.parties?.name || '';
+        const itTxt = (itemsByOrder[r.id] || []).join(' ');
+        return normTxt(`#${r.id} ${cname} ${r.notes || ''} ${itTxt}`).includes(normTxt(t));
       })
       .sort((a, b) => {
         if (ORD.f === 'activos') {
@@ -398,10 +398,9 @@ async function orderForm(id) {
     placeholder: 'Buscar cliente registrado por nombre, teléfono o RIF...',
     kindLabel: 'cliente',
     onCreate: async (prefill) => {
-      const name = prompt('Nombre del cliente', prefill || '');
-      if (!name || !name.trim()) return null;
-      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
-      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif').single());
+      const data = await openQuickPartyModal({kind: 'customer', prefill: prefill || ''});
+      if (!data) return null;
+      const c = await q(db.from('parties').insert({name: data.name, phone: data.phone, rif: data.rif, is_customer: true, is_supplier: false}).select('id,name,phone,rif').single());
       toast(`Cliente "${c.name}" creado y seleccionado`);
       return c;
     },
@@ -446,8 +445,8 @@ async function orderForm(id) {
   };
 
   $('#oS').oninput = (e) => {
-    const t = e.target.value.trim().toLowerCase();
-    $('#oR').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p =>
+    const t = normTxt(e.target.value.trim());
+    $('#oR').innerHTML = t ? (D.products.filter(p => normTxt(`${p.name} ${p.sku || ''}`).includes(t)).slice(0, 6).map(p =>
       `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(p.sale_price_usd)}</small></span><span class="mut">+</span></button>`
     ).join('') || '<p class="mut">Sin resultados.</p>') : '';
   };

@@ -144,9 +144,14 @@ function bindQuickAccountHelpers(formEl) {
 
   if (addTypeBtn && typeSel) {
     addTypeBtn.onclick = () => run(async () => {
-      const name = prompt('Nombre del nuevo tipo de cuenta (ej: Billetera digital, Cripto, Caja chica):');
-      if (!name || !name.trim()) return;
-      const ins = await q(db.from('account_types').insert({name: name.trim(), active: true}).select('id,name').single());
+      const name = await openMiniPrompt({
+        title: 'Nuevo tipo de cuenta',
+        label: 'Nombre del tipo de cuenta',
+        placeholder: 'Ej: Billetera digital, Cripto, Caja chica',
+        submitLabel: 'Crear tipo'
+      });
+      if (!name || !String(name).trim()) return;
+      const ins = await q(db.from('account_types').insert({name: String(name).trim(), active: true}).select('id,name').single());
       typeSel.insertAdjacentHTML('beforeend', `<option value="${ins.id}">${esc(ins.name)}</option>`);
       typeSel.value = String(ins.id);
       toast(`Tipo "${ins.name}" creado`);
@@ -238,10 +243,23 @@ async function accSheet(a, D, allAccs) {
   }
   $('#aEdit').onclick = () => accForm(a, D);
   $('#aCap').onclick = () => capitalForm(allAccs || [a], a.id);
-  $('#aAdj').onclick = () => {
-    const v = prompt(`Saldo real que hay hoy en ${a.name} (${a.currency}):`, a.balance); if (v === null || v === '') return;
-    run(async () => { await q(db.rpc('registrar_ajuste_cuenta', {p_account_id: a.id, p_new_balance: num(v), p_note: null})); closeSheet(); toast('Saldo ajustado'); render(); });
-  };
+  $('#aAdj').onclick = () => run(async () => {
+    const v = await openMiniPrompt({
+      title: `Ajustar saldo · ${a.name}`,
+      label: `Saldo real que hay hoy (${a.currency})`,
+      value: String(a.balance ?? 0),
+      type: 'number',
+      step: '0.01',
+      inputmode: 'decimal',
+      submitLabel: 'Ajustar saldo',
+      hint: `Saldo actual en sistema: ${money(a.balance, a.currency)}. Se registrará un ajuste automático por la diferencia.`
+    });
+    if (v === null || String(v).trim() === '') return;
+    await q(db.rpc('registrar_ajuste_cuenta', {p_account_id: a.id, p_new_balance: num(v), p_note: null}));
+    closeSheet();
+    toast('Saldo ajustado');
+    render();
+  });
 }
 
 function accForm(a, D) {
@@ -742,11 +760,11 @@ async function viewGastos() {
     <button class="fab" id="gAdd" aria-label="Nuevo gasto">+</button>`;
 
   const drawG = () => {
-    const t = GF.q.toLowerCase();
+    const t = normTxt(GF.q.trim());
     const list = rows.filter(g =>
       (GF.acc === 'all' || String(g.account_id) === GF.acc) &&
       (GF.type === 'all' || String(g.expense_type_id) === GF.type) &&
-      (!t || ((g.description || '') + ' ' + (g.expense_types?.name || '') + ' ' + (g.accounts?.name || '')).toLowerCase().includes(t))
+      (!t || normTxt(`${g.description || ''} ${g.expense_types?.name || ''} ${g.accounts?.name || ''}`).includes(t))
     );
     const tot = list.filter(g => g.status !== 'anulado').reduce((s, g) => s + +g.amount_usd, 0);
     $('#gSum').innerHTML = `Mostrando <b>${list.length}</b> gastos | Total activo: <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''}`;

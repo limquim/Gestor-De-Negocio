@@ -190,7 +190,7 @@ async function viewDir(key) {
     ${c.noAdd ? '<p class="mut" style="margin-top:.8rem">Para crear un usuario nuevo usa Supabase (Authentication &gt; Users). Aquí le asignas su rol.</p>' : '<button class="fab" id="dAdd" aria-label="Agregar">+</button>'}`;
 
   const draw = () => {
-    const t = DIR_STATE.q.trim().toLowerCase();
+    const t = normTxt(DIR_STATE.q.trim());
     const list = rows.filter(r => {
       if (isParties) {
         if (DIR_STATE.pType === 'cli' && !r.is_customer) return false;
@@ -203,7 +203,7 @@ async function viewDir(key) {
         if (DIR_STATE.tCat === 'marketing' && tc !== 'marketing' && tc !== 'ambos') return false;
       }
       if (!t) return true;
-      return (String(c.title(r) || '') + ' ' + String(c.sub(r) || '') + ' ' + String(r.rif || '') + ' ' + String(r.phone || '') + ' ' + String(r.email || '')).toLowerCase().includes(t);
+      return normTxt(`${c.title(r) || ''} ${c.sub(r) || ''} ${r.rif || ''} ${r.phone || ''} ${r.email || ''}`).includes(t);
     });
     $('#dCount').textContent = `Mostrando ${list.length} de ${rows.length} ${rows.length === 1 ? 'registro' : 'registros'}`;
     $('#dList').innerHTML = list.map(r => {

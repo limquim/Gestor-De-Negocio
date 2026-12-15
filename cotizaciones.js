@@ -122,10 +122,9 @@ async function quoteForm(id) {
     placeholder: 'Buscar cliente por nombre, teléfono o RIF...',
     kindLabel: 'cliente',
     onCreate: async (prefill) => {
-      const name = prompt('Nombre del cliente', prefill || '');
-      if (!name || !name.trim()) return null;
-      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
-      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
+      const data = await openQuickPartyModal({kind: 'customer', prefill: prefill || ''});
+      if (!data) return null;
+      const c = await q(db.from('parties').insert({name: data.name, phone: data.phone, rif: data.rif, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
       toast(`Cliente "${c.name}" creado y seleccionado`);
       return c;
     },
@@ -136,8 +135,8 @@ async function quoteForm(id) {
     }
   });
   $('#qS').oninput = (e) => {
-    const t = e.target.value.trim().toLowerCase(), pl = curQList();
-    $('#qR').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(priceWithList(p.sale_price_usd, pl, p.id))}${pl ? ' (' + esc(pl.name) + ')' : ''}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
+    const t = normTxt(e.target.value.trim()), pl = curQList();
+    $('#qR').innerHTML = t ? (D.products.filter(p => normTxt(`${p.name} ${p.sku || ''}`).includes(t)).slice(0, 6).map(p => `<button type="button" class="item" data-add="${p.id}"><span><b>${esc(p.name)}</b><small>${fmtCur(priceWithList(p.sale_price_usd, pl, p.id))}${pl ? ' (' + esc(pl.name) + ')' : ''}</small></span><span class="mut">+</span></button>`).join('') || '<p class="mut">Sin resultados.</p>') : '';
   };
   const addQuoteByCode = (code) => {
     const p = findBySku(D.products, code);

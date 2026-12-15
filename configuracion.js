@@ -411,9 +411,9 @@ async function viewConfiguracion() {
     <div id="cfgHub"></div>`;
 
   const drawHub = () => {
-    const t = CFG_STATE.q.trim().toLowerCase();
+    const t = normTxt(CFG_STATE.q.trim());
     const html = GROUPS.map(g => {
-      const items = g.items.filter(it => !t || (it.name + ' ' + it.desc + ' ' + g.title).toLowerCase().includes(t));
+      const items = g.items.filter(it => !t || normTxt(`${it.name} ${it.desc} ${g.title}`).includes(t));
       if (!items.length) return '';
       return `<div class="cfg-sec">
         <h2 class="sec" style="margin-top:.9rem">${esc(g.title)}</h2>

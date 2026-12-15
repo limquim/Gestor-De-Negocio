@@ -391,10 +391,9 @@ async function viewVenta() {
     placeholder: 'Buscar cliente por nombre, teléfono o RIF...',
     kindLabel: 'cliente',
     onCreate: async (prefill) => {
-      const name = prompt('Nombre del cliente', prefill || '');
-      if (!name || !name.trim()) return null;
-      const phone = prompt('Teléfono / WhatsApp (opcional)') || null;
-      const c = await q(db.from('parties').insert({name: name.trim(), phone: phone ? phone.trim() : null, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
+      const data = await openQuickPartyModal({kind: 'customer', prefill: prefill || ''});
+      if (!data) return null;
+      const c = await q(db.from('parties').insert({name: data.name, phone: data.phone, rif: data.rif, is_customer: true, is_supplier: false}).select('id,name,phone,rif,price_list_id').single());
       toast(`Cliente "${c.name}" creado y seleccionado`);
       return c;
     },
@@ -410,8 +409,8 @@ async function viewVenta() {
     }
   });
   $('#vSearch').oninput = (e) => {
-    const t = e.target.value.trim().toLowerCase(), pl = curPriceList();
-    $('#vRes').innerHTML = t ? (D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(t)).slice(0, 6).map(p => {
+    const t = normTxt(e.target.value.trim()), pl = curPriceList();
+    $('#vRes').innerHTML = t ? (D.products.filter(p => normTxt(`${p.name} ${p.sku || ''}`).includes(t)).slice(0, 6).map(p => {
       const pr = priceWithList(p.sale_price_usd, pl, p.id);
       let stInfo = '';
       if (p.is_combo) {
@@ -446,7 +445,7 @@ async function viewVenta() {
   bindEnterSku($('#vSearch'), (code) => {
     const r = addProdByCode(code);
     if (r.ok) { scanBeep(true); toast(r.msg); $('#vSearch').value = ''; $('#vRes').innerHTML = ''; return true; }
-    const hits = D.products.filter(p => (p.name + ' ' + (p.sku || '')).toLowerCase().includes(code.toLowerCase()));
+    const hits = D.products.filter(p => normTxt(`${p.name} ${p.sku || ''}`).includes(normTxt(code)));
     if (hits.length === 1) {
       const p = hits[0], ex = V.cart.find(c => c.pid === p.id);
       if (ex) ex.qty++; else V.cart.push(line(p.id, 1));
@@ -533,19 +532,25 @@ async function viewVenta() {
     if ($('#vOrdLoadDep')) $('#vOrdLoadDep').onclick = () => pushOrdAmt(ordDep, `Abono Pedido #${od.o.id}`);
   }
   if ($('#vHold')) {
-    $('#vHold').onclick = () => {
+    $('#vHold').onclick = () => run(async () => {
       if (!V.cart.length) return toast('Agrega productos antes de pausar la venta', true);
       const t = calc();
       const custName = custPicker.getSelected()?.name || '';
       const defLbl = custName || (`Cliente #${getHeldSales().length + 1}`);
-      const lbl = prompt('Etiqueta para identificar esta venta en espera:', defLbl);
+      const lbl = await openMiniPrompt({
+        title: 'Dejar venta en espera',
+        label: 'Etiqueta para identificar esta venta',
+        value: defLbl,
+        placeholder: 'Ej: Mesa 3 o nombre del cliente',
+        submitLabel: 'Pausar venta'
+      });
       if (lbl === null) return;
       const now = new Date();
       const hhmm = now.toLocaleTimeString('es-VE', {hour: '2-digit', minute: '2-digit'});
       const list = getHeldSales();
       list.unshift({
         id: Date.now(),
-        label: lbl.trim() || defLbl,
+        label: String(lbl).trim() || defLbl,
         time: hhmm,
         total: Math.round(t.total * 100) / 100,
         cust: $('#vCust').value || '',
@@ -558,7 +563,7 @@ async function viewVenta() {
       saveHeldSales(list);
       toast('Venta guardada en espera');
       render();
-    };
+    });
   }
   if ($('#vHeldBox')) {
     $('#vHeldBox').onclick = (e) => {
@@ -667,8 +672,7 @@ async function viewHistVentas() {
       if (VH.from && r.sale_date && r.sale_date < VH.from) return false;
       if (VH.to && r.sale_date && r.sale_date > VH.to) return false;
       if (!t) return true;
-      const hay = `#${r.id} ${r.customer || 'Cliente general'} ${r.sale_date || ''}`.toLowerCase();
-      return hay.includes(t);
+      return normTxt(`#${r.id} ${r.customer || 'Cliente general'} ${r.sale_date || ''}`).includes(normTxt(t));
     });
 
     const actList = list.filter(r => r.status !== 'anulada');
@@ -715,7 +719,7 @@ async function viewHistVentas() {
       if (VH.from && r.sale_date && r.sale_date < VH.from) return false;
       if (VH.to && r.sale_date && r.sale_date > VH.to) return false;
       if (!t) return true;
-      return (`#${r.id} ${r.customer || 'Cliente general'} ${r.sale_date || ''}`).toLowerCase().includes(t);
+      return normTxt(`#${r.id} ${r.customer || 'Cliente general'} ${r.sale_date || ''}`).includes(normTxt(t));
     });
     if (!list.length) return toast('No hay ventas para exportar', true);
     const cc = curCode(), sc = secSym();
