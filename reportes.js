@@ -132,18 +132,19 @@ async function viewReportes() {
   };
 
   const loansOn = typeof hasMod === 'function' && hasMod('loans');
-  const [r, histBs, accs, stock, mv, allPays, set, catSales, prodsCat, catsList, loansList] = await Promise.all([
+  const [r, histBs, accs, stock, mv, allPays, set, catSales, prodsCat, catsList, loansList, actRets] = await Promise.all([
     q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
     calcHistoricalBs(from, to),
     q(db.from('cuentas_saldo').select('name,balance,currency').eq('active', true).order('id')),
     q(db.from('stock_actual').select('valor_usd')),
     q(db.from('account_movements').select('kind,amount,accounts(name,currency)').gte('created_at', from + 'T00:00:00-04:00').lte('created_at', to + 'T23:59:59-04:00')),
-    db.from('payments').select('*').order('id', {ascending: false}).limit(800).then(x => x.error ? [] : (x.data || [])),
+    db.from('payments').select('*').order('id', {ascending: false}).limit(2000).then(x => x.error ? [] : (x.data || [])),
     q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({})),
-    q(db.from('sales').select('id,subtotal_usd,discount_usd,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
+    q(db.from('sales').select('id,subtotal_usd,discount_usd,total_usd,sale_date,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
     q(db.from('products').select('id,category_id,avg_cost_usd,manual_cost_usd')),
     q(db.from('product_categories').select('id,name')),
-    loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || [])) : Promise.resolve([])
+    loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || [])) : Promise.resolve([]),
+    db.from('sale_returns').select('sale_id,total_usd,refund_usd,status').eq('status', 'activa').then(x => x.error ? [] : (x.data || []))
   ]);
   const _lRemR = (l) => typeof loanRemainingUsd === 'function' ? loanRemainingUsd(l) : Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0));
   const loansPayUsd = (loansList || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + _lRemR(l), 0);
@@ -184,23 +185,55 @@ async function viewReportes() {
   }
   const saleInfo = new Map(salesMeta.map(x => [x.id, x]));
   const byMethodMap = {};
-  let cobrosPerUsd = 0;
+  let cobrosPerUsd = 0, cobroMismoPerUsd = 0, cobroPrevPerUsd = 0;
+  const paidUntilToBySale = {}, paidPostBySale = {};
   allPays.forEach(p => {
     if (!p.sale_id || !(+p.amount > 0)) return;
     const si = saleInfo.get(p.sale_id);
     if (si && si.status === 'anulada') return;
     const pDay = toCaracasDay(p.paid_at || p.payment_date || p.created_at || si?.sale_date);
-    if (!pDay || pDay < from || pDay > to) return;
+    if (!pDay) return;
+    const amtUsd = +p.amount_usd || 0;
+    const sidNum = Number(p.sale_id);
+    if (catSaleMap.has(sidNum)) {
+      if (pDay <= to) paidUntilToBySale[sidNum] = (paidUntilToBySale[sidNum] || 0) + amtUsd;
+      else paidPostBySale[sidNum] = (paidPostBySale[sidNum] || 0) + amtUsd;
+    }
+    if (pDay < from || pDay > to) return;
     const k = p.method || 'otro';
     const m = byMethodMap[k] || (byMethodMap[k] = {name: METHODS[k] || k, count: 0, usd: 0, origUsd: 0, origVes: 0});
     m.count++;
-    m.usd += +p.amount_usd || 0;
+    m.usd += amtUsd;
     if (p.currency === 'USD') m.origUsd += +p.amount || 0;
     else m.origVes += +p.amount || 0;
-    cobrosPerUsd += +p.amount_usd || 0;
+    cobrosPerUsd += amtUsd;
+    const sDay = toCaracasDay(si?.sale_date || pDay);
+    if (catSaleMap.has(sidNum) || (sDay >= from && sDay <= to)) cobroMismoPerUsd += amtUsd;
+    else cobroPrevPerUsd += amtUsd;
   });
   const byMethod = Object.values(byMethodMap).sort((a, b) => b.usd - a.usd);
   const maxMet = Math.max(0, ...byMethod.map(x => x.usd));
+
+  // Ventas facturadas vs. cobranza efectiva del período
+  const retCredBySale = {};
+  (actRets || []).forEach(rt => {
+    const sidNum = Number(rt.sale_id);
+    const cred = Math.max(0, Number(rt.total_usd || 0) - Number(rt.refund_usd || 0));
+    if (cred > 0) retCredBySale[sidNum] = (retCredBySale[sidNum] || 0) + cred;
+  });
+  let vendidoPerUsd = 0, creditoGenPerUsd = 0, creditoPendHoyUsd = 0;
+  catSales.forEach(s => {
+    const sidNum = Number(s.id);
+    const netTot = Math.max(0, Number(s.total_usd || 0) - (retCredBySale[sidNum] || 0));
+    const pUntil = paidUntilToBySale[sidNum] || 0;
+    const pPost = paidPostBySale[sidNum] || 0;
+    vendidoPerUsd += netTot;
+    creditoGenPerUsd += Math.max(0, netTot - pUntil);
+    creditoPendHoyUsd += Math.max(0, netTot - (pUntil + pPost));
+  });
+  const cobradoDespuesUsd = Math.max(0, creditoGenPerUsd - creditoPendHoyUsd);
+  const pctCobroMismo = vendidoPerUsd > 0.01 ? Math.min(100, Math.round((cobroMismoPerUsd / vendidoPerUsd) * 100)) : 0;
+  const pctEfectividad = vendidoPerUsd > 0.01 ? Math.round((cobrosPerUsd / vendidoPerUsd) * 100) : 0;
 
   const sueldos = Number(r.sueldos || 0), showSueldos = sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
   const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos - sueldos, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
@@ -251,6 +284,21 @@ async function viewReportes() {
     <p class="mut" style="margin-bottom:0">${r.num_ventas} ventas | Ticket promedio ${U(r.num_ventas ? r.ingresos / r.num_ventas : 0)}<br>
       IVA cobrado (no es ganancia): ${U(r.iva)} | Compras del período: ${U(r.compras)}
       ${histBs.ok ? '<br><small>Los <b>Bs hist.</b> usan la tasa exacta del día de cada operación (no cambian si sube el dólar mañana).</small>' : ''}</p>
+  </div>
+
+  <div class="card"><h2>Ventas vs. Cobranza efectiva</h2>
+    ${L('Vendido en el período (total)', U(vendidoPerUsd))}
+    ${L(`Ya cobrado de estas ventas${vendidoPerUsd > 0.01 ? ` (${pctCobroMismo}%)` : ''}`, U(cobroMismoPerUsd), cobroMismoPerUsd > 0.01 ? 'pos' : '')}
+    ${L('Quedó a crédito de este período', U(creditoGenPerUsd), creditoGenPerUsd > 0.01 ? 'neg' : '')}
+    ${cobroPrevPerUsd > 0.01 ? L('Cobrado de fechas anteriores', '+' + U(cobroPrevPerUsd), 'pos') : ''}
+    ${L('Total cobrado efectivo en el período', U(cobrosPerUsd), 'tot ' + (cobrosPerUsd > 0.01 ? 'pos' : ''))}
+    ${vendidoPerUsd > 0.01 ? `<div class="bar w" style="margin:.45rem 0 .25rem"><i style="width:${pctCobroMismo}%"></i></div>` : ''}
+    <p class="mut" style="margin:.35rem 0 0;font-size:.84rem">
+      ${vendidoPerUsd > 0.01
+        ? `Efectividad de cobro del período: <b>${pctEfectividad}%</b> (${pctCobroMismo}% de las ventas de este período ya entró a tus cuentas${cobroPrevPerUsd > 0.01 ? ` más ${U(cobroPrevPerUsd)} recuperados de fechas anteriores` : ''}).`
+        : (cobroPrevPerUsd > 0.01 ? `Todo el ingreso efectivo del período corresponde a cobranza de ventas de fechas anteriores.` : 'Sin ventas ni cobros registrados en este período.')}
+      ${cobradoDespuesUsd > 0.01 ? `<br>De lo fiado en este período, ya cobraste <b>${U(cobradoDespuesUsd)}</b> en fechas posteriores y aún quedan <b>${U(creditoPendHoyUsd)}</b> pendientes hoy.` : ''}
+    </p>
   </div>
 
   <div class="card"><h2>Cobros del período por método</h2>
