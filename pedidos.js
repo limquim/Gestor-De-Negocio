@@ -393,6 +393,7 @@ async function orderForm(id) {
     wrapEl: $('#oCustPicker'),
     hiddenInput: el.cust,
     list: D.custs,
+    debtMap: D.debtMap,
     initialId: initOCustId || null,
     emptyLabel: 'Escribir nombre rápido abajo',
     placeholder: 'Buscar cliente registrado por nombre, teléfono o RIF...',

@@ -169,6 +169,7 @@ async function quoteForm(id) {
     hiddenInput: el.cust,
     list: D.custs,
     priceLists: D.lists,
+    debtMap: D.debtMap,
     initialId: initQCustId || null,
     emptyLabel: 'Cliente general',
     placeholder: 'Buscar cliente por nombre, teléfono o RIF...',

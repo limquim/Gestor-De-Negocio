@@ -47,7 +47,7 @@ function priceWithList(basePrice, listObj, productId = null) {
 }
 
 async function vData() {
-  const [products, stock, custs, accs, lists, taxes, recentItems] = await Promise.all([
+  const [products, stock, custs, accs, lists, taxes, recentItems, debts] = await Promise.all([
     db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,track_inventory,is_combo,combo_items,expiry_date,units_per_pack,pack_name,pack_price_usd,taxes(percent)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,name,sku,unit,sale_price_usd,is_service,taxes(percent)').eq('active', true).order('name')) : r.data),
     q(db.from('stock_actual').select('product_id,stock')),
@@ -56,7 +56,8 @@ async function vData() {
     db.from('accounts').select('id,name,currency,methods,is_default').eq('active', true).order('is_default', {ascending: false}).order('id').then(r => r.error ? q(db.from('accounts').select('id,name,currency,methods').eq('active', true).order('id')) : r.data),
     db.from('price_lists').select('id,name,mode,adjust_percent,custom_prices').eq('active', true).order('name').then(r => r.error ? db.from('price_lists').select('id,name,adjust_percent').eq('active', true).order('name').then(r2 => r2.error ? [] : (r2.data || [])) : (r.data || [])),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || [])),
-    db.from('sale_items').select('product_id,quantity').order('id', {ascending: false}).limit(300).then(r => r.error ? [] : (r.data || []))
+    db.from('sale_items').select('product_id,quantity').order('id', {ascending: false}).limit(300).then(r => r.error ? [] : (r.data || [])),
+    db.from('deudas_clientes').select('customer_id,debt_usd,vencido_usd').then(r => r.error ? [] : (r.data || []))
   ]);
   const defIva = Number((taxes || []).find(t => Number(t.percent) > 0)?.percent || 16);
   const freq = {};
@@ -65,7 +66,14 @@ async function vData() {
   const topProds = [...sellable]
     .sort((a, b) => (freq[b.id] || 0) - (freq[a.id] || 0) || a.name.localeCompare(b.name, 'es'))
     .slice(0, 3);
-  return {products, st: Object.fromEntries(stock.map(s => [s.product_id, Number(s.stock)])), custs, accs, lists, defIva, topProds};
+  const debtMap = {};
+  (debts || []).forEach(d => {
+    const amt = Number(d.debt_usd || 0);
+    if (d.customer_id != null && amt > 0.01) {
+      debtMap[String(d.customer_id)] = {debt: Math.round(amt * 100) / 100, overdue: Math.round(Number(d.vencido_usd || 0) * 100) / 100};
+    }
+  });
+  return {products, st: Object.fromEntries(stock.map(s => [s.product_id, Number(s.stock)])), custs, accs, lists, defIva, topProds, debtMap};
 }
 async function saleDetail(id) {
   const [s, items, pays, ret, rit] = await Promise.all([
@@ -381,11 +389,25 @@ async function viewVenta() {
     drawCart();
   };
   if ($('#vList')) $('#vList').onchange = () => { applyPriceListToCart(); const pl = curPriceList(); toast(pl ? `Lista "${pl.name}" aplicada` : 'Precios normales restaurados'); };
+  const vDebtMap = {...(D.debtMap || {})};
+  if (old && old.s.customer_id != null && old.s.status === 'pendiente') {
+    const k = String(old.s.customer_id);
+    const curD = vDebtMap[k];
+    if (curD) {
+      const ownBal = Math.max(0, Number(old.s.total_usd || 0) - covered(old));
+      const remDebt = Math.max(0, Math.round((curD.debt - ownBal) * 100) / 100);
+      const ownOver = (old.s.due_date && old.s.due_date < caracasDate()) ? ownBal : 0;
+      const remOver = Math.max(0, Math.round((curD.overdue - ownOver) * 100) / 100);
+      if (remDebt > 0.01) vDebtMap[k] = {debt: remDebt, overdue: remOver};
+      else delete vDebtMap[k];
+    }
+  }
   const custPicker = mountPartyPicker({
     wrapEl: $('#vCustPicker'),
     hiddenInput: $('#vCust'),
     list: D.custs,
     priceLists: D.lists,
+    debtMap: vDebtMap,
     initialId: initCustId || null,
     emptyLabel: 'Cliente general',
     placeholder: 'Buscar cliente por nombre, teléfono o RIF...',

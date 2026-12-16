@@ -1136,6 +1136,7 @@ function mountPartyPicker({
   hiddenInput,
   list = [],
   priceLists = null,
+  debtMap = null,
   initialId = null,
   emptyLabel = 'Cliente general',
   placeholder = 'Buscar por nombre, teléfono o RIF...',
@@ -1157,6 +1158,15 @@ function mountPartyPicker({
       if (pl) parts.push('Lista: ' + pl.name);
     }
     return parts.join(' · ');
+  };
+  const debtBadgeHtml = (p) => {
+    if (!p || !debtMap) return '';
+    const raw = debtMap[String(p.id)];
+    if (!raw) return '';
+    const amt = typeof raw === 'object' ? Number(raw.debt || 0) : Number(raw || 0);
+    const over = typeof raw === 'object' ? Number(raw.overdue || 0) : 0;
+    if (!(amt > 0.01)) return '';
+    return `<span class="pp-debt${over > 0.01 ? ' over' : ''}" title="Saldo pendiente anterior">Pend. ${fmtCur(amt)}</span>`;
   };
 
   let openSearch = !findById(initialId);
@@ -1207,8 +1217,12 @@ function mountPartyPicker({
     }
     resEl.innerHTML = shown.map(p => {
       const sub = subOf(p);
+      const dbadge = debtBadgeHtml(p);
       return `<button type="button" class="item fp-opt" data-ppid="${p.id}">
-        <span><b>${esc(p.name)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span>
+        <span style="min-width:0">
+          <span class="row0" style="gap:.35rem;flex-wrap:wrap;align-items:center"><b>${esc(p.name)}</b>${dbadge}</span>
+          ${sub ? `<small>${esc(sub)}</small>` : ''}
+        </span>
         <span class="mut">Elegir</span>
       </button>`;
     }).join('') + (hits.length > shown.length
@@ -1220,9 +1234,10 @@ function mountPartyPicker({
     const selP = findById(hiddenInput.value);
     if (selP && !openSearch) {
       const sub = subOf(selP);
+      const dbadge = debtBadgeHtml(selP);
       wrapEl.innerHTML = `<div class="fp-sel">
         <div style="flex:1;min-width:130px">
-          <b>${esc(selP.name)}</b>
+          <span class="row0" style="gap:.35rem;flex-wrap:wrap;align-items:center"><b>${esc(selP.name)}</b>${dbadge}</span>
           ${sub ? `<small class="mut" style="display:block">${esc(sub)}</small>` : ''}
         </div>
         <div class="row0" style="gap:.35rem;flex:none">
