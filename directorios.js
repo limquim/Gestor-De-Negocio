@@ -848,7 +848,9 @@ async function viewSettings(kind) {
         if (el.rmlogo?.checked) obj.logo_data = null;
         const lf = el.logo.files[0]; if (lf) obj.logo_data = await logoDataUrl(lf);
         await q(db.from('settings').update(obj).eq('id', 1));
-        if (obj.business_name) S.bizName = obj.business_name;
+        S.bizName = obj.business_name || (typeof APP_CONFIG !== 'undefined' ? APP_CONFIG.brandName : 'Gestor Emprendedor');
+        const hdr = document.querySelector('header strong');
+        if (hdr) { hdr.textContent = S.bizName; hdr.title = S.bizName; }
         toast('Información del negocio guardada');
         render();
       });

@@ -88,7 +88,7 @@ async function loadModulesConfig() {
 
     S.bizName = s.business_name || (typeof APP_CONFIG !== 'undefined' ? APP_CONFIG.brandName : 'Gestor Emprendedor');
     const hdr = document.querySelector('header strong');
-    if (hdr) hdr.textContent = S.bizName;
+    if (hdr) { hdr.textContent = S.bizName; hdr.title = S.bizName; }
   } catch (e) {
     S.mods = {...DEFAULT_MODS};
     S.flags = {planning: !!S.mods.planning, payroll: !!S.mods.payroll};
