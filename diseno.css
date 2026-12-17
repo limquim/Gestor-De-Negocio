@@ -376,3 +376,18 @@ header.app-hdr #rateChip .price-tag{display:inline-flex;align-items:center;gap:.
 .c-line-meta{display:flex;align-items:center;flex-wrap:wrap;gap:.2rem .55rem;margin-top:.12rem}
 .c-line-meta .lt{margin:0}
 .c-mode-lnk{font-size:.76rem;padding:0;text-decoration:underline;text-underline-offset:2px}
+
+/* Nueva venta compacta (v4.28): Más opciones, Contado/Crédito y Cobro rápido */
+.v-more{border:1px solid var(--line);border-radius:12px;padding:.55rem .75rem;background:var(--bg)}
+.v-more>summary{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;cursor:pointer;list-style:none;font-size:.88rem}
+.v-more>summary::-webkit-details-marker{display:none}
+.v-more>summary::after{content:"▾";color:var(--mut);font-size:.9rem;margin-left:auto;transition:transform .15s}
+.v-more[open]>summary::after{transform:rotate(180deg)}
+.v-tot-main{display:flex;align-items:baseline;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.v-tot-main .big{margin:0;line-height:1.15}
+.v-seg{display:grid;grid-template-columns:1fr 1fr;gap:.3rem;padding:.25rem;border-radius:12px;background:var(--bg);border:1px solid var(--line)}
+.v-seg button{min-height:40px;border:0;border-radius:9px;background:transparent;color:var(--mut);font:inherit;font-size:.9rem;font-weight:700;cursor:pointer;transition:background .15s,color .15s}
+.v-seg button.on{background:var(--pri);color:var(--pri-ink)}
+.v-qpay-sum{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;padding:.65rem .8rem;border-radius:12px;background:color-mix(in srgb,var(--ok) 12%,var(--card));border:1px solid color-mix(in srgb,var(--ok) 35%,var(--line))}
+@keyframes vAttn{0%,100%{box-shadow:0 0 0 0 transparent}35%{box-shadow:0 0 0 3px color-mix(in srgb,var(--tag) 85%,transparent)}}
+.v-attn{border-radius:12px;animation:vAttn .9s ease}

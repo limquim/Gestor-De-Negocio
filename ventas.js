@@ -181,7 +181,7 @@ async function viewVenta() {
   } else {
     V.cart = (prePid && pm[prePid]) ? [line(prePid, 1)] : [];
   }
-  V.pays = old ? old.pays.map(p => ({acc: p.account_id, method: p.method, amount: +p.amount, ref: p.reference || ''})) : [];
+  V.pays = old ? old.pays.map(p => ({acc: p.account_id, method: p.method, amount: +p.amount, ref: p.reference || '', autoFull: false, expanded: true})) : [];
 
   const ordDep = Number(od?.o?.deposit_usd || 0);
   const ordBal = Math.max(0, Number(od?.o?.total_usd || 0) - ordDep);
@@ -211,35 +211,55 @@ async function viewVenta() {
   </div>` : '';
 
   $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${heldBar}${ordBanner}
-  <div class="card stack">
+  <div class="card"><h2>Productos</h2>
+    ${D.topProds.length ? `<div class="stack" style="gap:.35rem;margin-bottom:.65rem"><small class="mut">Productos rápidos (toca para agregar):</small><div class="chips" id="vFastProds">${D.topProds.map(p => `<button type="button" data-fadd="${p.id}">${esc(p.name)} · <b>${fmtCur(p.sale_price_usd)}</b></button>`).join('')}</div></div>` : ''}
+    <div class="scan-row"><input id="vSearch" type="search" placeholder="Buscar producto o escanear código"><button type="button" class="icon-btn scan-btn" id="vScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
+    <div class="list" id="vRes" style="margin:.5rem 0"></div>
+    <div id="vCart"></div>
+  </div>
+  <div class="card stack" style="gap:.65rem">
     <div class="stack" style="gap:.3rem">
       <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Cliente</span>
       <input type="hidden" id="vCust" value="">
       <div id="vCustPicker"></div>
     </div>
-    ${D.lists.length ? `<label>Lista de precios<select id="vList"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(priceListLabel(l))}</option>`).join('')}</select></label>` : ''}
-    <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
-      <label class="chk" style="margin:0"><input type="checkbox" id="vIva"> <b>Aplicar IVA</b></label>
-      <label id="vIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
-        <span class="mut" style="font-size:.82rem">% IVA:</span>
-        <input id="vIvaPct" type="number" step="0.5" min="0" max="100" value="${D.defIva}" style="width:4.8rem;min-height:36px;margin:0;padding:.25rem .45rem;text-align:right">
-      </label>
+    ${D.lists.length ? `<label style="margin:0">Lista de precios<select id="vList"><option value="">Precio normal (Detal)</option>${D.lists.map(l => `<option value="${l.id}">${esc(priceListLabel(l))}</option>`).join('')}</select></label>` : ''}
+    <details class="v-more" id="vMoreOpts">
+      <summary>
+        <span><b>Más opciones</b></span>
+        <small class="mut" id="vOptsSum"></small>
+      </summary>
+      <div class="stack" style="margin-top:.65rem;gap:.65rem">
+        <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
+          <label class="chk" style="margin:0"><input type="checkbox" id="vIva"> <b>Aplicar IVA</b></label>
+          <label id="vIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
+            <span class="mut" style="font-size:.82rem">% IVA:</span>
+            <input id="vIvaPct" type="number" step="0.5" min="0" max="100" value="${D.defIva}" style="width:4.8rem;min-height:36px;margin:0;padding:.25rem .45rem;text-align:right">
+          </label>
+        </div>
+        <div class="grid">
+          <label>Fecha de la venta<input id="vDate" type="date" value="${esc(old ? old.s.sale_date : caracasDate())}"></label>
+          <label class="${S.bimoneda === false ? 'hidden' : ''}">Tasa (${esc(secSym())} por ${esc(curLabel())})<input id="vRate" type="number" step="0.0001" min="0.0001"></label>
+          <label>Descuento (${esc(curLabel())})<input id="vDisc" type="number" step="0.01" min="0" value="0"></label>
+        </div>
+        <label style="margin:0">Nota<input id="vNotes" placeholder="Ej: entrega a domicilio o detalle adicional"></label>
+      </div>
+    </details>
+  </div>
+  <div class="card stack" id="vPayCard" style="gap:.7rem">
+    <div class="title-row"><h2>Total y cobro</h2></div>
+    <div id="vTot"></div>
+    <div class="v-seg" id="vPayMode" role="group" aria-label="Modalidad de cobro">
+      <button type="button" data-pmode="contado" class="on">Contado</button>
+      <button type="button" data-pmode="credito">Crédito / Abono</button>
     </div>
-    <div class="grid">
-      <label>Fecha de la venta<input id="vDate" type="date" value="${esc(old ? old.s.sale_date : caracasDate())}"></label>
-      <label class="${S.bimoneda === false ? 'hidden' : ''}">Tasa (${esc(secSym())} por ${esc(curLabel())})<input id="vRate" type="number" step="0.0001" min="0.0001"></label>
-      <label>Descuento (${esc(curLabel())})<input id="vDisc" type="number" step="0.01" min="0" value="0"></label>
-    </div></div>
-  <div class="card"><h2>Productos</h2>
-    ${D.topProds.length ? `<div class="stack" style="gap:.35rem;margin-bottom:.65rem"><small class="mut">Productos rápidos (toca para agregar):</small><div class="chips" id="vFastProds">${D.topProds.map(p => `<button type="button" data-fadd="${p.id}">${esc(p.name)} · <b>${fmtCur(p.sale_price_usd)}</b></button>`).join('')}</div></div>` : ''}
-    <div class="scan-row"><input id="vSearch" type="search" placeholder="Buscar producto o escanear código"><button type="button" class="icon-btn scan-btn" id="vScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div><div class="list" id="vRes" style="margin:.5rem 0"></div><div id="vCart"></div></div>
-  <div class="card"><h2>Total</h2><div id="vTot"></div></div>
-  <div class="card"><h2>Pagos</h2>
-    ${D.accs.length ? `<div class="stack" style="gap:.35rem;margin-bottom:.65rem"><small class="mut">Cobro rápido (pago completo en 1 toque):</small><div class="chips" id="vQuickPay">${D.accs.slice(0, 5).map(a => `<button type="button" data-qacc="${a.id}">${esc(a.name)} (${a.currency === 'VES' ? esc(secSym()) : esc(curLabel())})</button>`).join('')}</div></div>` : ''}
-    <div id="vPays"></div><div class="row"><button class="btn ghost" type="button" id="vAddPay">+ Agregar pago parcial / mixto</button></div>
-    <div id="vBal" style="margin:.65rem 0"></div><label id="vDueW" class="hidden">Fecha límite del saldo<input id="vDue" type="date"></label></div>
-  <label>Nota<input id="vNotes"></label>
-  <div class="row"><button class="btn" id="vGo">${V.edit ? 'Guardar corrección' : 'Registrar venta'}</button>${!V.edit ? '<button type="button" class="btn ghost" id="vHold" data-nodelay="1">Dejar en espera</button>' : ''}</div>`;
+    ${D.accs.length ? `<div class="stack" id="vQuickPayWrap" style="gap:.35rem"><small class="mut">Cobro rápido (se ajusta solo al total):</small><div class="chips" id="vQuickPay">${D.accs.slice(0, 5).map(a => `<button type="button" data-qacc="${a.id}">${esc(a.name)} (${a.currency === 'VES' ? esc(secSym()) : esc(curLabel())})</button>`).join('')}</div></div>` : ''}
+    <div id="vPays"></div>
+    <div class="row" style="margin:0"><button class="btn ghost" type="button" id="vAddPay" data-nodelay="1">+ Pago parcial / mixto</button></div>
+    <div id="vBal"></div>
+    <label id="vDueW" class="hidden" style="margin:0">Fecha límite del saldo<input id="vDue" type="date"></label>
+    <div class="row" style="margin:.15rem 0 0"><button class="btn" id="vGo">${V.edit ? 'Guardar corrección' : 'Registrar venta'}</button>${!V.edit ? '<button type="button" class="btn ghost" id="vHold" data-nodelay="1">Dejar en espera</button>' : ''}</div>
+  </div>`;
   const rules = S.rules || {};
   const lockSellerPrice = (S.role === 'vendedor') && rules.allow_seller_price_edit === false;
   $('#vRate').value = S.bimoneda === false ? 1 : (old ? old.s.exchange_rate : (S.rate || ''));
@@ -289,6 +309,34 @@ async function viewVenta() {
   }
   const syncIvaUI = () => { $('#vIvaPctW').classList.toggle('hidden', !$('#vIva').checked); };
   syncIvaUI();
+
+  const syncOptsSummary = () => {
+    const el = $('#vOptsSum');
+    if (!el) return;
+    const hoy = caracasDate();
+    const dt = $('#vDate')?.value || hoy;
+    const parts = [dt === hoy ? 'Hoy' : dmy(dt)];
+    if (S.bimoneda !== false) {
+      const rt = +$('#vRate')?.value || 0;
+      parts.push(rt > 0 ? `Tasa ${fmt(rt, 2)}` : 'Sin tasa');
+    }
+    if ($('#vIva')?.checked) parts.push(`IVA ${qty(+$('#vIvaPct')?.value || 0)}%`);
+    else parts.push('Sin IVA');
+    const discV = +$('#vDisc')?.value || 0;
+    if (discV > 0.005) parts.push(`Desc. ${fmtCur(discV)}`);
+    if (($('#vNotes')?.value || '').trim()) parts.push('Con nota');
+    el.textContent = parts.join(' · ');
+  };
+  const initNonDefOpts = !!(
+    (+$('#vDisc')?.value || 0) > 0.005 ||
+    ($('#vNotes')?.value || '').trim() ||
+    ($('#vDate')?.value && $('#vDate').value !== caracasDate()) ||
+    ($('#vIva')?.checked !== (rules.default_doc_type === 'factura'))
+  );
+  if (initNonDefOpts && $('#vMoreOpts')) $('#vMoreOpts').open = true;
+  syncOptsSummary();
+
+  let payMode = (old && old.s.status === 'pendiente') ? 'credito' : 'contado';
   let dueTouched = !!(old && old.s.due_date);
   $('#vDue').addEventListener('input', () => { dueTouched = true; });
   const calc = () => {
@@ -298,18 +346,75 @@ async function viewVenta() {
     return {sub, disc, tax, ivaOn, ivaPct, total: sub - disc + tax, rate};
   };
   const payUsd = (p, rate) => { const a = D.accs.find(x => x.id === +p.acc); return !a ? 0 : a.currency === 'USD' ? p.amount : (rate ? p.amount / rate : 0); };
+  const isCompactQuickPay = () => V.pays.length === 1 && !!V.pays[0].autoFull && !V.pays[0].expanded;
+  const syncPayModeUI = () => {
+    document.querySelectorAll('#vPayMode button').forEach(b => b.classList.toggle('on', b.dataset.pmode === payMode));
+    if ($('#vQuickPayWrap')) $('#vQuickPayWrap').classList.toggle('hidden', payMode !== 'contado');
+    if ($('#vAddPay')) $('#vAddPay').textContent = payMode === 'credito' ? '+ Agregar abono inicial' : '+ Pago parcial / mixto';
+    const actAccId = (V.pays.length === 1 && V.pays[0].autoFull) ? String(V.pays[0].acc) : '';
+    document.querySelectorAll('#vQuickPay button').forEach(b => b.classList.toggle('on', !!actAccId && b.dataset.qacc === actAccId));
+  };
+
   const totals = () => {
-    const t = calc(), paid = V.pays.reduce((a, p) => a + payUsd(p, t.rate), 0), bal = t.total - paid;
+    const t = calc();
+    // Si el cobro se cargó con Cobro rápido y no fue editado a mano, se mantiene sincronizado con el total actual
+    if (V.pays.length === 1 && V.pays[0].autoFull) {
+      const p0 = V.pays[0];
+      const a0 = D.accs.find(x => x.id === +p0.acc);
+      if (a0) {
+        const nextAmt = Math.round(t.total * (a0.currency === 'USD' ? 1 : (t.rate || 1)) * 100) / 100;
+        p0.amount = nextAmt;
+        const amtInp = document.querySelector('#vPays .payl[data-i="0"] input[data-f="amount"]');
+        if (amtInp && document.activeElement !== amtInp) amtInp.value = nextAmt;
+      }
+    }
+
+    const paid = V.pays.reduce((a, p) => a + payUsd(p, t.rate), 0), bal = t.total - paid;
     const discPct = t.sub > 0 ? (t.disc / t.sub * 100) : 0;
     const maxDisc = Number(rules.max_discount_percent || 0);
     const overDisc = maxDisc > 0 && discPct > maxDisc + 0.05 && (S.role || 'admin') !== 'admin';
     const showBs = S.bimoneda !== false && t.rate > 0;
-    $('#vTot').innerHTML = `Subtotal: ${fmtCur(t.sub)}${t.disc ? ' | Descuento: -' + fmtCur(t.disc) + ' (' + fmt(discPct, 1) + '%)' : ''}${t.ivaOn ? ' | IVA (' + qty(t.ivaPct) + '%): ' + fmtCur(t.tax) : ''}${overDisc ? `<br><span class="warn">Supera el tope máximo permitido de descuento (${qty(maxDisc)}%)</span>` : ''}<br><span class="big">${fmtCur(t.total)}</span>${showBs ? `<br><span class="mut">${fmtSec(t.total * t.rate)}</span>` : ''}`;
-    $('#vBal').innerHTML = `Pagado: <b>${fmtCur(paid)}</b> | ` + (bal > 0.01 ? `<span class="warn">Queda a crédito: <b>${fmtCur(bal)}</b>${showBs ? ' (' + fmtSec(bal * t.rate) + ')' : ''}</span>` : bal < -0.01 ? `<span class="in">Vuelto: <b>${fmtCur(-bal)}</b></span>` : '<span class="in"><b>Pago completo</b></span>');
-    $('#vDueW').classList.toggle('hidden', !(bal > 0.01));
-    if (bal > 0.01 && !dueTouched && !$('#vDue').value && Number(rules.default_credit_days || 0) > 0 && typeof addDaysISO === 'function') {
-      $('#vDue').value = addDaysISO(caracasDate(), rules.default_credit_days);
+    const hasSubParts = t.disc > 0.005 || t.ivaOn;
+    $('#vTot').innerHTML = `${hasSubParts ? `<small class="mut" style="display:block">Subtotal: ${fmtCur(t.sub)}${t.disc ? ' · Desc.: -' + fmtCur(t.disc) + ' (' + fmt(discPct, 1) + '%)' : ''}${t.ivaOn ? ' · IVA (' + qty(t.ivaPct) + '%): ' + fmtCur(t.tax) : ''}</small>` : ''}${overDisc ? `<small class="warn" style="display:block">Supera el tope máximo permitido de descuento (${qty(maxDisc)}%)</small>` : ''}<div class="v-tot-main"><span class="big">${fmtCur(t.total)}</span>${showBs ? `<span class="mut">${fmtSec(t.total * t.rate)}</span>` : ''}</div>`;
+
+    // Actualizar resumen compacto si está activo el cobro rápido
+    const qSumEl = $('#vQPayAmt');
+    if (qSumEl && isCompactQuickPay()) {
+      const p0 = V.pays[0], a0 = D.accs.find(x => x.id === +p0.acc);
+      const mMap = accMethods(a0);
+      const mLbl = mMap[p0.method] || p0.method || 'Pago';
+      const amtLbl = a0 ? money(p0.amount, a0.currency) : fmtCur(t.total);
+      qSumEl.innerHTML = t.total > 0.005
+        ? `<b>Pago completo: ${amtLbl}</b><small class="mut" style="display:block">${esc(a0?.name || 'Cuenta')} · ${esc(mLbl)}${p0.ref ? ' · Ref: ' + esc(p0.ref) : ''}</small>`
+        : `<b>Cobro automático en ${esc(a0?.name || 'cuenta')}</b><small class="mut" style="display:block">${esc(mLbl)} · se completará al agregar productos</small>`;
     }
+
+    if (payMode === 'contado') {
+      if (t.total <= 0.005) {
+        $('#vBal').innerHTML = '<small class="mut">Agrega productos para calcular el total.</small>';
+      } else if (!V.pays.length) {
+        $('#vBal').innerHTML = '<small class="mut">Toca una cuenta en <b>Cobro rápido</b> arriba o agrega un pago mixto.</small>';
+      } else if (bal > 0.01) {
+        $('#vBal').innerHTML = `<span class="warn">Faltan <b>${fmtCur(bal)}</b>${showBs ? ' (' + fmtSec(bal * t.rate) + ')' : ''} para completar el contado.</span> <button type="button" class="lnk" data-gocred="1" style="padding:0;font-size:.84rem">Cambiar a Crédito / Abono</button>`;
+      } else if (bal < -0.01) {
+        $('#vBal').innerHTML = `Pagado: <b>${fmtCur(paid)}</b> · <span class="in"><b>Vuelto: ${fmtCur(-bal)}</b>${showBs ? ' (' + fmtSec(-bal * t.rate) + ')' : ''}</span>`;
+      } else {
+        $('#vBal').innerHTML = isCompactQuickPay() ? '' : `<span class="in"><b>Pago completo (${fmtCur(paid)})</b></span>`;
+      }
+      $('#vDueW').classList.add('hidden');
+    } else {
+      $('#vBal').innerHTML = (paid > 0.01 ? `Abono inicial: <b>${fmtCur(paid)}</b> · ` : '')
+        + (bal > 0.01
+          ? `<span class="warn">Queda por cobrar: <b>${fmtCur(bal)}</b>${showBs ? ' (' + fmtSec(bal * t.rate) + ')' : ''}</span>`
+          : bal < -0.01
+            ? `<span class="in">Vuelto: <b>${fmtCur(-bal)}</b></span>`
+            : '<span class="in"><b>Saldo cubierto</b></span>');
+      $('#vDueW').classList.toggle('hidden', !(bal > 0.01));
+      if (bal > 0.01 && !dueTouched && !$('#vDue').value && Number(rules.default_credit_days || 0) > 0 && typeof addDaysISO === 'function') {
+        $('#vDue').value = addDaysISO(caracasDate(), rules.default_credit_days);
+      }
+    }
+
     document.querySelectorAll('#vPays .payl').forEach(l => { const u = payUsd(V.pays[+l.dataset.i], t.rate); l.querySelector('.eq').textContent = '≈ ' + fmtCur(u) + (showBs ? ' | ' + fmt(u * t.rate) + ' Bs' : ''); });
     document.querySelectorAll('#vCart .pl').forEach(l => {
       const c = V.cart[+l.dataset.i];
@@ -317,8 +422,12 @@ async function viewVenta() {
       l.querySelector('.lt').textContent = 'Total: ' + fmtCur(c.qty * c.price) + pkInfo;
     });
     if ($('#vGo') && !V.edit) {
-      $('#vGo').textContent = (V.cart.length && bal > 0.01) ? (paid > 0.01 ? 'Registrar venta (con saldo a crédito)' : 'Registrar venta a crédito') : 'Registrar venta';
+      $('#vGo').textContent = (payMode === 'credito' && V.cart.length && bal > 0.01)
+        ? (paid > 0.01 ? 'Registrar venta (con abono)' : 'Registrar venta a crédito')
+        : 'Registrar venta';
     }
+    syncPayModeUI();
+    syncOptsSummary();
     return {...t, paid, bal};
   };
   const drawCart = () => {
@@ -360,11 +469,23 @@ async function viewVenta() {
     totals();
   };
   const drawPays = () => {
+    if (isCompactQuickPay()) {
+      $('#vPays').innerHTML = `<div class="v-qpay-sum">
+        <div id="vQPayAmt" style="flex:1;min-width:140px"></div>
+        <div class="row0" style="gap:.3rem;flex:none">
+          <button type="button" class="btn ghost" data-pexp="0" data-nodelay="1" style="min-height:36px;padding:.2rem .65rem;font-size:.82rem">Editar / Ref.</button>
+          <button type="button" class="btn ghost" data-rmp="0" data-nodelay="1" aria-label="Quitar pago" title="Quitar pago" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+        </div>
+      </div>`;
+      totals();
+      return;
+    }
     $('#vPays').innerHTML = V.pays.map((p, i) => `<div class="stack payl" data-i="${i}">
       <div class="ln2"><label>Cuenta<select data-f="acc">${D.accs.map(a => `<option value="${a.id}" ${a.id === +p.acc ? 'selected' : ''}>${esc(a.name)} (${a.currency})</option>`).join('')}</select></label>
         <label>Método<select data-f="method">${optList(accMethods(D.accs.find(x => x.id === +p.acc)), p.method)}</select></label></div>
-      <div class="ln2"><label>Monto<input data-f="amount" type="number" step="0.01" min="0" value="${p.amount}"></label><label>Referencia<input data-f="ref" value="${esc(p.ref)}"></label></div>
-      <small class="mut eq"></small><button class="lnk bad" data-rmp="${i}">Quitar pago</button></div>`).join('') || '<p class="mut">Sin pagos: la venta quedará a crédito.</p>';
+      <div class="ln2"><label>Monto<input data-f="amount" type="number" step="0.01" min="0" value="${p.amount}"></label><label>Referencia<input data-f="ref" value="${esc(p.ref)}" placeholder="Opcional"></label></div>
+      <small class="mut eq"></small><button type="button" class="lnk bad" data-rmp="${i}" style="align-self:flex-start;padding:0">Quitar pago</button></div>`).join('')
+      || (payMode === 'credito' ? '<small class="mut">Sin abono inicial: el monto total quedará por cobrar.</small>' : '');
     totals();
   };
   drawCart(); drawPays();
@@ -519,26 +640,64 @@ async function viewVenta() {
       const t = calc(), usd = payUsd(p, t.rate), a = D.accs.find(x => x.id === +e.target.value);
       p.acc = a.id; p.amount = Math.round(usd * (a.currency === 'USD' ? 1 : t.rate) * 100) / 100; const al = accMethods(a); if (!al[p.method]) p.method = Object.keys(al)[0]; drawPays(); return;
     }
-    p[f] = f === 'amount' ? +e.target.value || 0 : e.target.value; totals();
+    if (f === 'amount') {
+      p.autoFull = false;
+      p.amount = +e.target.value || 0;
+    } else {
+      p[f] = e.target.value;
+    }
+    totals();
   });
-  $('#vPays').addEventListener('click', (e) => { if (e.target.dataset.rmp !== undefined) { V.pays.splice(+e.target.dataset.rmp, 1); drawPays(); } });
-  ['vRate', 'vDisc', 'vIvaPct'].forEach(id => $('#' + id).addEventListener('input', totals));
+  $('#vPays').addEventListener('click', (e) => {
+    const expB = e.target.closest('[data-pexp]');
+    if (expB) {
+      const p = V.pays[+expB.dataset.pexp];
+      if (p) { p.expanded = true; drawPays(); }
+      return;
+    }
+    const rmB = e.target.closest('[data-rmp]');
+    if (rmB) { V.pays.splice(+rmB.dataset.rmp, 1); drawPays(); }
+  });
+  $('#vPayMode').onclick = (e) => {
+    const b = e.target.closest('[data-pmode]'); if (!b) return;
+    const next = b.dataset.pmode;
+    if (next === payMode) return;
+    payMode = next;
+    if (payMode === 'credito' && V.pays.length === 1 && V.pays[0].autoFull) {
+      V.pays = [];
+    }
+    drawPays();
+  };
+  $('#vBal').addEventListener('click', (e) => {
+    if (e.target.closest('[data-gocred]')) {
+      payMode = 'credito';
+      drawPays();
+    }
+  });
+  ['vRate', 'vDisc', 'vIvaPct', 'vNotes'].forEach(id => $('#' + id).addEventListener('input', totals));
+  $('#vDate').addEventListener('change', syncOptsSummary);
   $('#vIva').addEventListener('change', () => { syncIvaUI(); totals(); });
   if ($('#vQuickPay')) {
     $('#vQuickPay').onclick = (e) => {
       const b = e.target.closest('[data-qacc]'); if (!b) return;
-      if (!V.cart.length) return toast('Agrega productos primero', true);
-      const t = calc(), a = D.accs.find(x => String(x.id) === b.dataset.qacc);
+      const a = D.accs.find(x => String(x.id) === b.dataset.qacc);
       if (!a) return;
+      payMode = 'contado';
+      const t = calc();
       const amt = Math.round(t.total * (a.currency === 'USD' ? 1 : (t.rate || 1)) * 100) / 100;
-      V.pays = [{acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: ''}];
+      V.pays = [{acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: '', autoFull: true, expanded: false}];
       drawPays();
-      toast(`Pago completo cargado en ${a.name}`);
     };
   }
   $('#vAddPay').onclick = () => {
-    const t = totals(), a = D.accs[0]; if (!a) return toast('No hay cuentas de pago configuradas', true);
-    V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? Math.round(t.bal * (a.currency === 'USD' ? 1 : t.rate) * 100) / 100 : 0, ref: ''}); drawPays();
+    const a = D.accs[0]; if (!a) return toast('No hay cuentas de pago configuradas', true);
+    if (V.pays.length === 1 && V.pays[0].autoFull) {
+      V.pays[0].autoFull = false;
+      V.pays[0].expanded = true;
+    }
+    const t = totals();
+    V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? Math.round(t.bal * (a.currency === 'USD' ? 1 : t.rate) * 100) / 100 : 0, ref: '', autoFull: false, expanded: true});
+    drawPays();
   };
   if ($('#vCancel')) $('#vCancel').onclick = () => { V.edit = null; render(); };
   if ($('#vOrdLoadBal') && od && D.accs.length) {
@@ -546,7 +705,8 @@ async function viewVenta() {
       const a = D.accs[0], rt = calc().rate || 1;
       const amt = Math.round(usdAmt * (a.currency === 'USD' ? 1 : rt) * 100) / 100;
       if (!(amt > 0)) return;
-      V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: label});
+      if (V.pays.length === 1 && V.pays[0].autoFull) V.pays = [];
+      V.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: label, autoFull: false, expanded: true});
       drawPays();
       toast(`${label} cargado en ${a.name}`);
     };
@@ -616,6 +776,17 @@ async function viewVenta() {
   $('#vGo').onclick = () => run(async () => {
     if (!V.cart.length) throw new Error('Agrega al menos un producto');
     const t = totals(), pays = V.pays.filter(p => +p.amount > 0).map(p => ({...p, amount: +p.amount}));
+    if (payMode === 'contado' && t.bal > 0.01) {
+      const target = $('#vQuickPayWrap') || $('#vPayCard');
+      if (target) {
+        target.classList.remove('v-attn');
+        void target.offsetWidth;
+        target.classList.add('v-attn');
+        target.scrollIntoView({behavior: 'smooth', block: 'center'});
+      }
+      if (!pays.length) throw new Error('Elige una cuenta en Cobro rápido para cobrar de contado, o cambia a "Crédito / Abono".');
+      throw new Error(`El cobro no cubre el total (faltan ${fmtCur(t.bal)}). Completa el monto o cambia a "Crédito / Abono".`);
+    }
     if (t.paid > t.total + 0.01) {   // vuelto: se descuenta del último pago en efectivo
       const cash = [...pays].reverse().find(p => p.method === 'efectivo');
       if (!cash) throw new Error('El pago supera el total. Ajusta los montos.');
