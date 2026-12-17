@@ -211,12 +211,6 @@ async function viewVenta() {
   </div>` : '';
 
   $('#view').innerHTML = `${V.edit ? `<div class="card title-row"><b>Corrigiendo la venta #${V.edit}</b><button class="lnk" id="vCancel">Cancelar</button></div>` : ''}${heldBar}${ordBanner}
-  <div class="card"><h2>Productos</h2>
-    ${D.topProds.length ? `<div class="stack" style="gap:.35rem;margin-bottom:.65rem"><small class="mut">Productos rápidos (toca para agregar):</small><div class="chips" id="vFastProds">${D.topProds.map(p => `<button type="button" data-fadd="${p.id}">${esc(p.name)} · <b>${fmtCur(p.sale_price_usd)}</b></button>`).join('')}</div></div>` : ''}
-    <div class="scan-row"><input id="vSearch" type="search" placeholder="Buscar producto o escanear código"><button type="button" class="icon-btn scan-btn" id="vScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
-    <div class="list" id="vRes" style="margin:.5rem 0"></div>
-    <div id="vCart"></div>
-  </div>
   <div class="card stack" style="gap:.65rem">
     <div class="stack" style="gap:.3rem">
       <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Cliente</span>
@@ -245,6 +239,12 @@ async function viewVenta() {
         <label style="margin:0">Nota<input id="vNotes" placeholder="Ej: entrega a domicilio o detalle adicional"></label>
       </div>
     </details>
+  </div>
+  <div class="card"><h2>Productos</h2>
+    ${D.topProds.length ? `<div class="stack" style="gap:.35rem;margin-bottom:.65rem"><small class="mut">Productos rápidos (toca para agregar):</small><div class="chips" id="vFastProds">${D.topProds.map(p => `<button type="button" data-fadd="${p.id}">${esc(p.name)} · <b>${fmtCur(p.sale_price_usd)}</b></button>`).join('')}</div></div>` : ''}
+    <div class="scan-row"><input id="vSearch" type="search" placeholder="Buscar producto o escanear código"><button type="button" class="icon-btn scan-btn" id="vScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div>
+    <div class="list" id="vRes" style="margin:.5rem 0"></div>
+    <div id="vCart"></div>
   </div>
   <div class="card stack" id="vPayCard" style="gap:.7rem">
     <div class="title-row"><h2>Total y cobro</h2></div>
