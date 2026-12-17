@@ -4,17 +4,25 @@ const r2 = (n) => Math.round(n * 100) / 100;
 const r4 = (n) => Math.round(n * 10000) / 10000;
 
 async function cData() {
-  const [products, sups, accs, taxes, units] = await Promise.all([
+  const [products, sups, accs, taxes, units, debts] = await Promise.all([
     q(db.from('products').select('id,name,sku,unit,avg_cost_usd,last_cost_usd,is_combo,is_service,expiry_date,units_per_pack,pack_name').eq('active', true).order('name')).then(list => list.filter(p => !p.is_combo)),
     db.from('parties').select('id,name,phone,rif').eq('is_supplier', true).eq('active', true).order('name')
       .then(r => r.error ? q(db.from('parties').select('id,name,phone').eq('is_supplier', true).eq('active', true).order('name')) : r.data),
     loadActiveAccounts(),
     db.from('taxes').select('percent').eq('active', true).then(r => r.error ? [] : (r.data || [])),
-    db.from('units').select('symbol,name,kind,factor_to_base').eq('active', true).order('factor_to_base', {ascending: false}).then(r => r.error ? [] : (r.data || []))
+    db.from('units').select('symbol,name,kind,factor_to_base').eq('active', true).order('factor_to_base', {ascending: false}).then(r => r.error ? [] : (r.data || [])),
+    db.from('deudas_proveedores').select('supplier_id,debt_usd,vencido_usd').then(r => r.error ? [] : (r.data || []))
   ]);
   const defIva = Number((taxes || []).find(t => Number(t.percent) > 0)?.percent || 16);
   const um = Object.fromEntries((units || []).map(u => [u.symbol, u]));
-  return {products, sups, accs, defIva, units: units || [], um};
+  const debtMap = {};
+  (debts || []).forEach(d => {
+    const amt = Number(d.debt_usd || 0);
+    if (d.supplier_id != null && amt > 0.01) {
+      debtMap[String(d.supplier_id)] = {debt: Math.round(amt * 100) / 100, overdue: Math.round(Number(d.vencido_usd || 0) * 100) / 100};
+    }
+  });
+  return {products, sups, accs, defIva, units: units || [], um, debtMap};
 }
 
 async function purchaseDetail(id) {
@@ -66,40 +74,59 @@ async function viewCompra() {
       })
     : [];
   CV.pays = editing
-    ? old.pays.map(p => ({acc: p.account_id, method: p.method || 'efectivo', amount: +p.amount, ref: p.reference || ''}))
+    ? old.pays.map(p => ({acc: p.account_id, method: p.method || 'efectivo', amount: +p.amount, ref: p.reference || '', autoFull: false, expanded: true}))
     : [];
-  const origPaysSnap = JSON.stringify(CV.pays);
+  const paysSig = (arr) => JSON.stringify((arr || []).map(p => ({acc: +p.acc, method: p.method || '', amount: +p.amount || 0, ref: p.ref || ''})));
+  const origPaysSnap = paysSig(CV.pays);
   const openingNoItems = editing && old.items.length === 0;
 
   $('#view').innerHTML = `${editing ? `<div class="card title-row"><b>Corrigiendo la compra #${CV.edit}</b><button class="lnk" id="cCancel">Cancelar</button></div>` : ''}
-  <div class="card stack">
+  <div class="card stack" style="gap:.65rem">
     <div class="stack" style="gap:.3rem">
       <span style="font-size:.86rem;font-weight:700;color:var(--mut)">Proveedor</span>
       <input type="hidden" id="cSup" value="">
       <div id="cSupPicker"></div>
     </div>
-    <div class="grid">
-      ${editing ? `<label>Fecha de compra<input id="cDate" type="date" value="${esc(old.b.purchase_date || caracasDate())}"></label>` : ''}
-      <label class="${S.bimoneda === false ? 'hidden' : ''}">Moneda de la factura<select id="cCur"><option value="USD">Moneda principal (${esc(curLabel())})</option><option value="VES">Bolívares (${esc(secSym())})</option></select></label>
-      <label class="${S.bimoneda === false ? 'hidden' : ''}">Tasa (${esc(secSym())} por ${esc(curLabel())})<input id="cRate" type="number" step="0.0001" min="0.0001"></label>
-    </div>
-    <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
-      <label class="chk" style="margin:0"><input type="checkbox" id="cIva"> <b>Aplicar IVA a esta compra</b></label>
-      <label id="cIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
-        <span class="mut" style="font-size:.82rem">% IVA:</span>
-        <input id="cIvaPct" type="number" step="0.5" min="0" max="100" value="${D.defIva}" style="width:4.8rem;min-height:36px;margin:0;padding:.25rem .45rem;text-align:right">
-      </label>
-    </div>
+    <details class="v-more" id="cMoreOpts">
+      <summary>
+        <span><b>Más opciones</b></span>
+        <small class="mut" id="cOptsSum"></small>
+      </summary>
+      <div class="stack" style="margin-top:.65rem;gap:.65rem">
+        <div class="grid">
+          <label>Fecha de compra<input id="cDate" type="date" value="${esc(editing ? (old.b.purchase_date || caracasDate()) : caracasDate())}"></label>
+          <label class="${S.bimoneda === false ? 'hidden' : ''}">Moneda de la factura<select id="cCur"><option value="USD">Moneda principal (${esc(curLabel())})</option><option value="VES">Bolívares (${esc(secSym())})</option></select></label>
+          <label class="${S.bimoneda === false ? 'hidden' : ''}">Tasa (${esc(secSym())} por ${esc(curLabel())})<input id="cRate" type="number" step="0.0001" min="0.0001"></label>
+        </div>
+        <div class="row0" style="justify-content:space-between;flex-wrap:wrap;gap:.5rem;padding:.45rem .65rem;background:var(--bg);border:1px solid var(--line);border-radius:10px">
+          <label class="chk" style="margin:0"><input type="checkbox" id="cIva"> <b>Aplicar IVA a esta compra</b></label>
+          <label id="cIvaPctW" class="row0 hidden" style="margin:0;gap:.35rem">
+            <span class="mut" style="font-size:.82rem">% IVA:</span>
+            <input id="cIvaPct" type="number" step="0.5" min="0" max="100" value="${D.defIva}" style="width:4.8rem;min-height:36px;margin:0;padding:.25rem .45rem;text-align:right">
+          </label>
+        </div>
+        <label style="margin:0">Nota o N.° de factura<input id="cNotes" placeholder="Ej: Factura #00451 o detalle del proveedor"></label>
+      </div>
+    </details>
   </div>
   <div class="card"><h2>Productos</h2>
     ${openingNoItems ? '<p class="mut" style="margin:0 0 .5rem">Esta compra viene de saldo inicial (sin detalle de artículos). Puedes modificar sus datos arriba o agregar productos.</p>' : ''}
     <div class="scan-row"><input id="cSearch" type="search" placeholder="Buscar producto o escanear código"><button type="button" class="icon-btn scan-btn" id="cScan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button></div><div class="list" id="cRes" style="margin:.5rem 0"></div><div id="cCart"></div>
   </div>
-  <div class="card"><h2>Total</h2><div id="cTot"></div></div>
-  <div class="card"><h2>Pagos</h2><div id="cPays"></div><div class="row"><button class="btn ghost" type="button" id="cAddPay">Agregar pago</button></div>
-    <p id="cBal"></p><label id="cDueW" class="hidden">Fecha límite del saldo<input id="cDue" type="date"></label></div>
-  <label>Nota o N.° de factura<input id="cNotes"></label>
-  <div class="row"><button class="btn" id="cGo">${editing ? 'Guardar corrección' : 'Registrar compra'}</button></div>`;
+  <div class="card stack" id="cPayCard" style="gap:.7rem">
+    <div class="title-row"><h2>Total y pago</h2></div>
+    <div id="cTot"></div>
+    <div class="v-seg" id="cPayMode" role="group" aria-label="Modalidad de pago">
+      <button type="button" data-cpmode="contado" class="on">Contado</button>
+      <button type="button" data-cpmode="credito">Crédito / Abono</button>
+    </div>
+    ${D.accs.length ? `<div class="stack" id="cQuickPayWrap" style="gap:.35rem"><small class="mut">Pago rápido (se ajusta solo al total):</small><div class="chips" id="cQuickPay">${D.accs.slice(0, 5).map(a => `<button type="button" data-cqacc="${a.id}">${esc(a.name)} (${a.currency === 'VES' ? esc(secSym()) : esc(curLabel())})</button>`).join('')}</div></div>` : ''}
+    <div id="cPays"></div>
+    <div class="row" style="margin:0"><button class="btn ghost" type="button" id="cAddPay" data-nodelay="1">+ Pago parcial / mixto</button></div>
+    <div id="cBal"></div>
+    <label id="cDueW" class="hidden" style="margin:0">Fecha límite del saldo<input id="cDue" type="date"></label>
+    <div class="row" style="margin:.15rem 0 0"><button class="btn" id="cGo">${editing ? 'Guardar corrección' : 'Registrar compra'}</button></div>
+  </div>`;
 
   $('#cCur').value = initCur;
   $('#cRate').value = S.bimoneda === false ? 1 : initRate;
@@ -114,10 +141,25 @@ async function viewCompra() {
     $('#cIva').checked = !!old.b.apply_iva || Number(old.b.tax_usd || 0) > 0;
     if (Number(old.b.iva_percent || 0) > 0) $('#cIvaPct').value = Number(old.b.iva_percent);
   }
+  const cDebtMap = {...(D.debtMap || {})};
+  if (editing && old.b.supplier_id != null && old.b.status === 'registrada') {
+    const k = String(old.b.supplier_id);
+    const curD = cDebtMap[k];
+    if (curD) {
+      const oldPaidUsd = (old.pays || []).reduce((a, p) => a + Number(p.amount_usd || 0), 0);
+      const ownBal = Math.max(0, Number(old.b.total_usd || 0) - oldPaidUsd);
+      const remDebt = Math.max(0, Math.round((curD.debt - ownBal) * 100) / 100);
+      const ownOver = (old.b.due_date && old.b.due_date < caracasDate()) ? ownBal : 0;
+      const remOver = Math.max(0, Math.round((curD.overdue - ownOver) * 100) / 100);
+      if (remDebt > 0.01) cDebtMap[k] = {debt: remDebt, overdue: remOver};
+      else delete cDebtMap[k];
+    }
+  }
   mountPartyPicker({
     wrapEl: $('#cSupPicker'),
     hiddenInput: $('#cSup'),
     list: D.sups,
+    debtMap: cDebtMap,
     initialId: initSupId || null,
     emptyLabel: 'Sin proveedor',
     placeholder: 'Buscar proveedor por nombre, teléfono o RIF...',
@@ -132,6 +174,34 @@ async function viewCompra() {
   });
   const syncCIva = () => { $('#cIvaPctW').classList.toggle('hidden', !$('#cIva').checked); };
   syncCIva();
+
+  const syncCOptsSummary = () => {
+    const el = $('#cOptsSum');
+    if (!el) return;
+    const hoy = caracasDate();
+    const dt = $('#cDate')?.value || hoy;
+    const parts = [dt === hoy ? 'Hoy' : dmy(dt)];
+    if (S.bimoneda !== false) {
+      const cVal = $('#cCur')?.value || 'USD';
+      parts.push(cVal === 'VES' ? `En ${secSym()}` : `En ${curLabel()}`);
+      const rt = +$('#cRate')?.value || 0;
+      parts.push(rt > 0 ? `Tasa ${fmt(rt, 2)}` : 'Sin tasa');
+    }
+    if ($('#cIva')?.checked) parts.push(`IVA ${qty(+$('#cIvaPct')?.value || 0)}%`);
+    else parts.push('Sin IVA');
+    if (($('#cNotes')?.value || '').trim()) parts.push('Con nota');
+    el.textContent = parts.join(' · ');
+  };
+  const initNonDefCOpts = !!(
+    initCur === 'VES' ||
+    $('#cIva')?.checked ||
+    ($('#cNotes')?.value || '').trim() ||
+    ($('#cDate')?.value && $('#cDate').value !== caracasDate())
+  );
+  if (initNonDefCOpts && $('#cMoreOpts')) $('#cMoreOpts').open = true;
+  syncCOptsSummary();
+
+  let cPayMode = (editing && old.b.status === 'registrada') ? 'credito' : 'contado';
 
   let pcur = initCur;
   const cur = () => $('#cCur').value, rate = () => +$('#cRate').value || 0;
@@ -183,15 +253,80 @@ async function viewCompra() {
     return pk > 1 ? r4(Number(c.cost || 0) / pk) : Number(c.cost || 0);
   };
 
+  const isCompactCQuickPay = () => CV.pays.length === 1 && !!CV.pays[0].autoFull && !CV.pays[0].expanded;
+  const syncCPayModeUI = () => {
+    document.querySelectorAll('#cPayMode button').forEach(b => b.classList.toggle('on', b.dataset.cpmode === cPayMode));
+    if ($('#cQuickPayWrap')) $('#cQuickPayWrap').classList.toggle('hidden', cPayMode !== 'contado');
+    if ($('#cAddPay')) $('#cAddPay').textContent = cPayMode === 'credito' ? '+ Agregar abono inicial' : '+ Pago parcial / mixto';
+    const actAccId = (CV.pays.length === 1 && CV.pays[0].autoFull) ? String(CV.pays[0].acc) : '';
+    document.querySelectorAll('#cQuickPay button').forEach(b => b.classList.toggle('on', !!actAccId && b.dataset.cqacc === actAccId));
+  };
+
   const totals = () => {
     const cartSub = CV.cart.reduce((a, c) => a + inUsd(lineTotalCur(c)), 0);
     const ivaOn = $('#cIva').checked, ivaPct = ivaOn ? Math.max(0, +$('#cIvaPct').value || 0) : 0;
     const tax = (openingNoItems && !CV.cart.length) ? 0 : (ivaOn ? cartSub * ivaPct / 100 : 0);
     const tot = (openingNoItems && !CV.cart.length) ? +old.b.total_usd : (cartSub + tax);
-    const paid = CV.pays.reduce((a, p) => a + payUsd(p), 0), bal = tot - paid, rt = rate();
-    $('#cTot').innerHTML = `${ivaOn ? `Subtotal: ${fmtCur(cartSub)} | IVA (${qty(ivaPct)}%): ${fmtCur(tax)}<br>` : ''}<span class="big">${fmtCur(tot)}</span><br><span class="mut">${fmt(tot * rt)} Bs a la tasa indicada${ivaOn ? ' · El IVA se prorratea al costo real en inventario' : ''}</span>`;
-    $('#cBal').innerHTML = `Pagado: <b>${fmtCur(paid)}</b> | ` + (bal > 0.01 ? `<span class="warn">Queda por pagar: <b>${fmtCur(bal)}</b> (${fmt(bal * rt)} Bs)</span>` : bal < -0.01 ? `<span class="warn">El pago supera el total por ${fmtCur(-bal)}</span>` : 'Pago completo');
-    $('#cDueW').classList.toggle('hidden', !(bal > 0.01));
+    const rt = rate();
+    const showBs = S.bimoneda !== false && rt > 0;
+
+    // Si el pago se cargó con Pago rápido y no fue editado a mano, se mantiene sincronizado con el total actual
+    if (CV.pays.length === 1 && CV.pays[0].autoFull) {
+      const p0 = CV.pays[0];
+      const a0 = D.accs.find(x => x.id === +p0.acc);
+      if (a0) {
+        const nextAmt = r2(tot * (a0.currency === 'USD' ? 1 : (rt || 1)));
+        p0.amount = nextAmt;
+        const amtInp = document.querySelector('#cPays .payl[data-i="0"] input[data-f="amount"]');
+        if (amtInp && document.activeElement !== amtInp) amtInp.value = nextAmt;
+      }
+    }
+
+    const paid = CV.pays.reduce((a, p) => a + payUsd(p), 0), bal = tot - paid;
+    $('#cTot').innerHTML = `${ivaOn ? `<small class="mut" style="display:block">Subtotal: ${fmtCur(cartSub)} · IVA (${qty(ivaPct)}%): ${fmtCur(tax)} · El IVA se prorratea al costo en inventario</small>` : ''}<div class="v-tot-main"><span class="big">${fmtCur(tot)}</span>${showBs ? `<span class="mut">${fmtSec(tot * rt)}</span>` : ''}</div>`;
+
+    const qSumEl = $('#cQPayAmt');
+    if (qSumEl && isCompactCQuickPay()) {
+      const p0 = CV.pays[0], a0 = D.accs.find(x => x.id === +p0.acc);
+      const mMap = accMethods(a0);
+      const mLbl = mMap[p0.method] || p0.method || 'Pago';
+      const amtLbl = a0 ? money(p0.amount, a0.currency) : fmtCur(tot);
+      const balHint = a0 ? accBalanceLine(a0, p0.amount, true) : '';
+      qSumEl.innerHTML = tot > 0.005
+        ? `<b>Pago completo: ${amtLbl}</b><small class="mut" style="display:block">${esc(a0?.name || 'Cuenta')} · ${esc(mLbl)}${p0.ref ? ' · Ref: ' + esc(p0.ref) : ''}</small>${balHint ? `<small style="display:block;margin-top:.1rem">${balHint}</small>` : ''}`
+        : `<b>Pago automático desde ${esc(a0?.name || 'cuenta')}</b><small class="mut" style="display:block">${esc(mLbl)} · se completará al agregar productos</small>`;
+    }
+
+    if (cPayMode === 'contado') {
+      if (tot <= 0.005) {
+        $('#cBal').innerHTML = '<small class="mut">Agrega productos para calcular el total.</small>';
+      } else if (!CV.pays.length) {
+        $('#cBal').innerHTML = '<small class="mut">Toca una cuenta en <b>Pago rápido</b> arriba o agrega un pago mixto.</small>';
+      } else if (bal > 0.01) {
+        $('#cBal').innerHTML = `<span class="warn">Faltan <b>${fmtCur(bal)}</b>${showBs ? ' (' + fmtSec(bal * rt) + ')' : ''} para completar el contado.</span> <button type="button" class="lnk" data-cgocred="1" style="padding:0;font-size:.84rem">Cambiar a Crédito / Abono</button>`;
+      } else if (bal < -0.01) {
+        $('#cBal').innerHTML = `<span class="warn">El pago supera el total por <b>${fmtCur(-bal)}</b>. Ajusta el monto.</span>`;
+      } else {
+        $('#cBal').innerHTML = isCompactCQuickPay() ? '' : `<span class="in"><b>Pago completo (${fmtCur(paid)})</b></span>`;
+      }
+      $('#cDueW').classList.add('hidden');
+    } else {
+      $('#cBal').innerHTML = (paid > 0.01 ? `Abono inicial: <b>${fmtCur(paid)}</b> · ` : '')
+        + (bal > 0.01
+          ? `<span class="warn">Queda por pagar: <b>${fmtCur(bal)}</b>${showBs ? ' (' + fmtSec(bal * rt) + ')' : ''}</span>`
+          : bal < -0.01
+            ? `<span class="warn">El pago supera el total por <b>${fmtCur(-bal)}</b>.</span>`
+            : '<span class="in"><b>Saldo cubierto</b></span>');
+      $('#cDueW').classList.toggle('hidden', !(bal > 0.01));
+    }
+
+    if ($('#cGo') && !editing) {
+      $('#cGo').textContent = (cPayMode === 'credito' && (CV.cart.length || openingNoItems) && bal > 0.01)
+        ? (paid > 0.01 ? 'Registrar compra (con abono)' : 'Registrar compra a crédito')
+        : 'Registrar compra';
+    }
+    syncCPayModeUI();
+    syncCOptsSummary();
     document.querySelectorAll('#cCart .pl').forEach(l => {
       const c = CV.cart[+l.dataset.i];
       if (!c) return;
@@ -275,11 +410,23 @@ async function viewCompra() {
     totals();
   };
   const drawPays = () => {
+    if (isCompactCQuickPay()) {
+      $('#cPays').innerHTML = `<div class="v-qpay-sum">
+        <div id="cQPayAmt" style="flex:1;min-width:140px"></div>
+        <div class="row0" style="gap:.3rem;flex:none">
+          <button type="button" class="btn ghost" data-cpexp="0" data-nodelay="1" style="min-height:36px;padding:.2rem .65rem;font-size:.82rem">Editar / Ref.</button>
+          <button type="button" class="btn ghost" data-rmp="0" data-nodelay="1" aria-label="Quitar pago" title="Quitar pago" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+        </div>
+      </div>`;
+      totals();
+      return;
+    }
     $('#cPays').innerHTML = CV.pays.map((p, i) => `<div class="stack payl" data-i="${i}">
       <div class="ln2"><label>Cuenta<select data-f="acc">${acctOpts(D.accs, p.acc)}</select></label><label>Método<select data-f="method">${optList(accMethods(D.accs.find(x => x.id === +p.acc)), p.method)}</select></label></div>
       <small class="abal" style="display:block;margin-top:-.3rem"></small>
-      <div class="ln2"><label>Monto<input data-f="amount" type="number" step="0.01" min="0" value="${p.amount}"></label><label>Referencia<input data-f="ref" value="${esc(p.ref)}"></label></div>
-      <small class="mut eq"></small><button class="lnk bad" data-rmp="${i}">Quitar pago</button></div>`).join('') || '<p class="mut">Sin pagos: la compra quedará por pagar.</p>';
+      <div class="ln2"><label>Monto<input data-f="amount" type="number" step="0.01" min="0" value="${p.amount}"></label><label>Referencia<input data-f="ref" value="${esc(p.ref)}" placeholder="Opcional"></label></div>
+      <small class="mut eq"></small><button type="button" class="lnk bad" data-rmp="${i}" style="align-self:flex-start;padding:0">Quitar pago</button></div>`).join('')
+      || (cPayMode === 'credito' ? '<small class="mut">Sin abono inicial: el monto total quedará por pagar.</small>' : '');
     totals();
   };
   if (!editing) {
@@ -402,9 +549,52 @@ async function viewCompra() {
       const usd = payUsd(p), a = D.accs.find(x => x.id === +e.target.value);
       p.acc = a.id; p.amount = r2(usd * (a.currency === 'USD' ? 1 : rate())); const al = accMethods(a); if (!al[p.method]) p.method = Object.keys(al)[0]; drawPays(); return;
     }
-    p[f] = f === 'amount' ? +e.target.value || 0 : e.target.value; totals();
+    if (f === 'amount') {
+      p.autoFull = false;
+      p.amount = +e.target.value || 0;
+    } else {
+      p[f] = e.target.value;
+    }
+    totals();
   });
-  $('#cPays').addEventListener('click', (e) => { if (e.target.dataset.rmp !== undefined) { CV.pays.splice(+e.target.dataset.rmp, 1); drawPays(); } });
+  $('#cPays').addEventListener('click', (e) => {
+    const expB = e.target.closest('[data-cpexp]');
+    if (expB) {
+      const p = CV.pays[+expB.dataset.cpexp];
+      if (p) { p.expanded = true; drawPays(); }
+      return;
+    }
+    const rmB = e.target.closest('[data-rmp]');
+    if (rmB) { CV.pays.splice(+rmB.dataset.rmp, 1); drawPays(); }
+  });
+  $('#cPayMode').onclick = (e) => {
+    const b = e.target.closest('[data-cpmode]'); if (!b) return;
+    const next = b.dataset.cpmode;
+    if (next === cPayMode) return;
+    cPayMode = next;
+    if (cPayMode === 'credito' && CV.pays.length === 1 && CV.pays[0].autoFull) {
+      CV.pays = [];
+    }
+    drawPays();
+  };
+  $('#cBal').addEventListener('click', (e) => {
+    if (e.target.closest('[data-cgocred]')) {
+      cPayMode = 'credito';
+      drawPays();
+    }
+  });
+  if ($('#cQuickPay')) {
+    $('#cQuickPay').onclick = (e) => {
+      const b = e.target.closest('[data-cqacc]'); if (!b) return;
+      const a = D.accs.find(x => String(x.id) === b.dataset.cqacc);
+      if (!a) return;
+      cPayMode = 'contado';
+      const t = totals();
+      const amt = r2(t.tot * (a.currency === 'USD' ? 1 : (rate() || 1)));
+      CV.pays = [{acc: a.id, method: Object.keys(accMethods(a))[0] || 'efectivo', amount: amt, ref: '', autoFull: true, expanded: false}];
+      drawPays();
+    };
+  }
   $('#cCur').onchange = () => {   // al cambiar la moneda de la factura, los costos y totales se convierten con la tasa
     const nc = cur();
     if (nc !== pcur) {
@@ -417,12 +607,18 @@ async function viewCompra() {
     }
     drawCart();
   };
-  $('#cRate').addEventListener('input', totals);
-  $('#cIvaPct').addEventListener('input', totals);
+  ['cRate', 'cIvaPct', 'cNotes'].forEach(id => $('#' + id).addEventListener('input', totals));
+  $('#cDate').addEventListener('change', syncCOptsSummary);
   $('#cIva').addEventListener('change', () => { syncCIva(); totals(); });
   $('#cAddPay').onclick = () => {
-    const t = totals(), a = D.accs[0]; if (!a) return toast('No hay cuentas de pago configuradas', true);
-    CV.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? r2(t.bal * (a.currency === 'USD' ? 1 : rate())) : 0, ref: ''}); drawPays();
+    const a = D.accs[0]; if (!a) return toast('No hay cuentas de pago configuradas', true);
+    if (CV.pays.length === 1 && CV.pays[0].autoFull) {
+      CV.pays[0].autoFull = false;
+      CV.pays[0].expanded = true;
+    }
+    const t = totals();
+    CV.pays.push({acc: a.id, method: Object.keys(accMethods(a))[0], amount: t.bal > 0 ? r2(t.bal * (a.currency === 'USD' ? 1 : rate())) : 0, ref: '', autoFull: false, expanded: true});
+    drawPays();
   };
 
   $('#cGo').onclick = () => run(async () => {
@@ -431,11 +627,22 @@ async function viewCompra() {
     const t = totals();
     if (t.paid > t.tot + 0.01) throw new Error('El pago supera el total de la compra. Ajusta los montos en la sección Pagos.');
     const cleanPays = CV.pays.filter(x => +x.amount > 0).map(p => ({account_id: +p.acc, method: p.method, amount: +p.amount, reference: p.ref || null}));
+    if (cPayMode === 'contado' && t.bal > 0.01) {
+      const target = $('#cQuickPayWrap') || $('#cPayCard');
+      if (target) {
+        target.classList.remove('v-attn');
+        void target.offsetWidth;
+        target.classList.add('v-attn');
+        target.scrollIntoView({behavior: 'smooth', block: 'center'});
+      }
+      if (!cleanPays.length) throw new Error('Elige una cuenta en Pago rápido para pagar de contado, o cambia a "Crédito / Abono".');
+      throw new Error(`El pago no cubre el total (faltan ${fmtCur(t.bal)}). Completa el monto o cambia a "Crédito / Abono".`);
+    }
     const touchedIds = CV.cart.map(c => Number(c.pid)).filter(Boolean);
     const beforeCosts = touchedIds.length ? await snapshotProductCosts() : null;
 
     if (editing) {
-      const paysChanged = JSON.stringify(CV.pays) !== origPaysSnap;
+      const paysChanged = paysSig(CV.pays) !== origPaysSnap;
       try {
         await q(db.rpc('actualizar_compra', {
           p_id: CV.edit,
@@ -466,7 +673,7 @@ async function viewCompra() {
       return;
     }
 
-    const id = await q(db.rpc('registrar_compra', {p_supplier_id: +$('#cSup').value || null, p_currency: cur(), p_rate: rate(), p_apply_iva: t.ivaOn, p_iva_percent: t.ivaOn ? t.ivaPct : 0, p_notes: $('#cNotes').value.trim() || null,
+    const id = await q(db.rpc('registrar_compra', {p_supplier_id: +$('#cSup').value || null, p_purchase_date: $('#cDate')?.value || caracasDate(), p_currency: cur(), p_rate: rate(), p_apply_iva: t.ivaOn, p_iva_percent: t.ivaOn ? t.ivaPct : 0, p_notes: $('#cNotes').value.trim() || null,
       p_items: CV.cart.map(c => ({product_id: c.pid, quantity: effQty(c), unit_cost: effUnitCost(c), expiry_date: (c.showExp && c.expiry) ? c.expiry : null}))}));
     let perr = null;
     try { for (const p of cleanPays) await q(db.rpc('registrar_pago_compra', {p_purchase_id: id, p_account_id: p.account_id, p_method: p.method, p_amount: p.amount, p_reference: p.reference, p_rate: rate()})); }

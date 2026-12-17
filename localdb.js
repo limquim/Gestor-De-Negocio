@@ -1411,6 +1411,7 @@ const LDB = {
     if (name === 'deudas_proveedores') {
       const cr = this.computeView('compras_resumen');
       const parties = new Map((this.mem.parties || []).map(p => [Number(p.id), p]));
+      const hoy = this.todayStr();
       const map = {};
       cr.filter(c => c.status === 'registrada').forEach(c => {
         const bal = this.r2(Number(c.total_usd || 0) - Number(c.paid_usd || 0));
@@ -1418,10 +1419,17 @@ const LDB = {
         const key = c.supplier_id == null ? 'null' : String(c.supplier_id);
         const p = c.supplier_id != null ? parties.get(Number(c.supplier_id)) : null;
         if (!map[key]) {
-          map[key] = {supplier_id: c.supplier_id ?? null, supplier: c.supplier || p?.name || 'Sin proveedor', phone: p?.phone || null, num_compras: 0, debt_usd: 0, desde: c.purchase_date};
+          map[key] = {supplier_id: c.supplier_id ?? null, supplier: c.supplier || p?.name || 'Sin proveedor', phone: p?.phone || null, num_compras: 0, debt_usd: 0, vencidas: 0, vencido_usd: 0, proxima_vence: null, desde: c.purchase_date};
         }
         map[key].num_compras++;
         map[key].debt_usd = this.r2(map[key].debt_usd + bal);
+        if (c.due_date && c.due_date < hoy) {
+          map[key].vencidas++;
+          map[key].vencido_usd = this.r2(map[key].vencido_usd + bal);
+        }
+        if (c.due_date && (!map[key].proxima_vence || c.due_date < map[key].proxima_vence)) {
+          map[key].proxima_vence = c.due_date;
+        }
         if (c.purchase_date && (!map[key].desde || c.purchase_date < map[key].desde)) map[key].desde = c.purchase_date;
       });
       return Object.values(map);
@@ -2463,7 +2471,8 @@ const LDB = {
       const taxUsd = applyIva ? this.r2(subUsd * ivaPct / 100) : 0;
       const totalUsd = this.r2(subUsd + taxUsd);
       const purs = this.mem.purchases || [];
-      purs.unshift({id: pid, supplier_id: P.p_supplier_id || null, purchase_date: today, currency: cur, exchange_rate: rate, subtotal_usd: subUsd, tax_usd: taxUsd, apply_iva: applyIva, iva_percent: ivaPct, total_usd: totalUsd, status: 'registrada', due_date: null, notes: P.p_notes || null, created_at: now});
+      const pDate = P.p_purchase_date ? String(P.p_purchase_date).slice(0, 10) : today;
+      purs.unshift({id: pid, supplier_id: P.p_supplier_id || null, purchase_date: pDate, currency: cur, exchange_rate: rate, subtotal_usd: subUsd, tax_usd: taxUsd, apply_iva: applyIva, iva_percent: ivaPct, total_usd: totalUsd, status: 'registrada', due_date: null, notes: P.p_notes || null, created_at: now});
       await this.saveTable('purchases', purs);
       await this.saveTable('purchase_items', [...(this.mem.purchase_items || []), ...pItems], false);
       return {data: pid, error: null};
