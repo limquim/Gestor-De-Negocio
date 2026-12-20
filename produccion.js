@@ -398,26 +398,33 @@ function formulaForm(r, D, copyFrom = null) {
       </div>
       <label>Nombre de la fórmula<input name="fname" required placeholder="${isCopy ? 'Ej: Desinfectante Pino 1L' : 'Ej: Desinfectante Lavanda 1L'}"></label>
 
-      <label class="chk" style="margin:.1rem 0">
-        <input type="checkbox" name="use_batch" ${initIsBatch ? 'checked' : ''}>
-        <span><b>Calcular por tamaño de lote / ingrediente base</b><br>
-          <small class="mut">Actívalo si tus proporciones dependen de un peso base (ej: 800 g de fruta pelada) distinto al resultado final (ej: 1300 g de mermelada).</small>
-        </span>
-      </label>
-
-      <div id="fBatchBox" class="cat-inline stack ${initIsBatch ? '' : 'hidden'}" style="gap:.45rem">
-        <b style="font-size:.86rem">Tamaño del lote base (escala los insumos)</b>
-        <div class="fm-qty-row">
-          <label style="margin:0">Cantidad base<input name="batch_size" type="number" step="0.001" min="0.001" value="${initIsBatch ? Number(src.batch_size) : ''}" placeholder="Ej: 800"></label>
-          <label style="margin:0">Unidad<select name="batch_unit">${batchUnitOpts.map(u => `<option value="${esc(u)}" ${u === initBatchUnit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>
-        </div>
-        <label style="margin:0">Nombre de la base (opcional)<input name="batch_label" value="${esc(initIsBatch ? (src.batch_label || '') : '')}" placeholder="Ej: Durazno pelado, Pulpa limpia, Harina"></label>
-      </div>
-
       <label style="margin:0"><span id="fRendLbl">${initIsBatch ? 'Resultado estimado de la fórmula' : 'Cantidad que rinde esta fórmula'}</span> <span id="fRendUnit" class="mut"></span>
         <input name="rend" type="number" step="0.001" min="0.001" value="1" required>
       </label>
       <small id="fRendHint" class="mut ${initIsBatch ? '' : 'hidden'}" style="display:block;margin-top:-.2rem">Cantidad de producto terminado que suele salir con ese lote base (se usa para calcular el costo unitario).</small>
+
+      <details class="v-more" id="fBatchMore" ${initIsBatch ? 'open' : ''}>
+        <summary>
+          <span><b>Lote base (opcional)</b></span>
+          <small class="mut" id="fBatchSum">${initIsBatch ? 'Activo' : 'Rendimiento normal'}</small>
+        </summary>
+        <div class="stack" style="margin-top:.6rem;gap:.55rem">
+          <label class="chk" style="margin:0">
+            <input type="checkbox" name="use_batch" ${initIsBatch ? 'checked' : ''}>
+            <span><b>Calcular por tamaño de lote / ingrediente base</b><br>
+              <small class="mut">Actívalo si tus proporciones dependen de un peso base (ej: 800 g de fruta pelada) distinto al resultado final (ej: 1300 g de mermelada).</small>
+            </span>
+          </label>
+          <div id="fBatchBox" class="cat-inline stack ${initIsBatch ? '' : 'hidden'}" style="gap:.45rem">
+            <b style="font-size:.86rem">Tamaño del lote base (escala los insumos)</b>
+            <div class="fm-qty-row">
+              <label style="margin:0">Cantidad base<input name="batch_size" type="number" step="0.001" min="0.001" value="${initIsBatch ? Number(src.batch_size) : ''}" placeholder="Ej: 800"></label>
+              <label style="margin:0">Unidad<select name="batch_unit">${batchUnitOpts.map(u => `<option value="${esc(u)}" ${u === initBatchUnit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>
+            </div>
+            <label style="margin:0">Nombre de la base (opcional)<input name="batch_label" value="${esc(initIsBatch ? (src.batch_label || '') : '')}" placeholder="Ej: Durazno pelado, Pulpa limpia, Harina"></label>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="pf-sec stack">
@@ -425,21 +432,26 @@ function formulaForm(r, D, copyFrom = null) {
         <div class="pf-sec-title" style="margin:0">2. Materiales e insumos</div>
         <small class="mut" id="fMatCount">0 materiales</small>
       </div>
-      <div class="stack" style="gap:.35rem">
+      <small id="fMatBatchHint" class="mut hidden" style="display:block;line-height:1.35"></small>
+      <div id="fLines" class="stack" style="gap:.5rem"></div>
+      <p id="fEmptyMat" class="mut" style="margin:.1rem 0;font-size:.86rem">Busca un material abajo y tócalo para agregarlo a la fórmula.</p>
+      <div class="stack" id="fMatSearchW" style="gap:.35rem;padding-top:.15rem">
         <input id="fMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
         <div class="list fp-res" id="fMatRes" style="gap:.35rem"></div>
+        <small class="mut" style="display:block;line-height:1.35">Acepta subunidades compatibles (<b>g</b>/<b>kg</b>, <b>ml</b>/<b>L</b>). Al escribir la cantidad, pulsa <b>Enter</b> para añadir el siguiente.</small>
       </div>
-      <small id="fMatBatchHint" class="mut hidden" style="display:block;line-height:1.35"></small>
-      <small class="mut" style="display:block;line-height:1.35">Puedes escribir cantidades en subunidades compatibles (ej: <b>g</b> para un insumo en <b>kg</b>, o <b>ml</b> para <b>L</b>); se convierten automáticamente.</small>
-      <div id="fLines" class="stack" style="gap:.5rem"></div>
-      <p id="fEmptyMat" class="mut" style="margin:.15rem 0;font-size:.86rem">Busca un material arriba y tócalo para agregarlo a la fórmula.</p>
       <div id="fCost" class="pf-auto-cost" style="display:block;line-height:1.45"></div>
     </div>
 
-    <div class="pf-sec stack">
-      <div class="pf-sec-title">3. Notas (opcional)</div>
-      <label style="margin:0">Indicaciones de preparación<input name="notes" placeholder="Ej: mezclar lento 5 min antes de agregar fragancia"></label>
-    </div>
+    <details class="v-more" id="fNotesMore" ${src?.notes ? 'open' : ''}>
+      <summary>
+        <span><b>Notas de preparación (opcional)</b></span>
+        <small class="mut" id="fNotesSum">${src?.notes ? 'Con nota' : 'Sin notas'}</small>
+      </summary>
+      <div style="margin-top:.55rem">
+        <label style="margin:0">Indicaciones de preparación<input name="notes" placeholder="Ej: mezclar lento 5 min antes de agregar fragancia"></label>
+      </div>
+    </details>
 
     <div class="row">
       <button class="btn" type="submit">${isCopy ? 'Guardar fórmula duplicada' : 'Guardar fórmula'}</button>
@@ -480,6 +492,11 @@ function formulaForm(r, D, copyFrom = null) {
     const cntEl = $('#fMatCount');
     if (cntEl) cntEl.textContent = `${L.length} ${L.length === 1 ? 'material' : 'materiales'}`;
     if ($('#fEmptyMat')) $('#fEmptyMat').classList.toggle('hidden', L.length > 0);
+    if ($('#fMatQ')) {
+      $('#fMatQ').placeholder = L.length > 0
+        ? '+ Agregar otro material o ingrediente...'
+        : 'Buscar material por nombre o código para agregar...';
+    }
 
     L.forEach(i => {
       const hint = i.el.querySelector('.fconv');
@@ -499,12 +516,23 @@ function formulaForm(r, D, copyFrom = null) {
     if ($('#fRendLbl')) $('#fRendLbl').textContent = useB ? 'Resultado estimado de la fórmula' : 'Cantidad que rinde esta fórmula';
     if ($('#fRendUnit')) $('#fRendUnit').textContent = selFp?.unit ? `(${selFp.unit})` : '';
     if (f.batch_size) f.batch_size.required = useB;
+    const bs = +f.batch_size?.value || 0;
+    const bu = f.batch_unit?.value || 'g';
+    const bl = (f.batch_label?.value || '').trim();
+    const bSum = $('#fBatchSum');
+    if (bSum) {
+      bSum.textContent = useB
+        ? (bs > 0 ? `Base: ${qty(bs)} ${bu}${bl ? ' de ' + bl : ''}` : 'Activo (indica cantidad)')
+        : 'Rendimiento normal';
+    }
+    const nSum = $('#fNotesSum');
+    if (nSum) {
+      const nt = (f.notes?.value || '').trim();
+      nSum.textContent = nt ? (nt.length > 26 ? nt.slice(0, 26) + '…' : nt) : 'Sin notas';
+    }
     const mbh = $('#fMatBatchHint');
     if (mbh) {
       if (useB) {
-        const bs = +f.batch_size?.value || 0;
-        const bu = f.batch_unit?.value || 'g';
-        const bl = (f.batch_label?.value || '').trim();
         mbh.classList.remove('hidden');
         mbh.innerHTML = bs > 0
           ? `Indica el consumo real de inventario para 1 lote base de <b>${qty(bs)} ${esc(bu)}${bl ? ' de ' + esc(bl) : ''}</b> (ej: fruta entera con cáscara/semilla).`
@@ -613,7 +641,14 @@ function formulaForm(r, D, copyFrom = null) {
     $('#fLines').appendChild(d);
     fillUnitSel(d);
     if (focusQty) {
-      setTimeout(() => { const inp = d.querySelector('[name=mq]'); if (inp) { inp.focus(); inp.select(); } }, 30);
+      setTimeout(() => {
+        const inp = d.querySelector('[name=mq]');
+        if (inp) {
+          inp.focus();
+          inp.select();
+          if (typeof inp.scrollIntoView === 'function') inp.scrollIntoView({behavior: 'smooth', block: 'center'});
+        }
+      }, 30);
     }
     return d;
   };
@@ -720,6 +755,15 @@ function formulaForm(r, D, copyFrom = null) {
     if (e.target.closest('[data-rm]')) {
       row.remove();
       upd();
+    }
+  });
+  $('#fLines').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.target.name !== 'mq') return;
+    e.preventDefault();
+    const qInp = $('#fMatQ');
+    if (qInp) {
+      qInp.focus();
+      if (typeof qInp.scrollIntoView === 'function') qInp.scrollIntoView({behavior: 'smooth', block: 'center'});
     }
   });
   $('#fForm').addEventListener('input', (e) => {
@@ -832,12 +876,12 @@ async function viewProducir() {
       </div>
       <p class="mut" id="pHint" style="margin:0;font-size:.85rem"></p>
 
+      <div id="pLines" class="stack" style="gap:.5rem"></div>
+
       <div id="pMatSearchW" class="stack" style="gap:.35rem">
-        <input id="pMatQ" type="search" placeholder="Buscar material para agregar a este lote..." autocomplete="off" style="margin:0">
+        <input id="pMatQ" type="search" placeholder="+ Buscar material para agregar a este lote..." autocomplete="off" style="margin:0">
         <div class="list fp-res" id="pMatRes" style="gap:.35rem"></div>
       </div>
-
-      <div id="pLines" class="stack" style="gap:.5rem"></div>
       <div id="pResetW" class="hidden" style="text-align:right">
         <button type="button" class="lnk" id="pResetBtn" style="padding:0;font-size:.82rem">Restablecer insumos según la fórmula</button>
       </div>
@@ -1228,10 +1272,10 @@ async function viewProducir() {
     if (!ok) return;
 
     $('#pHint').textContent = mode === 'free'
-      ? 'Busca los materiales arriba y escribe la cantidad usada (acepta g/kg y ml/L).'
+      ? 'Agrega los materiales abajo y escribe la cantidad usada (acepta g/kg y ml/L).'
       : bm
         ? 'Los insumos se escalan con el Tamaño del lote. Si hoy la fruta o materia prima tuvo otra merma, corrige su Real usado aquí.'
-        : 'Puedes corregir las cantidades reales, cambiar un insumo o agregar materiales extra arriba solo para este lote.';
+        : 'Puedes corregir las cantidades reales, cambiar un insumo o agregar materiales extra abajo solo para este lote.';
 
     if (mode === 'formula') {
       if (reloadRecipe || (!rows.length && curRec)) loadRowsFromRecipe(factor);
@@ -1384,6 +1428,22 @@ async function viewProducir() {
     if (e.target.closest('[data-rm]')) {
       rows = rows.filter(x => x.uid !== r.uid);
       drawRows();
+    }
+  });
+  $('#pLines').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.target.name !== 'mq') return;
+    e.preventDefault();
+    const allInps = [...document.querySelectorAll('#pLines [name=mq]')];
+    const idx = allInps.indexOf(e.target);
+    if (mode === 'formula' && idx >= 0 && idx < allInps.length - 1) {
+      allInps[idx + 1].focus();
+      allInps[idx + 1].select();
+      return;
+    }
+    const qInp = $('#pMatQ');
+    if (qInp) {
+      qInp.focus();
+      if (typeof qInp.scrollIntoView === 'function') qInp.scrollIntoView({behavior: 'smooth', block: 'center'});
     }
   });
 
