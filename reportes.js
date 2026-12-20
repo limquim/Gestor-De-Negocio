@@ -785,7 +785,9 @@ async function alertasHtml() {
   if (bajos) A.push(['inventario', `${bajos} ${bajos === 1 ? 'producto' : 'productos'} por reponer`, '', "SUB.inv='stock';INV.low=true"]);
   if (sc) A.push(['inventario', `${sc} ${sc === 1 ? 'producto sin costo' : 'productos sin costo'}: la utilidad saldrá incompleta`, '', "SUB.inv='productos'"]);
   if (ng) A.push(['inventario', `${ng} ${ng === 1 ? 'producto' : 'productos'} con precio menor al costo`, '', "SUB.inv='precios';PM.flt='loss'"]);
-  if (S.bimoneda !== false && (!rate[0] || rate[0].rate_date < hoy)) A.push(['configuracion', 'La tasa de cambio no se ha actualizado hoy', 'tasa']);
+  const _rClk = typeof caracasClock === 'function' ? caracasClock() : {dow: new Date().getDay()};
+  const _minRateDay = (_rClk.dow === 6 && typeof isoAddDays === 'function') ? isoAddDays(hoy, -1) : (_rClk.dow === 0 && typeof isoAddDays === 'function') ? isoAddDays(hoy, -2) : hoy;
+  if (S.bimoneda !== false && (!rate[0] || rate[0].rate_date < _minRateDay)) A.push(['configuracion', 'La tasa de cambio no se ha actualizado hoy', 'tasa']);
   if (neg.length) A.push(['finanzas', 'Saldo negativo en: ' + neg.map(a => a.name).join(', ')]);
   if (enp.length) A.push(['produccion', `${enp.length} ${enp.length === 1 ? 'orden de producción en proceso' : 'órdenes de producción en proceso'}`]);
   if ((S.role || 'admin') === 'admin' && typeof getLastBackupDate === 'function') {

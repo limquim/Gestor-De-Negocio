@@ -790,6 +790,8 @@ const LDB = {
       business_email: null,
       business_address: null,
       rate_mode: bimoneda ? (opts.rateMode || 'auto') : 'manual',
+      rate_weekend_policy: 'friday',
+      rate_weekend_override: null,
       bimoneda,
       base_currency: baseCur,
       currency_symbol: opts.baseCurrencySymbol || '$',
@@ -2103,11 +2105,30 @@ const LDB = {
     const taxes = this.mem.taxes || [];
 
     if (fnName === 'current_rate') {
-      const target = String(P.p_currency || this.mem.settings?.[0]?.base_currency || 'USD').toUpperCase();
+      const set = this.mem.settings?.[0] || {};
+      const target = String(P.p_currency || set.base_currency || 'USD').toUpperCase();
       const rates = (this.mem.exchange_rates || []).filter(r => String(r.currency || 'USD').toUpperCase() === target);
       if (!rates.length) return {data: null, error: null};
-      const sorted = [...rates].sort((a, b) => String(b.rate_date).localeCompare(String(a.rate_date)) || Number(b.id) - Number(a.id));
-      return {data: Number(sorted[0].rate), error: null};
+      const today = this.todayStr();
+      const activePool = rates
+        .filter(r => String(r.rate_date || '') <= today)
+        .sort((a, b) => String(b.rate_date).localeCompare(String(a.rate_date)) || Number(b.id) - Number(a.id));
+      const futurePool = rates
+        .filter(r => String(r.rate_date || '') > today)
+        .sort((a, b) => String(a.rate_date).localeCompare(String(b.rate_date)) || Number(b.id) - Number(a.id));
+      const curRow = activePool[0] || null;
+      const nextRow = futurePool[0] || null;
+      if (!curRow) return {data: Number(nextRow.rate), error: null};
+      if (!nextRow) return {data: Number(curRow.rate), error: null};
+      const isDefCur = target === String(set.base_currency || 'USD').toUpperCase();
+      if (isDefCur && set.rate_mode === 'manual' && String(curRow.source || '') === 'manual') {
+        return {data: Number(curRow.rate), error: null};
+      }
+      const policy = set.rate_weekend_policy || 'friday';
+      const ovr = set.rate_weekend_override || null;
+      const ovrOn = !!(ovr && ovr.until && today < String(ovr.until) && (!ovr.currency || String(ovr.currency).toUpperCase() === target));
+      const useNext = ovrOn ? (ovr.use === 'next') : (policy === 'monday');
+      return {data: Number(useNext ? nextRow.rate : curRow.rate), error: null};
     }
 
     if (fnName === 'reporte_resumen') return {data: this.computeReport(P.p_from, P.p_to), error: null};

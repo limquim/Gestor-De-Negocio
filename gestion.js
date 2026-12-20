@@ -1080,9 +1080,15 @@ async function openDebtReminderSheet(c, singleSale = null, opts = {}) {
 
 async function viewDeudas() {
   const [rows, payTxt] = await Promise.all([
-    q(db.from('deudas_clientes').select('*').order('debt_usd', {ascending: false})),
+    q(db.from('deudas_clientes').select('*').order('desde', {ascending: true})),
     typeof getPaymentDetailsText === 'function' ? getPaymentDetailsText() : Promise.resolve('')
   ]);
+  rows.sort((a, b) => {
+    const da = a.desde || '9999-12-31';
+    const db2 = b.desde || '9999-12-31';
+    if (da !== db2) return da.localeCompare(db2);
+    return Number(b.debt_usd || 0) - Number(a.debt_usd || 0);
+  });
   const sentToday = dcGetSent();
   const tot = rows.reduce((a, r) => a + Number(r.debt_usd || 0), 0);
   const totOver = rows.reduce((a, r) => a + Number(r.vencido_usd || 0), 0);
@@ -1132,13 +1138,14 @@ async function viewDeudas() {
     <div class="list" id="dcL"></div>`;
 
   const getFiltered = () => {
-    const t = DC.q.trim().toLowerCase();
+    const t = typeof normTxt === 'function' ? normTxt(DC.q.trim()) : DC.q.trim().toLowerCase();
     return rows.filter(r => {
       if (DC.f === 'venc' && !(Number(r.vencidas || 0) > 0)) return false;
       if (DC.f === 'pend_rem' && sentToday.has(dcCustKey(r))) return false;
       if (DC.f === 'nophone' && (r.phone || '').trim()) return false;
       if (!t) return true;
-      return `${r.customer || ''} ${r.phone || ''}`.toLowerCase().includes(t);
+      const hay = `${r.customer || ''} ${r.phone || ''}`;
+      return (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
     });
   };
 
@@ -1169,7 +1176,7 @@ async function viewDeudas() {
           <small class="mut">${r.phone ? esc(r.phone) : 'Sin teléfono registrado'}</small>
           <div class="row0" style="gap:.4rem">
             <button type="button" class="btn ghost" data-wa="${idx}" data-nodelay="1" style="min-height:36px;padding:.25rem .7rem;font-size:.82rem">WhatsApp</button>
-            <button type="button" class="btn" data-i="${idx}" data-nodelay="1" style="min-height:36px;padding:.25rem .8rem;font-size:.82rem">Cobrar</button>
+            <button type="button" class="btn" data-i="${idx}" data-nodelay="1" style="min-height:36px;padding:.25rem .8rem;font-size:.82rem">Registrar pago</button>
           </div>
         </div>
       </div>`;
@@ -1234,10 +1241,10 @@ async function debtSheet(c) {
       <label>Tasa de cambio (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="any" min="0.0001" value="${bi ? (S.rate || '') : 1}" ${bi ? '' : 'disabled'}></label>
     </div>
     <label>Método<select name="method"></select></label>
-    <label id="dcAmtLbl">Monto a cobrar<input name="amount" type="number" step="0.01" min="0.01" required></label><p class="mut" id="dcSum"></p>
+    <label id="dcAmtLbl">Monto del pago<input name="amount" type="number" step="0.01" min="0.01" required></label><p class="mut" id="dcSum"></p>
     <label>Referencia<input name="ref"></label>
     <div class="row">
-      <button class="btn" type="submit" id="dcGo">Registrar cobro</button>
+      <button class="btn" type="submit" id="dcGo">Registrar pago</button>
       <button class="btn ghost" type="button" id="dcWa" data-nodelay="1">Recordar / WhatsApp</button>
     </div></form>`);
 
@@ -1249,7 +1256,7 @@ async function debtSheet(c) {
     const needR = bi && cur() === 'VES';
     $('#dcRateW')?.classList.toggle('hidden', !needR);
     if (el.rate) el.rate.disabled = !needR;
-    if ($('#dcAmtLbl')) $('#dcAmtLbl').firstChild.textContent = `Monto a cobrar (${cur() === 'VES' ? secSym() : curLabel()})`;
+    if ($('#dcAmtLbl')) $('#dcAmtLbl').firstChild.textContent = `Monto del pago (${cur() === 'VES' ? secSym() : curLabel()})`;
   };
   const factor = () => cur() === 'USD' ? 1 : (bi ? (+el.rate.value || 0) : 1);
   const chosen = (s) => document.querySelector(`[data-s="${s.id}"]`)?.checked;

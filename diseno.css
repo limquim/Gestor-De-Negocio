@@ -391,3 +391,7 @@ header.app-hdr #rateChip .price-tag{display:inline-flex;align-items:center;gap:.
 .v-qpay-sum{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;padding:.65rem .8rem;border-radius:12px;background:color-mix(in srgb,var(--ok) 12%,var(--card));border:1px solid color-mix(in srgb,var(--ok) 35%,var(--line))}
 @keyframes vAttn{0%,100%{box-shadow:0 0 0 0 transparent}35%{box-shadow:0 0 0 3px color-mix(in srgb,var(--tag) 85%,transparent)}}
 .v-attn{border-radius:12px;animation:vAttn .9s ease}
+
+/* Chip de tasa clicable en encabezado (v4.31) */
+button.rate-chip-btn{border:0;font:inherit;cursor:pointer;text-align:left}
+button.rate-chip-btn:active{transform:scale(.985)}

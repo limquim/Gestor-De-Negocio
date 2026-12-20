@@ -177,6 +177,128 @@ const q = async (p) => { const {data, error} = await p; if (error) throw error; 
 // ---------- Tasa (USD y EUR BCV · fuente principal datos.cromstudio.com.ve/tasa + /dolar + respaldo DolarApi) ----------
 const activeRateCur = () => String(S.curCode || S.baseCurrency || 'USD').toUpperCase();
 const TS = {viewCur: null};
+const AUTO_RATE_SRCS = new Set(['cromstudio', 'bcv_auto', 'bcv_backup']);
+
+function caracasClock() {
+  const now = new Date();
+  const date = caracasDate();
+  let dow = now.getDay(), hour = now.getHours();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Caracas', weekday: 'short', hour: '2-digit', hour12: false
+    }).formatToParts(now);
+    const wd = parts.find(p => p.type === 'weekday')?.value || '';
+    const hr = parseInt(parts.find(p => p.type === 'hour')?.value || '', 10);
+    const map = {Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6};
+    if (map[wd] !== undefined) dow = map[wd];
+    if (Number.isFinite(hr)) hour = hr === 24 ? 0 : hr;
+  } catch (e) {}
+  return {date, dow, hour};
+}
+
+function isoAddDays(iso, days) {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return caracasDate();
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + Number(days || 0), 12, 0, 0));
+  return d.toISOString().slice(0, 10);
+}
+
+function nextBizDayISO(fromIso, dow) {
+  if (dow === 5) return isoAddDays(fromIso, 3); // Viernes -> Lunes
+  if (dow === 6) return isoAddDays(fromIso, 2); // Sábado -> Lunes
+  if (dow === 0) return isoAddDays(fromIso, 1); // Domingo -> Lunes
+  return isoAddDays(fromIso, 1);
+}
+
+function prevFridayISO(fromIso, dow) {
+  if (dow === 6) return isoAddDays(fromIso, -1);
+  if (dow === 0) return isoAddDays(fromIso, -2);
+  return fromIso;
+}
+
+function rateDayLabel(iso) {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(iso || '');
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 12, 0, 0));
+  const names = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+  return `${names[d.getUTCDay()]} ${m[3]}/${m[2]}`;
+}
+
+function parsePayloadDate(v) {
+  if (!v) return null;
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s]|$)/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^(\d{2})[\/-](\d{2})[\/-](\d{4})$/);
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  const clean = normTxt(s);
+  const months = {enero: '01', febrero: '02', marzo: '03', abril: '04', mayo: '05', junio: '06', julio: '07', agosto: '08', septiembre: '09', setiembre: '09', octubre: '10', noviembre: '11', diciembre: '12'};
+  m = clean.match(/(\d{1,2})\s+de\s+([a-z]+)\s+(?:de\s+)?(\d{4})/);
+  if (m && months[m[2]]) return `${m[3]}-${months[m[2]]}-${String(m[1]).padStart(2, '0')}`;
+  return null;
+}
+
+function extractDateFromPayload(data, depth = 0) {
+  if (!data || typeof data !== 'object' || depth > 4) return null;
+  if (Array.isArray(data)) {
+    for (const it of data) {
+      const d = extractDateFromPayload(it, depth + 1);
+      if (d) return d;
+    }
+    return null;
+  }
+  const lc = {};
+  for (const [k, v] of Object.entries(data)) lc[String(k).toLowerCase()] = v;
+  for (const k of ['fecha_valor', 'fecha_vigencia', 'valid_from', 'effective_date', 'vigencia', 'fecha_tasa', 'fecha', 'date']) {
+    if (lc[k] !== undefined && lc[k] !== null && typeof lc[k] !== 'object') {
+      const d = parsePayloadDate(lc[k]);
+      if (d) return d;
+    }
+  }
+  for (const nest of ['current', 'actual', 'today', 'hoy', 'tasas', 'tasa', 'rates', 'data', 'bcv', 'oficial', 'result']) {
+    if (lc[nest] && typeof lc[nest] === 'object') {
+      const d = extractDateFromPayload(lc[nest], depth + 1);
+      if (d) return d;
+    }
+  }
+  return null;
+}
+
+function extractRateBundleFromPayload(payload, cur = 'USD') {
+  const rate = extractRateFromPayload(payload, cur);
+  let effectiveDate = extractDateFromPayload(payload);
+  let nextRate = 0, nextDate = null, prevRate = 0, prevDate = null;
+
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const lc = {};
+    for (const [k, v] of Object.entries(payload)) lc[String(k).toLowerCase()] = v;
+
+    for (const k of ['next', 'proxima', 'próxima', 'siguiente', 'manana', 'mañana', 'lunes', 'future', 'futura', 'nueva', 'tomorrow']) {
+      if (lc[k] != null) {
+        const nr = extractRateFromPayload(lc[k], cur);
+        if (nr > 0) {
+          nextRate = nr;
+          nextDate = extractDateFromPayload(lc[k]);
+          break;
+        }
+      }
+    }
+    for (const k of ['previous', 'anterior', 'prev', 'previa', 'viernes', 'ayer', 'yesterday']) {
+      if (lc[k] != null) {
+        const pr = extractRateFromPayload(lc[k], cur);
+        if (pr > 0) {
+          prevRate = pr;
+          prevDate = extractDateFromPayload(lc[k]);
+          break;
+        }
+      }
+    }
+    if (!effectiveDate && lc.current && typeof lc.current === 'object') {
+      effectiveDate = extractDateFromPayload(lc.current);
+    }
+  }
+  return {rate, effectiveDate, nextRate, nextDate, prevRate, prevDate};
+}
 
 function parseRateNum(v) {
   if (typeof v === 'number') return (Number.isFinite(v) && v > 0) ? v : 0;
@@ -231,7 +353,6 @@ function extractRateFromPayload(data, cur = 'USD', depth = 0) {
     return 0;
   }
   if (typeof data === 'object') {
-    // Mapa de claves insensible a mayúsculas/minúsculas
     const lcMap = {};
     for (const [k, v] of Object.entries(data)) lcMap[String(k).toLowerCase()] = v;
 
@@ -244,7 +365,6 @@ function extractRateFromPayload(data, cur = 'USD', depth = 0) {
         if (v > 0) return v;
       }
     }
-    // Revisar primero contenedores estructurados (CromStudio /tasa -> "tasas", /dolar -> "current", etc.)
     for (const nest of ['current', 'actual', 'today', 'hoy', 'tasas', 'tasa', 'rates', 'data', 'monitors', 'divisas', 'monedas', 'bcv', 'oficial', 'result']) {
       if (lcMap[nest] && typeof lcMap[nest] === 'object') {
         const v = extractRateFromPayload(lcMap[nest], c, depth + 1);
@@ -306,8 +426,10 @@ async function fetchBCVRateOnly(targetCur = activeRateCur()) {
     try {
       const payload = await fetchJsonWithTimeout(s.url, s.timeout || 5000);
       if (s.requireEurKey && !payloadHasCurrencyKey(payload, /eur/i)) continue;
-      const rate = extractRateFromPayload(payload, cur);
-      if (rate > 0) return {rate, currency: cur, source: s.src, provider: s.label};
+      const bundle = extractRateBundleFromPayload(payload, cur);
+      if (bundle.rate > 0) {
+        return {...bundle, currency: cur, source: s.src, provider: s.label};
+      }
     } catch (e) {
       lastErr = e;
     }
@@ -315,30 +437,145 @@ async function fetchBCVRateOnly(targetCur = activeRateCur()) {
   throw new Error(`No se pudo obtener la tasa BCV (${cur}) desde CromStudio ni el respaldo DolarApi.${lastErr?.message ? ' (' + lastErr.message + ')' : ''}`);
 }
 
+function analyzeRateState(hist, cur, set = {}) {
+  const today = caracasDate();
+  const rows = (hist || []).filter(r => String(r.currency || cur).toUpperCase() === String(cur).toUpperCase());
+  const activePool = rows
+    .filter(r => String(r.rate_date || '') <= today)
+    .sort((a, b) => String(b.rate_date).localeCompare(String(a.rate_date)) || Number(b.id) - Number(a.id));
+  const futurePool = rows
+    .filter(r => String(r.rate_date || '') > today)
+    .sort((a, b) => String(a.rate_date).localeCompare(String(b.rate_date)) || Number(b.id) - Number(a.id));
+  const curRow = activePool[0] || null;
+  const nextRow = futurePool[0] || null;
+  const policy = set?.rate_weekend_policy || S.wkndPolicy || 'friday';
+  const ovr = set?.rate_weekend_override !== undefined ? set.rate_weekend_override : (S.wkndOvr || null);
+  const ovrOn = !!(ovr && ovr.until && today < String(ovr.until) && (!ovr.currency || String(ovr.currency).toUpperCase() === String(cur).toUpperCase()));
+  const mode = set?.rate_mode || S.mode || 'auto';
+  const isDef = String(cur).toUpperCase() === activeRateCur();
+  const manualLocked = isDef && mode === 'manual' && curRow && String(curRow.source || '') === 'manual';
+  const hasDual = !!(curRow && nextRow && Math.abs(Number(curRow.rate) - Number(nextRow.rate)) > 0.00005 && !manualLocked);
+  const usingNext = hasDual ? (ovrOn ? ovr.use === 'next' : policy === 'monday') : (!curRow && !!nextRow);
+  return {today, curRow, nextRow, policy, ovr, ovrOn, hasDual, usingNext};
+}
+
 function paintRateChip() {
-  if (S.bimoneda === false) { $('#rateChip').innerHTML = ''; return; }
-  $('#rateChip').innerHTML = S.rate
-    ? `<span class="price-tag">1 ${esc(curLabel())} = <b>${fmt(S.rate, 4)} ${esc(secSym())}</b><small>${S.mode === 'auto' ? 'BCV auto' : 'manual'}</small></span>`
-    : `<span class="bad">Sin tasa (${esc(curCode())})</span>`;
+  const el = $('#rateChip');
+  if (!el) return;
+  if (S.bimoneda === false) { el.innerHTML = ''; return; }
+  const rs = S.rateState || {};
+  let tag = S.mode === 'auto' ? 'BCV auto' : 'manual';
+  if (S.mode === 'auto' && rs.hasDual) {
+    tag = rs.usingNext ? 'BCV adelantada' : 'BCV · +próx.';
+  }
+  el.innerHTML = S.rate
+    ? `<button type="button" class="price-tag rate-chip-btn" id="rateChipBtn" title="Ver o ajustar tasa de cambio">1 ${esc(curLabel())} = <b>${fmt(S.rate, 4)} ${esc(secSym())}</b><small>${esc(tag)}</small></button>`
+    : `<button type="button" class="lnk bad" id="rateChipBtn" style="padding:.15rem .3rem;font-size:.82rem">Sin tasa (${esc(curCode())})</button>`;
+  const btn = $('#rateChipBtn');
+  if (btn) {
+    btn.onclick = () => {
+      if (typeof canSee === 'function' && !canSee('configuracion')) return;
+      if (typeof SUB !== 'undefined') SUB.cfg = 'tasa';
+      if (typeof go === 'function') go('configuracion');
+    };
+  }
 }
 
 async function loadRate() {
   const cur = activeRateCur();
   const [set, rate, hist] = await Promise.all([
-    q(db.from('settings').select('rate_mode,bimoneda,base_currency,currency_symbol').eq('id', 1).single()),
+    q(db.from('settings').select('rate_mode,rate_weekend_policy,rate_weekend_override,bimoneda,base_currency,currency_symbol').eq('id', 1).single()),
     q(db.rpc('current_rate', {p_currency: cur})),
-    q(db.from('exchange_rates').select('*').eq('currency', cur).order('rate_date', {ascending: false}).order('created_at', {ascending: false}).limit(10))
+    q(db.from('exchange_rates').select('*').eq('currency', cur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(14))
   ]);
   S.bimoneda = set?.bimoneda !== false;
   S.mode = set?.rate_mode || 'auto';
+  S.wkndPolicy = set?.rate_weekend_policy || 'friday';
+  S.wkndOvr = set?.rate_weekend_override || null;
   S.rate = S.bimoneda ? (rate && Number(rate) > 0 ? Number(rate) : null) : 0;
   S.rates = hist || [];
+  S.rateState = analyzeRateState(S.rates, cur, set);
   paintRateChip();
+}
+
+async function upsertAutoRateRow(cur, rateVal, rateDate, source, existingList) {
+  const sameDay = (existingList || [])
+    .filter(r => String(r.rate_date || '') === String(rateDate))
+    .sort((a, b) => Number(b.id) - Number(a.id));
+  if (sameDay.length && AUTO_RATE_SRCS.has(sameDay[0].source) && Math.abs(Number(sameDay[0].rate) - Number(rateVal)) < 0.00005) {
+    return false;
+  }
+  const ins = await q(db.from('exchange_rates').insert({currency: cur, rate: rateVal, rate_date: rateDate, source}).select('*').single()).catch(() => null);
+  if (ins && Array.isArray(existingList)) existingList.unshift(ins);
+  return true;
 }
 
 async function fetchBCV(targetCur = activeRateCur()) {
   const res = await fetchBCVRateOnly(targetCur);
-  await q(db.from('exchange_rates').insert({currency: res.currency, rate: res.rate, rate_date: caracasDate(), source: res.source}));
+  const cur = res.currency;
+  const clk = caracasClock();
+  const today = clk.date;
+  const isFriLateOrWknd = (clk.dow === 5 && clk.hour >= 15) || clk.dow === 6 || clk.dow === 0;
+  const hist = await q(db.from('exchange_rates').select('*').eq('currency', cur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(14));
+  const lastActive = (hist || []).find(r => String(r.rate_date || '') <= today) || null;
+  let savedAsFutureDate = null;
+
+  // Caso 1: La API devolvió explícitamente tasa actual y próxima (ej. viernes + lunes)
+  if (res.nextRate > 0 && Math.abs(res.nextRate - res.rate) > 0.00005) {
+    const curDate = (res.effectiveDate && res.effectiveDate <= today)
+      ? res.effectiveDate
+      : ((clk.dow === 6 || clk.dow === 0) ? prevFridayISO(today, clk.dow) : today);
+    const nxtDate = (res.nextDate && res.nextDate > today)
+      ? res.nextDate
+      : nextBizDayISO(today, clk.dow);
+    await upsertAutoRateRow(cur, res.rate, curDate, res.source, hist);
+    await upsertAutoRateRow(cur, res.nextRate, nxtDate, res.source, hist);
+    savedAsFutureDate = nxtDate;
+    res.savedNextRate = res.nextRate;
+    res.savedNextDate = nxtDate;
+    return res;
+  }
+
+  // Caso 2: La API devolvió una tasa cuya fecha valor es futura (ej. viernes tarde/fin de semana -> lunes)
+  if (res.effectiveDate && res.effectiveDate > today) {
+    if (res.prevRate > 0 && Math.abs(res.prevRate - res.rate) > 0.00005 && !lastActive) {
+      const pDate = (res.prevDate && res.prevDate <= today)
+        ? res.prevDate
+        : ((clk.dow === 6 || clk.dow === 0) ? prevFridayISO(today, clk.dow) : today);
+      await upsertAutoRateRow(cur, res.prevRate, pDate, res.source, hist);
+    }
+    await upsertAutoRateRow(cur, res.rate, res.effectiveDate, res.source, hist);
+    savedAsFutureDate = res.effectiveDate;
+    res.savedNextRate = res.rate;
+    res.savedNextDate = res.effectiveDate;
+    return res;
+  }
+
+  // Caso 3: Viernes desde las 3 PM, sábado o domingo — si ya hay una tasa vigente distinta (del viernes)
+  // o si la API incluye "previous", se guarda la nueva tasa como próxima (lunes) sin pisar la del viernes
+  if (isFriLateOrWknd) {
+    const nxtDate = nextBizDayISO(today, clk.dow);
+    if (!lastActive && res.prevRate > 0 && Math.abs(res.prevRate - res.rate) > 0.00005) {
+      await upsertAutoRateRow(cur, res.prevRate, prevFridayISO(today, clk.dow), res.source, hist);
+      await upsertAutoRateRow(cur, res.rate, nxtDate, res.source, hist);
+      savedAsFutureDate = nxtDate;
+      res.savedNextRate = res.rate;
+      res.savedNextDate = nxtDate;
+      return res;
+    }
+    if (lastActive && Math.abs(Number(lastActive.rate) - res.rate) > 0.00005) {
+      await upsertAutoRateRow(cur, res.rate, nxtDate, res.source, hist);
+      savedAsFutureDate = nxtDate;
+      res.savedNextRate = res.rate;
+      res.savedNextDate = nxtDate;
+      return res;
+    }
+  }
+
+  // Caso normal: guardar tasa vigente del día (evitando duplicados idénticos)
+  const storeDate = (clk.dow === 6 || clk.dow === 0) && !lastActive ? prevFridayISO(today, clk.dow) : today;
+  await upsertAutoRateRow(cur, res.rate, storeDate, res.source, hist);
+  res.savedNextDate = savedAsFutureDate;
   return res;
 }
 
@@ -346,10 +583,26 @@ async function autoRate() {
   const cur = activeRateCur();
   if (S.bimoneda === false || S.mode !== 'auto' || !navigator.onLine) return;
   if (!['USD', 'EUR'].includes(cur)) return;
-  const last = await q(db.from('exchange_rates').select('rate_date,source').eq('currency', cur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(5));
-  const autoSrcs = new Set(['cromstudio', 'bcv_auto', 'bcv_backup']);
-  const hasTodayAuto = (last || []).some(r => r.rate_date === caracasDate() && autoSrcs.has(r.source));
-  if (hasTodayAuto && S.rate > 0) return;
+  const clk = caracasClock();
+  const today = clk.date;
+  const isFriLateOrWknd = (clk.dow === 5 && clk.hour >= 15) || clk.dow === 6 || clk.dow === 0;
+  const last = await q(db.from('exchange_rates').select('rate_date,source').eq('currency', cur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(10));
+  const hasTodayAuto = (last || []).some(r => r.rate_date === today && AUTO_RATE_SRCS.has(r.source));
+  const hasFutureAuto = (last || []).some(r => String(r.rate_date || '') > today && AUTO_RATE_SRCS.has(r.source));
+
+  if (isFriLateOrWknd) {
+    if (S.rate > 0 && hasFutureAuto) return;
+    if (S.rate > 0) {
+      try {
+        const k = 'gdn_wknd_rate_chk_' + cur;
+        const prevTs = Number(localStorage.getItem(k) || 0);
+        if (Date.now() - prevTs < 5400000) return; // Máximo cada 90 min para detectar publicación del lunes
+        localStorage.setItem(k, String(Date.now()));
+      } catch (e) {}
+    }
+  } else {
+    if (hasTodayAuto && S.rate > 0) return;
+  }
   try { await fetchBCV(cur); await loadRate(); }
   catch (e) {}
 }
@@ -380,18 +633,70 @@ async function viewTasa() {
 
   let shownRate = S.rate;
   let shownHist = S.rates || [];
+  let rState = S.rateState || analyzeRateState(shownHist, viewCur);
   if (!isDefault) {
     const [rOther, hOther] = await Promise.all([
       q(db.rpc('current_rate', {p_currency: viewCur})),
-      q(db.from('exchange_rates').select('*').eq('currency', viewCur).order('rate_date', {ascending: false}).order('created_at', {ascending: false}).limit(10))
+      q(db.from('exchange_rates').select('*').eq('currency', viewCur).order('rate_date', {ascending: false}).order('id', {ascending: false}).limit(14))
     ]);
     shownRate = (rOther && Number(rOther) > 0) ? Number(rOther) : null;
     shownHist = hOther || [];
+    rState = analyzeRateState(shownHist, viewCur);
   }
 
+  const today = caracasDate();
   const bcvSupported = ['USD', 'EUR'].includes(viewCur);
   const srcLabel = (s) => s === 'cromstudio' ? 'BCV (CromStudio)' : s === 'bcv_auto' ? 'BCV (DolarApi)' : s === 'bcv_backup' ? 'BCV respaldo' : 'Manual';
-  const rows = shownHist.map(r => `<tr><td>${r.rate_date}</td><td class="n">${fmt(r.rate, 4)}</td><td>${srcLabel(r.source)}</td></tr>`).join('');
+  const rows = shownHist.map(r => {
+    const isFut = String(r.rate_date || '') > today;
+    const isAct = rState.hasDual
+      ? ((rState.usingNext && rState.nextRow && r.id === rState.nextRow.id) || (!rState.usingNext && rState.curRow && r.id === rState.curRow.id))
+      : false;
+    return `<tr>
+      <td>${dmy(r.rate_date)}${isFut ? ' <span class="badge prep" style="font-size:.66rem">Próxima</span>' : ''}${isAct ? ' <span class="badge ok" style="font-size:.66rem">Activa</span>' : ''}</td>
+      <td class="n">${fmt(r.rate, 4)}</td>
+      <td>${srcLabel(r.source)}</td>
+    </tr>`;
+  }).join('');
+
+  const curDayTxt = rState.curRow ? rateDayLabel(rState.curRow.rate_date) : 'vigente';
+  const nextDayTxt = rState.nextRow ? rateDayLabel(rState.nextRow.rate_date) : 'próximo día hábil';
+  const dualCard = (rState.hasDual && bcvSupported) ? `
+    <div class="cat-inline stack" id="tsDualBox" style="gap:.5rem">
+      <div class="title-row" style="gap:.4rem">
+        <b style="font-size:.9rem">Tasa del ${esc(nextDayTxt)} ya publicada</b>
+        <span class="badge ${rState.usingNext ? 'prep' : 'ok'}" style="font-size:.7rem">${rState.usingNext ? 'Adelantada' : 'Vigente activa'}</span>
+      </div>
+      <div class="stack" style="gap:.22rem;font-size:.86rem">
+        <div class="rl" style="padding:.22rem 0">
+          <span>Vigente (${esc(curDayTxt)})${!rState.usingNext ? ' <span class="badge ok" style="font-size:.65rem">Activa</span>' : ''}</span>
+          <b>${fmtSec(rState.curRow.rate, 4)}</b>
+        </div>
+        <div class="rl" style="padding:.22rem 0;border:0">
+          <span>Publicada (${esc(nextDayTxt)})${rState.usingNext ? ' <span class="badge ok" style="font-size:.65rem">Activa</span>' : ''}</span>
+          <b>${fmtSec(rState.nextRow.rate, 4)}</b>
+        </div>
+      </div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn ${rState.usingNext ? 'ghost' : ''}" id="tsToggleNext" data-nodelay="1" style="min-height:40px;font-size:.88rem">
+          ${rState.usingNext ? `Volver a la tasa del ${esc(curDayTxt)}` : `Adelantar tasa del ${esc(nextDayTxt)} ahora`}
+        </button>
+      </div>
+      <small class="mut" style="display:block;line-height:1.35">Este cambio aplica solo hasta el <b>${esc(nextDayTxt)}</b> y mantiene activo tu modo automático.</small>
+    </div>` : '';
+
+  const wkndPol = S.wkndPolicy || 'friday';
+  const wkndCard = (isDefault && bcvSupported && S.mode === 'auto') ? `
+    <div class="stack" style="gap:.35rem;padding:.65rem .75rem;border-radius:12px;background:var(--bg);border:1px solid var(--line)">
+      <span style="font-size:.84rem;font-weight:700;color:var(--mut)">Cuando el BCV publique la tasa del lunes (viernes tarde / fin de semana):</span>
+      <div class="v-seg" id="tsWkndPol" role="group" aria-label="Preferencia de tasa de fin de semana">
+        <button type="button" data-wpol="friday" class="${wkndPol !== 'monday' ? 'on' : ''}">Mantener del viernes</button>
+        <button type="button" data-wpol="monday" class="${wkndPol === 'monday' ? 'on' : ''}">Adelantar del lunes</button>
+      </div>
+      <small class="mut" style="display:block;line-height:1.35">${wkndPol === 'monday'
+        ? 'Apenas salga la tasa del lunes el viernes en la tarde, la app la activará de una vez.'
+        : 'Predeterminado: mantiene la tasa del viernes durante todo el fin de semana y cambia sola el lunes (siempre podrás adelantarla en 1 toque arriba).'}</small>
+    </div>` : '';
 
   $('#view').innerHTML = `
   <div class="card stack">
@@ -414,6 +719,8 @@ async function viewTasa() {
 
     <p class="big" style="margin:.1rem 0">${shownRate ? fmtSec(shownRate, 4) : 'Sin tasa registrada'}</p>
 
+    ${dualCard}
+
     ${!isDefault ? `<div class="cat-inline stack" style="gap:.45rem">
       <small class="mut" style="display:block;line-height:1.35">Ver esta divisa <b>no cambia</b> la tasa que usa tu negocio (hoy: <b>${esc(defObj.name)} · ${esc(defSym)}</b>). Si quieres pasar a trabajar con <b>${esc(viewObj.name)} (${esc(viewSym)})</b> en la barra superior, púlsalo aquí:</small>
       <button type="button" class="btn" id="tsSetDefBtn" data-nodelay="1" style="min-height:42px;font-size:.9rem">Usar ${esc(viewObj.name)} (${esc(viewSym)}) como predeterminada</button>
@@ -422,6 +729,8 @@ async function viewTasa() {
     ${isDefault ? `<div class="radios">
       <label><input type="radio" name="mode" value="auto" ${S.mode === 'auto' ? 'checked' : ''}> Automática (BCV)</label>
       <label><input type="radio" name="mode" value="manual" ${S.mode === 'manual' ? 'checked' : ''}> Manual</label></div>` : ''}
+
+    ${wkndCard}
 
     ${bcvSupported ? `<div class="row" style="margin:0"><button class="btn ghost" data-act="bcv" data-bcv-cur="${esc(viewCur)}">Traer tasa BCV (${esc(viewCur)}) ahora</button></div>
     <small class="mut" style="display:block">Fuente principal: <b>datos.cromstudio.com.ve/tasa</b> (y <code>/dolar</code>) · Respaldo automático: DolarApi BCV</small>` : `<p class="mut" style="margin:0">Para <b>${esc(viewCur)}</b> ingresa la tasa manual abajo.</p>`}
@@ -441,6 +750,37 @@ async function viewTasa() {
       render();
     };
   }
+  if ($('#tsToggleNext') && rState.hasDual && rState.nextRow) {
+    $('#tsToggleNext').onclick = () => run(async () => {
+      const nextUse = rState.usingNext ? 'current' : 'next';
+      const ovrObj = {until: rState.nextRow.rate_date, use: nextUse, currency: viewCur};
+      await q(db.from('settings').update({rate_weekend_override: ovrObj, updated_at: new Date().toISOString()}).eq('id', 1));
+      await loadRate();
+      toast(nextUse === 'next'
+        ? `Tasa adelantada al ${nextDayTxt} (${fmtSec(rState.nextRow.rate, 4)})`
+        : `Volviste a la tasa vigente del ${curDayTxt} (${fmtSec(rState.curRow.rate, 4)})`);
+      render();
+    });
+  }
+  if ($('#tsWkndPol')) {
+    $('#tsWkndPol').onclick = (e) => {
+      const b = e.target.closest('[data-wpol]'); if (!b) return;
+      const pol = b.dataset.wpol;
+      if (pol === (S.wkndPolicy || 'friday')) return;
+      run(async () => {
+        await q(db.from('settings').update({
+          rate_weekend_policy: pol,
+          rate_weekend_override: null,
+          updated_at: new Date().toISOString()
+        }).eq('id', 1));
+        await loadRate();
+        toast(pol === 'monday'
+          ? 'Preferencia: adelantar tasa del lunes apenas salga'
+          : 'Preferencia: mantener tasa del viernes hasta el lunes');
+        render();
+      });
+    };
+  }
   if ($('#tsSetDefBtn')) {
     $('#tsSetDefBtn').onclick = () => run(async () => {
       if (!confirm(`¿Establecer ${viewObj.name} (${viewSym}) como tu moneda y tasa predeterminada?\n\nA partir de ahora se mostrará en la barra superior y se usará en tus operaciones.`)) return;
@@ -458,7 +798,7 @@ async function viewTasa() {
     run(async () => {
       await q(db.from('exchange_rates').insert({currency: viewCur, rate, rate_date: caracasDate(), source: 'manual'}));
       if (isDefault) {
-        await q(db.from('settings').update({rate_mode: 'manual', updated_at: new Date().toISOString()}).eq('id', 1));
+        await q(db.from('settings').update({rate_mode: 'manual', rate_weekend_override: null, updated_at: new Date().toISOString()}).eq('id', 1));
         await loadRate();
         toast(`Tasa manual (${viewCur}) guardada y activada`);
       } else {
@@ -492,7 +832,17 @@ $('#view').addEventListener('click', (e) => {
       const targetCur = t.dataset.bcvCur || activeRateCur();
       const res = await fetchBCV(targetCur);
       if (targetCur === activeRateCur()) await loadRate();
-      toast(`Tasa BCV (${res.currency}): ${fmt(res.rate, 4)} ${secSym()} · ${res.provider}`);
+      if (res.savedNextDate && res.savedNextRate > 0) {
+        const rs = targetCur === activeRateCur() ? (S.rateState || {}) : {};
+        const dTxt = rateDayLabel(res.savedNextDate);
+        if (rs.hasDual && !rs.usingNext) {
+          toast(`Tasa del ${dTxt} guardada (${fmt(res.savedNextRate, 4)} ${secSym()}). Sigue activa la del ${rateDayLabel(rs.curRow.rate_date)}; puedes adelantarla aquí.`);
+        } else {
+          toast(`Tasa BCV (${res.currency} · ${dTxt}): ${fmt(res.savedNextRate, 4)} ${secSym()} · ${res.provider}`);
+        }
+      } else {
+        toast(`Tasa BCV (${res.currency}): ${fmt(res.rate, 4)} ${secSym()} · ${res.provider}`);
+      }
       render();
     }
   });
@@ -500,7 +850,7 @@ $('#view').addEventListener('click', (e) => {
 $('#view').addEventListener('change', (e) => {
   if (e.target.name !== 'mode') return;
   run(async () => {
-    await q(db.from('settings').update({rate_mode: e.target.value, updated_at: new Date().toISOString()}).eq('id', 1));
+    await q(db.from('settings').update({rate_mode: e.target.value, rate_weekend_override: null, updated_at: new Date().toISOString()}).eq('id', 1));
     await loadRate(); if (e.target.value === 'auto') await autoRate(); toast('Modo de tasa actualizado'); render();
   });
 });
