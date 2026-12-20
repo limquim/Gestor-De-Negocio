@@ -591,7 +591,7 @@ function openTutorial(startStep = 0) {
       icon: '<path d="M6 7h12l-1 13H7z"/><path d="M9 7a3 3 0 016 0"/>',
       desc: 'Una vez creados tus productos, registra cuántas unidades tienes disponibles.',
       tips: [
-        '<b>Existencias (Inventario &gt; Existencias):</b> toca <i>Ajustar</i> en cualquier producto o usa <b>Ajuste masivo</b> para actualizar varios a la vez.',
+        '<b>Existencias y Ajustes (Inventario &gt; Ajustes):</b> toca <i>Ajustar</i> en cualquier producto para un movimiento rápido o usa <b>Ajuste masivo</b> para actualizar varios a la vez.',
         '<b>Si ya venías operando:</b> usa <b>Saldos iniciales (Apertura)</b> para cargar tu inventario y caja de arranque.',
         '<b>Cuando compres mercancía:</b> regístrala en <b>Más &gt; Compras</b> para sumar stock y actualizar el costo promedio automáticamente.'
       ],

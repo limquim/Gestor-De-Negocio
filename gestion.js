@@ -1,6 +1,7 @@
 // Gestión: ajuste masivo de inventario valorado + historial propio, reposición sugerida y respaldo
 const AJ = {
-  sub: 'nuevo',    // 'nuevo' | 'historial'
+  sub: 'nuevo',    // 'individual' | 'nuevo' | 'historial'
+  prePid: null,
   mode: 'conteo',
   vals: {},
   costs: {},
@@ -30,8 +31,9 @@ const AJREASON = {
 
 async function viewAjusteMasivo() {
   const isHist = AJ.sub === 'historial';
+  const isIndiv = AJ.sub === 'individual';
   const [rawRows, types, accs, histBatches, legacyMoves, untrSet] = await Promise.all([
-    q(db.from('stock_actual').select('product_id,sku,name,category_id,category,unit,stock,avg_cost_usd').order('name')),
+    q(db.from('stock_actual').select('product_id,sku,name,category_id,category,unit,stock,avg_cost_usd,units_per_pack,pack_name').order('name')),
     q(db.from('expense_types').select('id,name').eq('active', true).order('name')),
     loadActiveAccounts(),
     db.from('inventory_adjustments').select('*').order('id', {ascending: false}).limit(80).then(r => r.error ? [] : (r.data || [])),
@@ -42,13 +44,18 @@ async function viewAjusteMasivo() {
   ]);
   const rows = rawRows.filter(x => !untrSet.has(Number(x.product_id)));
 
-  const tabBar = `<div class="row" style="margin:0 0 .8rem">
-    <button type="button" class="btn ${!isHist ? '' : 'ghost'}" data-ajsub="nuevo">Nuevo ajuste</button>
-    <button type="button" class="btn ${isHist ? '' : 'ghost'}" data-ajsub="historial">Historial de ajustes (${histBatches.length})</button>
+  const tabBar = `<div class="chips" id="ajSubTabs" style="margin:0 0 .8rem">
+    <button type="button" data-ajsub="individual" class="${isIndiv ? 'on' : ''}">Movimiento rápido</button>
+    <button type="button" data-ajsub="nuevo" class="${!isHist && !isIndiv ? 'on' : ''}">Ajuste masivo</button>
+    <button type="button" data-ajsub="historial" class="${isHist ? 'on' : ''}">Historial (${histBatches.length})</button>
   </div>`;
 
   if (isHist) {
     renderAjusteHistorial(tabBar, histBatches, legacyMoves, accs, types);
+    return;
+  }
+  if (isIndiv) {
+    renderAjusteIndividual(tabBar, rows, types, accs);
     return;
   }
 
@@ -74,11 +81,12 @@ async function viewAjusteMasivo() {
   };
   const pend = () => rows.filter(r => Math.abs(delta(r)) > 0.0004);
   const visibleRows = () => {
-    const t = AJ.q.toLowerCase();
+    const t = typeof normTxt === 'function' ? normTxt(AJ.q.trim()) : AJ.q.trim().toLowerCase();
     return rows.filter(r => {
       if (AJ.onlyMod && Math.abs(delta(r)) < 0.0004) return false;
       if (AJ.cat !== 'all' && String(r.category_id) !== AJ.cat) return false;
-      return !t || (r.name + ' ' + (r.sku || '')).toLowerCase().includes(t);
+      const hay = `${r.name} ${r.sku || ''} ${r.category || ''}`;
+      return !t || (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
     });
   };
 
@@ -290,6 +298,8 @@ async function viewAjusteMasivo() {
     }));
     if (!it.length) throw new Error('No hay cambios que aplicar');
     if (!confirm(`Se aplicarán cambios a ${it.length} productos${AJ.fin !== 'none' ? ' con efecto financiero' : ''}. ¿Continuar?`)) return;
+    const touchedIn = m === 'ingreso' ? it.map(x => Number(x.product_id)).filter(Boolean) : [];
+    const beforeCosts = (touchedIn.length && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
     const res = await q(db.rpc('ajuste_masivo2', {
       p_items: it, p_mode: m,
       p_reason: AJ.reason === 'Merma o pérdida' || AJ.reason === 'Vencido o dañado' ? 'merma' : 'otro',
@@ -302,7 +312,301 @@ async function viewAjusteMasivo() {
     toast(`${res.n} productos ajustados${+res.perdida_usd && AJ.fin === 'gasto' ? ' | pérdida registrada: ' + fmtCur(res.perdida_usd) : ''}`);
     AJ.sub = 'historial';
     render();
+    if (beforeCosts && touchedIn.length && typeof checkPurchaseCostImpact === 'function') {
+      await checkPurchaseCostImpact(beforeCosts, touchedIn, {title: 'Ajuste de ingreso'});
+    }
   });
+}
+
+function renderAjusteIndividual(tabBar, rows, types, accs) {
+  const preId = AJ.prePid ? String(AJ.prePid) : '';
+  AJ.prePid = null;
+  const defLossType = String(types.find(t => t.name === 'Pérdida de inventario')?.id || types[0]?.id || '');
+  const defAccId = accs[0] ? String(accs[0].id) : '';
+
+  $('#view').innerHTML = `${tabBar}
+    <div class="card stack">
+      <div>
+        <h2 style="margin-bottom:.15rem">Movimiento rápido (1 producto)</h2>
+        <small class="mut">Registra una entrada, salida, merma o conteo físico puntual sin recorrer toda la lista.</small>
+      </div>
+      ${rows.length ? `<form id="mForm" class="stack">
+        <div class="stack" style="gap:.3rem">
+          <span style="font-size:.85rem;font-weight:600;color:var(--mut)">Producto</span>
+          <input type="hidden" name="product_id" id="mProdId" value="">
+          <div id="mProdPicker"></div>
+        </div>
+        <div class="grid">
+          <label>Movimiento<select name="kind">
+            <option value="in">Entrada / ajuste de ingreso</option>
+            <option value="out">Salida o corrección</option>
+            <option value="merma">Merma o pérdida</option>
+            <option value="count">Conteo físico (cantidad real)</option>
+          </select></label>
+          <label id="mModeW" class="hidden">Ingresar en<select name="qty_mode" id="mMode"><option value="unit">Unidades</option><option value="pack">Bultos / Cajas</option></select></label>
+          <label id="mQtyLbl">Cantidad<input name="qty" type="number" step="0.001" min="0" required></label>
+          <label id="mCostLbl">Costo unitario de entrada (${esc(curLabel())})<input name="unit_cost" id="mCost" type="number" step="0.0001" min="0" required></label>
+        </div>
+        <div class="grid">
+          <label>¿Afecta financieramente?<select name="fin" id="mFin"></select></label>
+          <label id="mFinTypeW" class="hidden">Tipo de gasto<select name="expense_type_id" id="mFinType">${types.map(t => `<option value="${t.id}" ${String(t.id) === defLossType ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>
+          <label id="mFinAccW" class="hidden">Pagado desde<select name="account_id" id="mFinAcc">${acctOpts(accs, defAccId)}</select></label>
+        </div>
+        <small id="mFinAccBal" class="hidden" style="display:block;margin-top:-.45rem"></small>
+        <label style="margin:0">Nota (opcional)<input name="notes" placeholder="Ej: derrame en bodega, muestra, conteo rápido"></label>
+        <p class="mut" id="mValInfo" style="margin:0"></p>
+        <small class="mut" id="mHint" style="display:block;line-height:1.35">En ingreso puedes indicar el costo unitario y se recalculará el costo promedio. En salida o conteo se aplica el costo actual del producto.</small>
+        <div class="row" style="margin:0"><button class="btn" type="submit">Registrar movimiento</button></div>
+      </form>` : '<p class="mut" style="margin:0">Primero crea productos con inventario en la pestaña Productos.</p>'}
+    </div>`;
+
+  document.querySelectorAll('[data-ajsub]').forEach(b => {
+    b.onclick = () => { AJ.sub = b.dataset.ajsub; render(); };
+  });
+
+  const form = $('#mForm');
+  if (!form) return;
+
+  const syncFinOpts = () => {
+    const kind = form.elements.kind.value;
+    const finSel = $('#mFin');
+    const prev = finSel.value || 'none';
+    const opts = kind === 'in'
+      ? {none: 'No afecta las finanzas', pago: 'Sí: lo pagué desde una cuenta'}
+      : {none: 'No afecta las finanzas', gasto: 'Sí: registrar como pérdida (gasto) por su costo'};
+    finSel.innerHTML = Object.entries(opts).map(([k, v]) => `<option value="${k}" ${k === prev ? 'selected' : ''}>${v}</option>`).join('');
+    if (!opts[finSel.value]) finSel.value = 'none';
+    const fVal = finSel.value;
+    $('#mFinTypeW').classList.toggle('hidden', fVal !== 'gasto');
+    $('#mFinAccW').classList.toggle('hidden', fVal !== 'pago');
+    $('#mFinAccBal').classList.toggle('hidden', fVal !== 'pago');
+  };
+
+  const syncMovUI = (resetCost = false) => {
+    const pid = +form.elements.product_id.value;
+    const kind = form.elements.kind.value;
+    const p = rows.find(x => Number(x.product_id) === pid);
+    if (!p) {
+      if ($('#mModeW')) $('#mModeW').classList.add('hidden');
+      if ($('#mValInfo')) $('#mValInfo').innerHTML = '<span class="mut">Busca y selecciona un producto arriba para ver su stock y costo actual.</span>';
+      return;
+    }
+    const curCost = Number(p.avg_cost_usd || 0);
+    const curStock = Number(p.stock || 0);
+    const costInp = $('#mCost');
+    const costLbl = $('#mCostLbl');
+    const modeW = $('#mModeW'), modeSel = $('#mMode'), qtyLbl = $('#mQtyLbl');
+    const upk = (typeof hasMod === 'function' && hasMod('packs') && Number(p.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
+    const pName = p.pack_name || 'bulto';
+
+    if (modeW && modeSel) {
+      if (upk > 1) {
+        modeW.classList.remove('hidden');
+        modeSel.options[0].textContent = `Unidades (${p.unit})`;
+        modeSel.options[1].textContent = `${typeof packPlural === 'function' ? packPlural(pName, 2) : pName + 's'} (×${qty(upk)} ${p.unit})`;
+      } else {
+        modeW.classList.add('hidden');
+        modeSel.value = 'unit';
+      }
+    }
+    const usePack = upk > 1 && modeSel && modeSel.value === 'pack';
+    const mult = usePack ? upk : 1;
+    if (qtyLbl) qtyLbl.firstChild.textContent = usePack ? `Cantidad (${typeof packPlural === 'function' ? packPlural(pName, 2) : pName + 's'})` : `Cantidad (${p.unit})`;
+
+    if (kind === 'in') {
+      costLbl.firstChild.textContent = usePack ? `Costo por ${pName} (${curLabel()})` : `Costo unitario de entrada (${curLabel()})`;
+      costInp.readOnly = false;
+      costInp.disabled = false;
+      if (resetCost || costInp.value === '') costInp.value = curCost > 0 ? Math.round(curCost * mult * 10000) / 10000 : 0;
+    } else {
+      costLbl.firstChild.textContent = kind === 'count' ? `Costo actual del producto (${curLabel()})` : `Costo de salida (fijo actual ${curLabel()})`;
+      costInp.value = curCost;
+      costInp.readOnly = true;
+      costInp.disabled = true;
+    }
+
+    const rawQ = +form.elements.qty.value || 0;
+    const qv = Math.round(rawQ * mult * 1000) / 1000;
+    const uc = kind === 'in' ? ((+costInp.value || 0) / mult) : curCost;
+    const pkNote = usePack && rawQ > 0 ? ` (${qty(rawQ)} ${typeof packPlural === 'function' ? packPlural(pName, rawQ) : pName} = <b>${qty(qv)} ${esc(p.unit)}</b>)` : '';
+    let inTot = 0;
+    if (kind === 'in') {
+      inTot = qv * uc;
+      const newAvg = (Math.max(curStock, 0) + qv) > 0
+        ? ((Math.max(curStock, 0) * curCost) + (qv * uc)) / (Math.max(curStock, 0) + qv)
+        : uc;
+      $('#mValInfo').innerHTML = qv > 0
+        ? `Valor de entrada${pkNote}: <b>${fmtCur(inTot)}</b>${S.rate ? ' (' + fmt(inTot * S.rate) + ' Bs)' : ''} | Costo unit: <b>${fmtCur(uc, 4)}</b> | Nuevo prom: <b>${fmtCur(newAvg, 4)}</b>`
+        : `Costo actual: ${fmtCur(curCost, 4)} | Stock actual: ${qty(curStock)} ${esc(p.unit)}${upk > 1 && typeof packBreakdown === 'function' ? ' (' + esc(packBreakdown(curStock, upk, pName, p.unit)) + ')' : ''}`;
+    } else if (kind === 'count') {
+      const diff = Math.round((qv - curStock) * 1000) / 1000;
+      $('#mValInfo').innerHTML = `Stock en sistema: <b>${qty(curStock)} ${esc(p.unit)}</b>${pkNote} | Diferencia: <b>${diff >= 0 ? '+' : ''}${qty(diff)}</b> (${fmtCur(Math.abs(diff) * curCost)})`;
+    } else {
+      const tot = qv * curCost;
+      $('#mValInfo').innerHTML = qv > 0
+        ? `Salida${pkNote} al costo actual (${fmtCur(curCost, 4)}): <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Stock restante: <b>${qty(curStock - qv)} ${esc(p.unit)}</b>`
+        : `Sale al costo actual: <b>${fmtCur(curCost, 4)}</b> | Disponible: ${qty(curStock)} ${esc(p.unit)}`;
+    }
+    if ($('#mFin').value === 'pago' && $('#mFinAccBal')) {
+      const a = accs.find(x => String(x.id) === $('#mFinAcc').value);
+      $('#mFinAccBal').innerHTML = accBalanceLine(a, a?.currency === 'VES' ? inTot * (S.rate || 0) : inTot, true);
+    }
+  };
+
+  // Buscador compacto de productos + escáner
+  const mountQuickMovePicker = () => {
+    const wrapEl = $('#mProdPicker'), hid = $('#mProdId');
+    if (!wrapEl || !hid) return {setSelected() {}};
+    let openSearch = true;
+    const findRow = (id) => id ? (rows.find(x => String(x.product_id) === String(id)) || null) : null;
+    const subRow = (x) => [x.sku || '', `Stock: ${qty(x.stock)} ${x.unit || 'und'}`, Number(x.avg_cost_usd) > 0 ? `Costo: ${fmtCur(x.avg_cost_usd, 4)}` : ''].filter(Boolean).join(' · ');
+
+    const setSelected = (id, opts = {}) => {
+      const hit = findRow(id);
+      hid.value = hit ? String(hit.product_id) : '';
+      openSearch = !hit;
+      paint();
+      if ($('#mMode')) $('#mMode').value = 'unit';
+      syncMovUI(true);
+      if (hit && opts.focusQty) setTimeout(() => form.elements.qty?.focus(), 40);
+    };
+
+    const paintRes = (qStr = '') => {
+      const resEl = wrapEl.querySelector('.fp-res');
+      if (!resEl) return;
+      const t = typeof normTxt === 'function' ? normTxt(qStr.trim()) : qStr.trim().toLowerCase();
+      if (!t) { resEl.innerHTML = ''; return; }
+      const hits = rows.filter(x => {
+        const hay = `${x.name} ${x.sku || ''} ${x.category || ''}`;
+        return (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
+      });
+      const shown = hits.slice(0, 6);
+      if (!shown.length) {
+        resEl.innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin productos con esa búsqueda.</small>';
+        return;
+      }
+      resEl.innerHTML = shown.map(x => `<button type="button" class="item fp-opt" data-mpid="${x.product_id}">
+          <span><b>${esc(x.name)}</b><small>${esc(subRow(x))}</small></span>
+          <span class="mut">Elegir</span>
+        </button>`).join('') + (hits.length > shown.length
+        ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${hits.length - shown.length} más · escribe más letras</small>`
+        : '');
+    };
+
+    const paint = () => {
+      const sel = findRow(hid.value);
+      if (sel && !openSearch) {
+        wrapEl.innerHTML = `<div class="fp-sel">
+          <div style="flex:1;min-width:130px">
+            <b>${esc(sel.name)}</b>
+            <small class="mut" style="display:block">${esc(subRow(sel))}</small>
+          </div>
+          <div class="row0" style="gap:.35rem;flex:none">
+            <button type="button" class="btn ghost fp-chg" data-nodelay="1" style="min-height:36px;padding:.25rem .65rem;font-size:.82rem">Cambiar</button>
+            <button type="button" class="btn ghost fp-clr" data-nodelay="1" title="Quitar selección" aria-label="Quitar producto" style="min-height:36px;min-width:36px;padding:.2rem .5rem">&times;</button>
+          </div>
+        </div>`;
+        wrapEl.querySelector('.fp-chg').onclick = () => { openSearch = true; paint(); setTimeout(() => wrapEl.querySelector('.fp-q')?.focus(), 30); };
+        wrapEl.querySelector('.fp-clr').onclick = () => setSelected('');
+      } else {
+        wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.35rem">
+          <div class="scan-row">
+            <input type="search" class="fp-q" placeholder="Escribe nombre o código del producto..." autocomplete="off" style="flex:1;margin:0">
+            <button type="button" class="icon-btn scan-btn fp-scan" title="Escanear código de barras" aria-label="Escanear código de barras">${SCAN_ICO}</button>
+            ${sel ? '<button type="button" class="lnk fp-cancel" style="padding:0 .25rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
+          </div>
+          <div class="list fp-res" style="gap:.35rem"></div>
+        </div>`;
+        const qInp = wrapEl.querySelector('.fp-q');
+        const cBtn = wrapEl.querySelector('.fp-cancel');
+        const scBtn = wrapEl.querySelector('.fp-scan');
+        qInp.oninput = (e) => paintRes(e.target.value);
+        qInp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const first = wrapEl.querySelector('[data-mpid]');
+            if (first) setSelected(first.dataset.mpid, {focusQty: true});
+          } else if (e.key === 'Escape' && sel) {
+            e.preventDefault();
+            openSearch = false;
+            paint();
+          }
+        });
+        if (scBtn) scBtn.onclick = () => openScanner({
+          title: 'Buscar producto para ajustar',
+          continuous: false,
+          onCode: (code) => {
+            const hit = findBySku(rows, code);
+            if (!hit) return {ok: false, msg: 'Sin producto con código ' + code};
+            setSelected(hit.product_id, {focusQty: true});
+            return {ok: true, msg: `${hit.name} — Stock: ${qty(hit.stock)} ${hit.unit}`};
+          }
+        });
+        if (cBtn) cBtn.onclick = () => { openSearch = false; paint(); };
+        wrapEl.querySelector('.fp-res').onclick = (e) => {
+          const b = e.target.closest('[data-mpid]');
+          if (b) setSelected(b.dataset.mpid, {focusQty: true});
+        };
+      }
+    };
+
+    paint();
+    return {setSelected};
+  };
+
+  const picker = mountQuickMovePicker();
+  syncFinOpts();
+  if (preId) picker.setSelected(preId, {focusQty: true});
+  else syncMovUI(true);
+
+  form.elements.kind.onchange = () => { syncFinOpts(); syncMovUI(true); };
+  $('#mFin').onchange = () => { syncFinOpts(); syncMovUI(false); };
+  $('#mFinAcc').onchange = () => syncMovUI(false);
+  if ($('#mMode')) $('#mMode').onchange = () => syncMovUI(true);
+  form.elements.qty.oninput = () => syncMovUI(false);
+  $('#mCost').oninput = () => syncMovUI(false);
+
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const f = new FormData(form), kind = f.get('kind'), rawN = +f.get('qty'), pid = +f.get('product_id');
+    const p = rows.find(x => Number(x.product_id) === pid);
+    if (!pid || !p) return toast('Busca y selecciona un producto primero', true);
+    const upk = (typeof hasMod === 'function' && hasMod('packs') && Number(p?.units_per_pack) > 1) ? Number(p.units_per_pack) : 0;
+    const usePack = upk > 1 && f.get('qty_mode') === 'pack';
+    const mult = usePack ? upk : 1;
+    const n = Math.round(rawN * mult * 1000) / 1000;
+    run(async () => {
+      if (kind !== 'count' && !(n > 0)) throw new Error('La cantidad debe ser mayor que cero');
+      const deltaVal = Math.round((kind === 'in' ? n : kind === 'count' ? n - Number(p.stock) : -n) * 1000) / 1000;
+      if (Math.abs(deltaVal) < 0.0004) throw new Error('El conteo coincide con el sistema: no hay nada que ajustar');
+      const unitCost = kind === 'in'
+        ? Math.max(0, Number($('#mCost').value || 0) / mult)
+        : (Number(p.avg_cost_usd) || 0);
+      const packTag = usePack ? `${qty(rawN)} ${typeof packPlural === 'function' ? packPlural(p.pack_name || 'bulto', rawN) : (p.pack_name || 'bulto')} × ${qty(upk)}` : '';
+      const userNote = String(f.get('notes') || '').trim();
+      const defLabel = kind === 'count' ? 'Conteo físico' : kind === 'merma' ? 'Merma o pérdida' : kind === 'in' ? 'Ingreso rápido' : 'Salida o corrección';
+      const noteTxt = [userNote || defLabel, packTag].filter(Boolean).join(' · ');
+      const finEffect = String($('#mFin').value || 'none');
+      const modeMap = {in: 'ingreso', out: 'salida', merma: 'salida', count: 'conteo'};
+      const beforeCosts = (kind === 'in' && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
+
+      await q(db.rpc('ajuste_masivo2', {
+        p_items: [{product_id: pid, qty: n, unit_cost_usd: Math.round(unitCost * 10000) / 10000}],
+        p_mode: modeMap[kind] || 'conteo',
+        p_reason: kind === 'merma' ? 'merma' : 'otro',
+        p_note: noteTxt,
+        p_fin: finEffect,
+        p_account_id: finEffect === 'pago' ? +$('#mFinAcc').value : null,
+        p_expense_type_id: finEffect === 'gasto' ? (+$('#mFinType').value || null) : null
+      }));
+
+      toast(kind === 'count' ? 'Conteo aplicado: ajuste de ' + (deltaVal > 0 ? '+' : '') + qty(deltaVal) : 'Movimiento registrado');
+      render();
+      if (beforeCosts && typeof checkPurchaseCostImpact === 'function') {
+        await checkPurchaseCostImpact(beforeCosts, [pid], {title: 'Ingreso en inventario'});
+      }
+    });
+  };
 }
 
 function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
@@ -337,12 +641,13 @@ function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
       </tbody></table></div></details>` : ''}`;
 
   const drawH = () => {
-    const t = AJ.hQ.trim().toLowerCase();
+    const t = typeof normTxt === 'function' ? normTxt(AJ.hQ.trim()) : AJ.hQ.trim().toLowerCase();
     const list = batches.filter(b => {
       if (AJ.hMode !== 'all' && b.mode !== AJ.hMode) return false;
       if (!t) return true;
       const itemNames = Array.isArray(b.items) ? b.items.map(i => (i.name || '') + ' ' + (i.sku || '')).join(' ') : '';
-      return ((b.note || '') + ' ' + (b.reason || '') + ' ' + (b.created_by || '') + ' ' + itemNames).toLowerCase().includes(t);
+      const hay = `${b.note || ''} ${b.reason || ''} ${b.created_by || ''} ${itemNames}`;
+      return (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
     });
     $('#ajHL').innerHTML = list.map(b => {
       const idLbl = Number(b.id) < 0 ? 'LOC-' + Math.abs(b.id) : '#' + b.id;
@@ -356,10 +661,10 @@ function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
         <span class="n">
           ${+b.in_usd > 0 ? `<b class="pos">+${fmtCur(b.in_usd)}</b>` : ''}
           ${+b.out_usd > 0 ? `<b class="neg">-${fmtCur(b.out_usd)}</b>` : ''}
-          ${!(+b.in_usd > 0) && !(+b.out_usd > 0) ? '<small class="mut">${fmtCur(0)}</small>' : ''}
+          ${!(+b.in_usd > 0) && !(+b.out_usd > 0) ? `<small class="mut">${fmtCur(0)}</small>` : ''}
         </span>
       </button>`;
-    }).join('') || '<p class="mut">Aún no hay ajustes masivos en el historial. Al aplicar un ajuste aparecerá aquí con todo su detalle.</p>';
+    }).join('') || '<p class="mut">Aún no hay ajustes en el historial. Al registrar un movimiento o ajuste masivo aparecerá aquí con todo su detalle.</p>';
   };
   drawH();
 

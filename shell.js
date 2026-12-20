@@ -252,7 +252,7 @@ views.inventario = page('Inventario', async () => {
     await viewProductos2();
     return;
   }
-  const subs = {productos: 'Productos', stock: 'Existencias', catalogo: 'Catálogo', precios: 'Precios', combos: 'Combos', etiquetas: 'Etiquetas', ajuste: 'Ajuste masivo'};
+  const subs = {productos: 'Productos', stock: 'Existencias', catalogo: 'Catálogo', precios: 'Precios', combos: 'Combos', etiquetas: 'Etiquetas', ajuste: 'Ajustes'};
   const fns = {productos: viewProductos2, stock: viewInventario2, catalogo: viewCatalogo, precios: viewPreciosMasivo, combos: viewCombos, etiquetas: viewEtiquetas, ajuste: viewAjusteMasivo};
   if (!hasMod('labels')) delete subs.etiquetas;
   if (!hasMod('catalog')) delete subs.catalogo;
