@@ -417,6 +417,8 @@ const LDB = {
     else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital', 'registrar_cierre_caja'].includes(fnName)) { add('accounts', p.p_account_id); }
     else if (fnName === 'marcar_cuenta_predeterminada') { add('accounts', p.p_id); }
     else if (fnName === 'ajuste_masivo2') { (p.p_items || []).forEach(i => add('products', i.product_id)); add('accounts', p.p_account_id); add('expense_types', p.p_expense_type_id); }
+    else if (fnName === 'actualizar_ajuste_inventario') { add('inventory_adjustments', p.p_id); (p.p_items || []).forEach(i => add('products', i.product_id)); add('accounts', p.p_account_id); add('expense_types', p.p_expense_type_id); }
+    else if (fnName === 'anular_ajuste_inventario') { add('inventory_adjustments', p.p_id); }
     else if (fnName === 'guardar_cotizacion') { add('quotes', p.p_id); add('parties', p.p_customer_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
     else if (fnName === 'guardar_formula') { add('recipes', p.p_id); add('products', p.p_product_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
     else if (fnName === 'crear_orden_produccion') { add('recipes', p.p_recipe_id); add('products', p.p_product_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
@@ -491,6 +493,15 @@ const LDB = {
       (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
       if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
       if (p.p_expense_type_id != null) p.p_expense_type_id = mapId('expense_types', p.p_expense_type_id);
+    }
+    else if (fnName === 'actualizar_ajuste_inventario') {
+      p.p_id = mapId('inventory_adjustments', p.p_id);
+      (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      if (p.p_expense_type_id != null) p.p_expense_type_id = mapId('expense_types', p.p_expense_type_id);
+    }
+    else if (fnName === 'anular_ajuste_inventario') {
+      p.p_id = mapId('inventory_adjustments', p.p_id);
     }
     else if (fnName === 'guardar_cotizacion') {
       if (p.p_id != null) p.p_id = mapId('quotes', p.p_id);
@@ -1720,19 +1731,22 @@ const LDB = {
     if (recalcCost) await this.recalcularCostos(pid);
   },
 
-  async addAccMove(accountId, signedAmount, kind, note) {
+  async addAccMove(accountId, signedAmount, kind, note, extra = null) {
     const aid = Number(accountId);
-    if (!aid) return;
+    if (!aid) return null;
     const moves = this.mem.account_movements || [];
-    moves.push({
+    const mv = {
       id: this.nextId('account_movements'),
       account_id: aid,
       kind: kind || 'ajuste',
       amount: this.r2(signedAmount),
       note: note || null,
-      created_at: new Date().toISOString()
-    });
+      created_at: new Date().toISOString(),
+      ...(extra && typeof extra === 'object' ? extra : {})
+    };
+    moves.push(mv);
     await this.saveTable('account_movements', moves);
+    return mv;
   },
 
   // ---------- Escrituras directas (INSERT / UPDATE / DELETE) ----------
@@ -2702,6 +2716,88 @@ const LDB = {
     }
 
     // ---- AJUSTE MASIVO ----
+    const revertAdjFinance = async (adj) => {
+      if (!adj) return;
+      const aid = Number(adj.id);
+      const adjTs = adj.created_at ? new Date(adj.created_at).getTime() : 0;
+      const nearTs = (iso) => {
+        if (!adjTs || !iso) return false;
+        const t = new Date(iso).getTime();
+        return Number.isFinite(t) && Math.abs(t - adjTs) <= 6000;
+      };
+
+      // Revertir gasto automático de pérdida vinculado
+      const exps = this.mem.expenses || [];
+      let expMatched = exps.filter(e =>
+        (adj.expense_id != null && Number(e.id) === Number(adj.expense_id)) ||
+        (e.ref_type === 'ajuste_masivo' && Number(e.ref_id) === aid)
+      );
+      if (!expMatched.length && adj.fin_effect === 'gasto' && Number(adj.out_usd || 0) > 0.004) {
+        const leg = exps.find(e =>
+          e.status !== 'anulado' &&
+          (e.account_id == null || e.account_id === '') &&
+          Math.abs(Number(e.amount_usd || 0) - Number(adj.out_usd || 0)) <= 0.02 &&
+          (!adj.expense_type_id || Number(e.expense_type_id) === Number(adj.expense_type_id)) &&
+          nearTs(e.created_at)
+        );
+        if (leg) expMatched = [leg];
+      }
+      if (expMatched.length) {
+        const rmExpIds = new Set(expMatched.map(e => Number(e.id)));
+        await this.saveTable('expenses', exps.filter(e => !rmExpIds.has(Number(e.id))), false);
+      }
+
+      // Revertir movimiento de cuenta vinculado (pago desde cuenta)
+      const ams = this.mem.account_movements || [];
+      let amMatched = ams.filter(m =>
+        (adj.acc_move_id != null && Number(m.id) === Number(adj.acc_move_id)) ||
+        (m.ref_type === 'ajuste_masivo' && Number(m.ref_id) === aid)
+      );
+      if (!amMatched.length && adj.fin_effect === 'pago' && adj.account_id && Number(adj.in_usd || 0) > 0.004) {
+        const legM = ams.find(m =>
+          Number(m.account_id) === Number(adj.account_id) &&
+          m.kind === 'pago' &&
+          Number(m.amount) < 0 &&
+          nearTs(m.created_at)
+        );
+        if (legM) amMatched = [legM];
+      }
+      if (amMatched.length) {
+        const rmAmIds = new Set(amMatched.map(m => Number(m.id)));
+        await this.saveTable('account_movements', ams.filter(m => !rmAmIds.has(Number(m.id))), false);
+      }
+    };
+
+    const applyAdjFinance = async (adjId, fin, outUsd, inUsd, expTypeId, accId, noteTxt, expDate) => {
+      let expense_id = null, acc_move_id = null;
+      if (fin === 'gasto' && outUsd > 0.004) {
+        const exps = this.mem.expenses || [];
+        expense_id = this.nextId('expenses');
+        exps.unshift({
+          id: expense_id,
+          expense_type_id: expTypeId || null,
+          description: noteTxt || 'Pérdida de inventario',
+          account_id: null,
+          currency: 'USD',
+          amount: this.r2(outUsd),
+          amount_usd: this.r2(outUsd),
+          exchange_rate: rate,
+          expense_date: expDate || today,
+          status: 'registrado',
+          ref_type: 'ajuste_masivo',
+          ref_id: adjId,
+          created_at: now
+        });
+        await this.saveTable('expenses', exps);
+      } else if (fin === 'pago' && inUsd > 0.004 && accId) {
+        const acc = accById(accId);
+        const amt = acc?.currency === 'USD' ? this.r2(inUsd) : this.r2(inUsd * rate);
+        const mv = await this.addAccMove(accId, -amt, 'pago', noteTxt || 'Pago ajuste ingreso', {ref_type: 'ajuste_masivo', ref_id: adjId});
+        acc_move_id = mv ? mv.id : null;
+      }
+      return {expense_id, acc_move_id};
+    };
+
     if (fnName === 'ajuste_masivo2') {
       const mode = P.p_mode || 'conteo', adjId = this.nextId('inventory_adjustments');
       const stList = this.computeView('stock_actual');
@@ -2719,21 +2815,120 @@ const LDB = {
         logItems.push({product_id: Number(it.product_id), name: pr?.name || st?.name || ('Producto #' + it.product_id), sku: pr?.sku || null, unit: pr?.unit || 'und', prev_stock: curSt, new_stock: this.r3(curSt + delta), delta, unit_cost_usd: this.r4(uc), total_usd: this.r2(Math.abs(delta) * uc)});
         n++;
       }
+      const finLinks = n > 0
+        ? await applyAdjFinance(adjId, P.p_fin || 'none', outUsd, inUsd, P.p_expense_type_id, P.p_account_id, P.p_note, today)
+        : {expense_id: null, acc_move_id: null};
       if (n > 0) {
         const adjs = this.mem.inventory_adjustments || [];
-        adjs.unshift({id: adjId, mode, reason: P.p_reason || 'otro', note: P.p_note || null, fin_effect: P.p_fin || 'none', account_id: P.p_account_id || null, expense_type_id: P.p_expense_type_id || null, items_count: n, in_usd: this.r2(inUsd), out_usd: this.r2(outUsd), items: logItems, created_by: this.mem.settings?.[0]?.owner_name || 'Dueño', created_at: now});
+        adjs.unshift({id: adjId, status: 'activo', mode, reason: P.p_reason || 'otro', note: P.p_note || null, fin_effect: P.p_fin || 'none', account_id: P.p_account_id || null, expense_type_id: P.p_expense_type_id || null, expense_id: finLinks.expense_id, acc_move_id: finLinks.acc_move_id, items_count: n, in_usd: this.r2(inUsd), out_usd: this.r2(outUsd), items: logItems, created_by: this.mem.settings?.[0]?.owner_name || 'Dueño', created_at: now});
         await this.saveTable('inventory_adjustments', adjs);
       }
-      if (P.p_fin === 'gasto' && outUsd > 0.004) {
-        const exps = this.mem.expenses || [];
-        exps.unshift({id: this.nextId('expenses'), expense_type_id: P.p_expense_type_id || null, description: P.p_note || 'Pérdida de inventario', account_id: null, currency: 'USD', amount: this.r2(outUsd), amount_usd: this.r2(outUsd), exchange_rate: rate, expense_date: today, status: 'registrado', created_at: now});
-        await this.saveTable('expenses', exps);
-      } else if (P.p_fin === 'pago' && inUsd > 0.004 && P.p_account_id) {
-        const acc = accById(P.p_account_id);
-        const amt = acc?.currency === 'USD' ? this.r2(inUsd) : this.r2(inUsd * rate);
-        await this.addAccMove(P.p_account_id, -amt, 'pago', P.p_note || 'Pago ajuste ingreso');
-      }
       return {data: {n, ingreso_usd: this.r2(inUsd), perdida_usd: this.r2(outUsd), adjustment_id: n > 0 ? adjId : null}, error: null};
+    }
+
+    if (fnName === 'actualizar_ajuste_inventario') {
+      const adjId = Number(P.p_id);
+      const adjs = this.mem.inventory_adjustments || [];
+      const adj = adjs.find(x => Number(x.id) === adjId);
+      if (!adj) return {data: null, error: new Error('Ajuste no encontrado')};
+      if (adj.status === 'anulado') return {data: null, error: new Error('No se puede editar un ajuste anulado')};
+
+      const oldMoves = (this.mem.inventory_movements || []).filter(m => m.ref_type === 'ajuste_masivo' && Number(m.ref_id) === adjId);
+      const touchedPids = new Set([
+        ...oldMoves.map(m => Number(m.product_id)),
+        ...((adj.items || []).map(i => Number(i.product_id))),
+        ...((P.p_items || []).map(i => Number(i.product_id)))
+      ].filter(Boolean));
+
+      // 1) Revertir movimientos y efecto financiero previos
+      await revertAdjFinance(adj);
+      await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'ajuste_masivo' && Number(m.ref_id) === adjId)), false);
+      for (const pid of touchedPids) await this.recalcularCostos(pid);
+
+      // 2) Aplicar nuevos ítems sobre el stock limpio (sin el ajuste anterior)
+      const mode = P.p_mode || adj.mode || 'conteo';
+      const fin = P.p_fin || 'none';
+      const reason = P.p_reason || 'otro';
+      const noteTxt = P.p_note || null;
+      const stList = this.computeView('stock_actual');
+      let n = 0, inUsd = 0, outUsd = 0;
+      const logItems = [];
+
+      for (const it of (P.p_items || [])) {
+        const st = stList.find(x => Number(x.product_id) === Number(it.product_id));
+        const pr = prodById(it.product_id);
+        const curSt = Number(st?.stock || 0), curCost = Number(st?.avg_cost_usd || pr?.avg_cost_usd || 0);
+        const delta = mode === 'conteo' ? this.r3(Number(it.qty) - curSt) : mode === 'ingreso' ? this.r3(Math.abs(Number(it.qty))) : this.r3(-Math.abs(Number(it.qty)));
+        if (Math.abs(delta) < 0.0004) continue;
+        const uc = delta > 0 ? Number(it.unit_cost_usd ?? curCost) : curCost;
+        await this.addInvMove(it.product_id, delta, uc, (delta < 0 && reason === 'merma') ? 'merma' : 'ajuste', 'ajuste_masivo', adjId, noteTxt, false);
+        if (delta > 0) inUsd += delta * uc; else outUsd += Math.abs(delta) * uc;
+        logItems.push({product_id: Number(it.product_id), name: pr?.name || st?.name || ('Producto #' + it.product_id), sku: pr?.sku || null, unit: pr?.unit || 'und', prev_stock: curSt, new_stock: this.r3(curSt + delta), delta, unit_cost_usd: this.r4(uc), total_usd: this.r2(Math.abs(delta) * uc)});
+        n++;
+      }
+
+      if (!n) {
+        // Restaurar estado si el usuario dejó 0 cambios efectivos (protegido por la UI, pero seguro aquí también)
+        for (const om of oldMoves) (this.mem.inventory_movements || []).push(om);
+        await this.saveTable('inventory_movements', this.mem.inventory_movements || [], false);
+        for (const pid of touchedPids) await this.recalcularCostos(pid);
+        const origExpDate = adj.created_at ? String(adj.created_at).slice(0, 10) : today;
+        const restoredFin = await applyAdjFinance(adjId, adj.fin_effect || 'none', Number(adj.out_usd || 0), Number(adj.in_usd || 0), adj.expense_type_id, adj.account_id, adj.note, origExpDate);
+        adj.expense_id = restoredFin.expense_id;
+        adj.acc_move_id = restoredFin.acc_move_id;
+        await this.saveTable('inventory_adjustments', adjs);
+        return {data: null, error: new Error('Debe quedar al menos un producto con cambio efectivo. Si quieres deshacer todo el ajuste, usa "Anular ajuste".')};
+      }
+
+      for (const pid of touchedPids) await this.recalcularCostos(pid);
+
+      const origExpDate = adj.created_at ? String(adj.created_at).slice(0, 10) : today;
+      const finLinks = await applyAdjFinance(adjId, fin, outUsd, inUsd, P.p_expense_type_id, P.p_account_id, noteTxt, origExpDate);
+
+      adj.status = 'activo';
+      adj.mode = mode;
+      adj.reason = reason;
+      adj.note = noteTxt;
+      adj.fin_effect = fin;
+      adj.account_id = fin === 'pago' ? (P.p_account_id || null) : null;
+      adj.expense_type_id = fin === 'gasto' ? (P.p_expense_type_id || null) : null;
+      adj.expense_id = finLinks.expense_id;
+      adj.acc_move_id = finLinks.acc_move_id;
+      adj.items_count = n;
+      adj.in_usd = this.r2(inUsd);
+      adj.out_usd = this.r2(outUsd);
+      adj.items = logItems;
+      adj.updated_at = now;
+      await this.saveTable('inventory_adjustments', adjs);
+      await this.addAudit('UPDATE', 'inventory_adjustments', adjId, null, {mode, items_count: n, in_usd: adj.in_usd, out_usd: adj.out_usd});
+      return {data: {n, ingreso_usd: adj.in_usd, perdida_usd: adj.out_usd, adjustment_id: adjId}, error: null};
+    }
+
+    if (fnName === 'anular_ajuste_inventario') {
+      const adjId = Number(P.p_id);
+      const adjs = this.mem.inventory_adjustments || [];
+      const adj = adjs.find(x => Number(x.id) === adjId);
+      if (!adj) return {data: null, error: new Error('Ajuste no encontrado')};
+      if (adj.status === 'anulado') return {data: {ok: true, id: adjId}, error: null};
+
+      const oldMoves = (this.mem.inventory_movements || []).filter(m => m.ref_type === 'ajuste_masivo' && Number(m.ref_id) === adjId);
+      const touchedPids = new Set([
+        ...oldMoves.map(m => Number(m.product_id)),
+        ...((adj.items || []).map(i => Number(i.product_id)))
+      ].filter(Boolean));
+
+      await revertAdjFinance(adj);
+      await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'ajuste_masivo' && Number(m.ref_id) === adjId)), false);
+      for (const pid of touchedPids) await this.recalcularCostos(pid);
+
+      adj.status = 'anulado';
+      adj.voided_at = now;
+      adj.void_reason = P.p_reason || null;
+      adj.expense_id = null;
+      adj.acc_move_id = null;
+      await this.saveTable('inventory_adjustments', adjs);
+      await this.addAudit('UPDATE', 'inventory_adjustments', adjId, {status: 'activo'}, {status: 'anulado'});
+      return {data: {ok: true, id: adjId}, error: null};
     }
 
     // ---- COTIZACIONES ----

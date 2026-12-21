@@ -2,6 +2,7 @@
 const AJ = {
   sub: 'nuevo',    // 'individual' | 'nuevo' | 'historial'
   prePid: null,
+  editBatch: null,
   mode: 'conteo',
   vals: {},
   costs: {},
@@ -29,6 +30,71 @@ const AJREASON = {
   salida: ['Merma o pérdida', 'Vencido o dañado', 'Uso interno', 'Muestra o regalo', 'Corrección de error']
 };
 
+function resetAjEditState() {
+  AJ.editBatch = null;
+  AJ.vals = {};
+  AJ.costs = {};
+  AJ.note = '';
+  AJ.onlyMod = false;
+  AJ.fin = 'none';
+}
+
+function startEditAdjustment(batch, rows, forceMass = false) {
+  if (!batch || batch.status === 'anulado') return;
+  const items = Array.isArray(batch.items) ? batch.items : [];
+  AJ.editBatch = batch;
+
+  if (!forceMass && items.length === 1) {
+    AJ.sub = 'individual';
+    render();
+    return;
+  }
+
+  // Precargar modo masivo con los valores exactos del ajuste
+  const m = AJMODE[batch.mode] ? batch.mode : 'conteo';
+  AJ.sub = 'nuevo';
+  AJ.mode = m;
+  AJ.fin = batch.fin_effect || 'none';
+  AJ.acc = batch.account_id ? String(batch.account_id) : '';
+  AJ.etype = batch.expense_type_id ? String(batch.expense_type_id) : '';
+  AJ.q = '';
+  AJ.cat = 'all';
+  AJ.onlyMod = true;
+  AJ.vals = {};
+  AJ.costs = {};
+
+  // Separar "Motivo: nota" si coincide con los motivos predefinidos
+  const rawNote = String(batch.note || '').trim();
+  const rs = AJREASON[m] || [];
+  const matchedReason = rs.find(x => rawNote === x || rawNote.startsWith(x + ':'));
+  if (matchedReason) {
+    AJ.reason = matchedReason;
+    AJ.note = rawNote.length > matchedReason.length ? rawNote.slice(matchedReason.length + 1).trim() : '';
+  } else {
+    AJ.reason = (batch.reason === 'merma' && rs.includes('Merma o pérdida')) ? 'Merma o pérdida' : (rs[0] || '');
+    AJ.note = rawNote;
+  }
+
+  const rowMap = new Map((rows || []).map(r => [Number(r.product_id), r]));
+  items.forEach(it => {
+    const pid = Number(it.product_id);
+    if (!pid) return;
+    const oldDelta = Number(it.delta || 0);
+    const curRow = rowMap.get(pid);
+    if (m === 'conteo') {
+      // baseStock + oldDelta === curStock actual (o new_stock si el producto ya no está en rows)
+      const val = curRow ? Math.max(0, Number(curRow.stock || 0)) : Math.max(0, Number(it.new_stock || 0));
+      AJ.vals[pid] = String(Math.round(val * 1000) / 1000);
+    } else {
+      AJ.vals[pid] = String(Math.round(Math.abs(oldDelta) * 1000) / 1000);
+    }
+    if (m === 'ingreso' && it.unit_cost_usd != null) {
+      AJ.costs[pid] = String(Number(it.unit_cost_usd));
+    }
+  });
+  render();
+}
+
 async function viewAjusteMasivo() {
   const isHist = AJ.sub === 'historial';
   const isIndiv = AJ.sub === 'individual';
@@ -43,21 +109,40 @@ async function viewAjusteMasivo() {
     typeof getUntrackedIds === 'function' ? getUntrackedIds() : Promise.resolve(new Set())
   ]);
   const rows = rawRows.filter(x => !untrSet.has(Number(x.product_id)));
+  const activeCount = histBatches.filter(b => b.status !== 'anulado').length;
+
+  // Refrescar referencia del ajuste en edición si existe
+  if (AJ.editBatch) {
+    const fresh = histBatches.find(b => Number(b.id) === Number(AJ.editBatch.id));
+    if (!fresh || fresh.status === 'anulado') AJ.editBatch = null;
+    else AJ.editBatch = fresh;
+  }
 
   const tabBar = `<div class="chips" id="ajSubTabs" style="margin:0 0 .8rem">
     <button type="button" data-ajsub="individual" class="${isIndiv ? 'on' : ''}">Movimiento rápido</button>
     <button type="button" data-ajsub="nuevo" class="${!isHist && !isIndiv ? 'on' : ''}">Ajuste masivo</button>
-    <button type="button" data-ajsub="historial" class="${isHist ? 'on' : ''}">Historial (${histBatches.length})</button>
+    <button type="button" data-ajsub="historial" class="${isHist ? 'on' : ''}">Historial (${activeCount})</button>
   </div>`;
 
   if (isHist) {
-    renderAjusteHistorial(tabBar, histBatches, legacyMoves, accs, types);
+    renderAjusteHistorial(tabBar, histBatches, legacyMoves, accs, types, rows);
     return;
   }
   if (isIndiv) {
     renderAjusteIndividual(tabBar, rows, types, accs);
     return;
   }
+
+  const editB = AJ.editBatch;
+  const editIdLbl = editB ? (Number(editB.id) < 0 ? 'LOC-' + Math.abs(editB.id) : '#' + editB.id) : '';
+  const oldDeltaByPid = {};
+  if (editB && Array.isArray(editB.items)) {
+    editB.items.forEach(it => {
+      const pid = Number(it.product_id);
+      if (pid) oldDeltaByPid[pid] = (oldDeltaByPid[pid] || 0) + Number(it.delta || 0);
+    });
+  }
+  const baseStockOf = (r) => Math.round((Number(r.stock || 0) - (oldDeltaByPid[Number(r.product_id)] || 0)) * 1000) / 1000;
 
   const cats = [...new Map(rows.filter(x => x.category_id).map(x => [String(x.category_id), x.category])).entries()], m = AJ.mode, rs = AJREASON[m];
   if (!rs.includes(AJ.reason)) AJ.reason = rs[0];
@@ -72,7 +157,7 @@ async function viewAjusteMasivo() {
     const v = AJ.vals[r.product_id];
     if (v === undefined || v === '') return 0;
     const n = num(v);
-    return m === 'conteo' ? n - +r.stock : m === 'ingreso' ? n : -n;
+    return m === 'conteo' ? Math.round((n - baseStockOf(r)) * 1000) / 1000 : m === 'ingreso' ? n : -n;
   };
   const unitCostOf = (r) => {
     if (m !== 'ingreso') return +r.avg_cost_usd || 0;
@@ -91,9 +176,13 @@ async function viewAjusteMasivo() {
   };
 
   $('#view').innerHTML = `${tabBar}
+    ${editB ? `<div class="card title-row" style="border-left:4px solid var(--pri);padding:.75rem .95rem">
+      <span><b>Corrigiendo ajuste ${editIdLbl}</b><small class="mut" style="display:block">Al guardar se reemplazan sus movimientos y se recalculan stock, costos y saldos.</small></span>
+      <button type="button" class="lnk" id="ajCancelEdit" data-nodelay="1">Cancelar</button>
+    </div>` : ''}
     <div class="card stack">
       <div class="title-row">
-        <h2>Ajuste masivo</h2>
+        <h2>${editB ? `Editar ajuste ${editIdLbl}` : 'Ajuste masivo'}</h2>
         <div class="chips" id="ajM">${Object.entries(AJMODE).map(([k, v]) => `<button type="button" data-m="${k}" class="${k === m ? 'on' : ''}">${v[0]}</button>`).join('')}</div>
       </div>
       <p class="mut" style="margin:0">${AJMODE[m][2]}</p>
@@ -130,8 +219,8 @@ async function viewAjusteMasivo() {
     <div class="card stack aj-footer">
       <div id="ajS"></div>
       <div class="row" style="margin:0">
-        <button type="button" class="btn" id="ajGo">Aplicar</button>
-        <button type="button" class="btn ghost" id="ajClear2">Limpiar</button>
+        <button type="button" class="btn" id="ajGo">${editB ? 'Guardar corrección' : 'Aplicar'}</button>
+        <button type="button" class="btn ghost" id="ajClear2">${editB ? 'Cancelar' : 'Limpiar'}</button>
       </div>
     </div>`;
 
@@ -147,7 +236,7 @@ async function viewAjusteMasivo() {
       const uc = unitCostOf(r), valUsd = Math.abs(d) * uc;
       df.className = 'df ' + (d > 0 ? 'in' : 'outq');
       if (d > 0 && m === 'ingreso') {
-        const st0 = Math.max(+r.stock, 0), c0 = +r.avg_cost_usd || 0;
+        const st0 = Math.max(baseStockOf(r), 0), c0 = +r.avg_cost_usd || 0;
         const newAvg = (st0 + d) > 0 ? ((st0 * c0) + (d * uc)) / (st0 + d) : uc;
         df.textContent = `+${qty(d)} a ${fmtCur(uc, 4)} = ${fmtCur(valUsd)} (nuevo prom: ${fmt(newAvg, 4)})`;
       } else {
@@ -174,24 +263,29 @@ async function viewAjusteMasivo() {
       const a = accs.find(x => String(x.id) === AJ.acc);
       $('#ajAccBal').innerHTML = accBalanceLine(a, a?.currency === 'VES' ? inUsd * (S.rate || 0) : inUsd, true);
     }
-    $('#ajGo').textContent = `Aplicar ajuste (${P.length})`;
+    $('#ajGo').textContent = editB ? `Guardar corrección (${P.length})` : `Aplicar ajuste (${P.length})`;
   };
 
   const draw = () => {
     const list = visibleRows();
     $('#ajL').innerHTML = list.map(r => {
       const curCost = +r.avg_cost_usd || 0;
+      const baseSt = baseStockOf(r);
+      const oldD = oldDeltaByPid[Number(r.product_id)] || 0;
       const costVal = AJ.costs[r.product_id] !== undefined ? AJ.costs[r.product_id] : (curCost > 0 ? curCost : '');
       const valStr = AJ.vals[r.product_id] ?? '';
-      const quickBtn = m === 'salida' && +r.stock > 0
+      const quickBtn = m === 'salida' && baseSt > 0
         ? `<button type="button" class="aj-qbtn" data-all="${r.product_id}" title="Sacar todo el stock">Todo</button>`
         : m === 'conteo'
           ? `<button type="button" class="aj-qbtn" data-zero="${r.product_id}" title="Marcar en 0">0</button>`
           : '';
+      const stInfo = (editB && Math.abs(oldD) > 0.0004)
+        ? `Sin este ajuste: <b>${qty(baseSt)} ${esc(r.unit)}</b> (hoy: ${qty(r.stock)}) | costo ${fmtCur(curCost, 4)}`
+        : `Sistema: <b>${qty(r.stock)} ${esc(r.unit)}</b> | costo ${fmtCur(curCost, 4)}`;
       return `<div class="item aj-row" data-pid="${r.product_id}">
         <span style="flex:1;min-width:140px">
           <b>${esc(r.name)}</b>
-          <small>${r.sku ? esc(r.sku) + ' | ' : ''}Sistema: <b>${qty(r.stock)} ${esc(r.unit)}</b> | costo ${fmtCur(curCost, 4)}</small>
+          <small>${r.sku ? esc(r.sku) + ' | ' : ''}${stInfo}</small>
           <small class="df"></small>
         </span>
         <div class="aj-ctrls">
@@ -200,7 +294,7 @@ async function viewAjusteMasivo() {
             <label style="margin:0">${AJMODE[m][1]}
               <div class="aj-step">
                 <button type="button" class="aj-sb" data-dec="${r.product_id}" aria-label="Restar 1">&minus;</button>
-                <input data-c="${r.product_id}" type="number" step="0.001" min="0" value="${valStr}" placeholder="${m === 'conteo' ? qty(r.stock) : '0'}">
+                <input data-c="${r.product_id}" type="number" step="0.001" min="0" value="${valStr}" placeholder="${m === 'conteo' ? qty(baseSt) : '0'}">
                 <button type="button" class="aj-sb" data-inc="${r.product_id}" aria-label="Sumar 1">+</button>
               </div>
             </label>
@@ -214,8 +308,19 @@ async function viewAjusteMasivo() {
   draw();
 
   document.querySelectorAll('[data-ajsub]').forEach(b => {
-    b.onclick = () => { AJ.sub = b.dataset.ajsub; render(); };
+    b.onclick = () => {
+      if (AJ.editBatch && b.dataset.ajsub !== AJ.sub) resetAjEditState();
+      AJ.sub = b.dataset.ajsub;
+      render();
+    };
   });
+  const cancelEdit = () => {
+    resetAjEditState();
+    AJ.sub = 'historial';
+    render();
+  };
+  if ($('#ajCancelEdit')) $('#ajCancelEdit').onclick = cancelEdit;
+
   $('#ajM').onclick = (e) => {
     const b = e.target.closest('button');
     if (b) { AJ.mode = b.dataset.m; AJ.vals = {}; AJ.costs = {}; AJ.fin = 'none'; AJ.onlyMod = false; render(); }
@@ -235,12 +340,12 @@ async function viewAjusteMasivo() {
     draw();
   };
   $('#ajClear').onclick = clearAll;
-  $('#ajClear2').onclick = clearAll;
+  $('#ajClear2').onclick = editB ? cancelEdit : clearAll;
   if ($('#ajFillSys')) {
     $('#ajFillSys').onclick = () => {
-      visibleRows().forEach(r => { if (AJ.vals[r.product_id] === undefined || AJ.vals[r.product_id] === '') AJ.vals[r.product_id] = String(Math.max(0, +r.stock)); });
+      visibleRows().forEach(r => { if (AJ.vals[r.product_id] === undefined || AJ.vals[r.product_id] === '') AJ.vals[r.product_id] = String(Math.max(0, baseStockOf(r))); });
       draw();
-      toast('Cantidades rellenadas con el stock del sistema');
+      toast('Cantidades rellenadas con el stock base');
     };
   }
 
@@ -255,11 +360,12 @@ async function viewAjusteMasivo() {
     if (!pid) return;
     const r = rows.find(x => String(x.product_id) === String(pid));
     if (!r) return;
-    const base = AJ.vals[pid] !== undefined && AJ.vals[pid] !== '' ? num(AJ.vals[pid]) : (m === 'conteo' ? Math.max(0, +r.stock) : 0);
+    const baseSt = baseStockOf(r);
+    const base = AJ.vals[pid] !== undefined && AJ.vals[pid] !== '' ? num(AJ.vals[pid]) : (m === 'conteo' ? Math.max(0, baseSt) : 0);
     let next = base;
     if (inc) next = Math.round((base + 1) * 1000) / 1000;
     else if (dec) next = Math.max(0, Math.round((base - 1) * 1000) / 1000);
-    else if (all) next = Math.max(0, +r.stock);
+    else if (all) next = Math.max(0, baseSt);
     else if (zr) next = 0;
     AJ.vals[pid] = String(next);
     const inp = document.querySelector(`#ajL input[data-c="${pid}"]`);
@@ -296,39 +402,65 @@ async function viewAjusteMasivo() {
       qty: m === 'conteo' ? num(AJ.vals[r.product_id]) : Math.abs(delta(r)),
       unit_cost_usd: m === 'ingreso' ? unitCostOf(r) : (+r.avg_cost_usd || 0)
     }));
-    if (!it.length) throw new Error('No hay cambios que aplicar');
-    if (!confirm(`Se aplicarán cambios a ${it.length} productos${AJ.fin !== 'none' ? ' con efecto financiero' : ''}. ¿Continuar?`)) return;
-    const touchedIn = m === 'ingreso' ? it.map(x => Number(x.product_id)).filter(Boolean) : [];
+    if (!it.length) throw new Error(editB ? 'Debe quedar al menos un producto con cambio efectivo. Si quieres deshacer todo el ajuste, usa "Anular ajuste" en el historial.' : 'No hay cambios que aplicar');
+    const confirmMsg = editB
+      ? `¿Guardar la corrección del ajuste ${editIdLbl} (${it.length} ${it.length === 1 ? 'producto' : 'productos'})? Se recalcularán stock, costos y saldos.`
+      : `Se aplicarán cambios a ${it.length} productos${AJ.fin !== 'none' ? ' con efecto financiero' : ''}. ¿Continuar?`;
+    if (!confirm(confirmMsg)) return;
+    const touchedIn = (m === 'ingreso' || editB?.mode === 'ingreso')
+      ? [...new Set([...it.map(x => Number(x.product_id)), ...((editB?.items || []).map(x => Number(x.product_id)))].filter(Boolean))]
+      : [];
     const beforeCosts = (touchedIn.length && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
-    const res = await q(db.rpc('ajuste_masivo2', {
+    const payload = {
       p_items: it, p_mode: m,
       p_reason: AJ.reason === 'Merma o pérdida' || AJ.reason === 'Vencido o dañado' ? 'merma' : 'otro',
       p_note: AJ.reason + (AJ.note ? ': ' + AJ.note : ''),
       p_fin: AJ.fin,
       p_account_id: AJ.fin === 'pago' ? +AJ.acc : null,
       p_expense_type_id: AJ.fin === 'gasto' ? +AJ.etype || null : null
-    }));
-    AJ.vals = {}; AJ.costs = {}; AJ.note = ''; AJ.onlyMod = false;
-    toast(`${res.n} productos ajustados${+res.perdida_usd && AJ.fin === 'gasto' ? ' | pérdida registrada: ' + fmtCur(res.perdida_usd) : ''}`);
+    };
+    const res = editB
+      ? await q(db.rpc('actualizar_ajuste_inventario', {p_id: editB.id, ...payload}))
+      : await q(db.rpc('ajuste_masivo2', payload));
+    const wasEditLbl = editIdLbl;
+    resetAjEditState();
+    toast(wasEditLbl
+      ? `Ajuste ${wasEditLbl} actualizado (${res.n} ${res.n === 1 ? 'producto' : 'productos'}). Stock, costos y saldos recalculados.`
+      : `${res.n} productos ajustados${+res.perdida_usd && AJ.fin === 'gasto' ? ' | pérdida registrada: ' + fmtCur(res.perdida_usd) : ''}`);
     AJ.sub = 'historial';
     render();
     if (beforeCosts && touchedIn.length && typeof checkPurchaseCostImpact === 'function') {
-      await checkPurchaseCostImpact(beforeCosts, touchedIn, {title: 'Ajuste de ingreso'});
+      await checkPurchaseCostImpact(beforeCosts, touchedIn, {title: wasEditLbl ? `Corrección ajuste ${wasEditLbl}` : 'Ajuste de ingreso'});
     }
   });
 }
 
 function renderAjusteIndividual(tabBar, rows, types, accs) {
-  const preId = AJ.prePid ? String(AJ.prePid) : '';
+  const editB = AJ.editBatch && AJ.editBatch.status !== 'anulado' ? AJ.editBatch : null;
+  const editItem = (editB && Array.isArray(editB.items) && editB.items.length === 1) ? editB.items[0] : null;
+  const isEdit = !!(editB && editItem);
+  const editIdLbl = isEdit ? (Number(editB.id) < 0 ? 'LOC-' + Math.abs(editB.id) : '#' + editB.id) : '';
+  const preId = isEdit ? String(editItem.product_id) : (AJ.prePid ? String(AJ.prePid) : '');
   AJ.prePid = null;
-  const defLossType = String(types.find(t => t.name === 'Pérdida de inventario')?.id || types[0]?.id || '');
-  const defAccId = accs[0] ? String(accs[0].id) : '';
+
+  const initKind = isEdit
+    ? (editB.mode === 'ingreso' ? 'in' : editB.mode === 'conteo' ? 'count' : editB.reason === 'merma' ? 'merma' : 'out')
+    : 'in';
+  const defLossType = String((isEdit && editB.expense_type_id) ? editB.expense_type_id : (types.find(t => t.name === 'Pérdida de inventario')?.id || types[0]?.id || ''));
+  const defAccId = (isEdit && editB.account_id) ? String(editB.account_id) : (accs[0] ? String(accs[0].id) : '');
 
   $('#view').innerHTML = `${tabBar}
+    ${isEdit ? `<div class="card title-row" style="border-left:4px solid var(--pri);padding:.75rem .95rem">
+      <span><b>Corrigiendo ajuste ${editIdLbl}</b><small class="mut" style="display:block">Al guardar se actualiza el movimiento original sin crear duplicados.</small></span>
+      <div class="row0" style="gap:.45rem">
+        <button type="button" class="lnk" id="mToMass" data-nodelay="1" style="font-size:.82rem">Añadir más productos</button>
+        <button type="button" class="lnk" id="mCancelEdit" data-nodelay="1">Cancelar</button>
+      </div>
+    </div>` : ''}
     <div class="card stack">
       <div>
-        <h2 style="margin-bottom:.15rem">Movimiento rápido (1 producto)</h2>
-        <small class="mut">Registra una entrada, salida, merma o conteo físico puntual sin recorrer toda la lista.</small>
+        <h2 style="margin-bottom:.15rem">${isEdit ? `Editar ajuste ${editIdLbl}` : 'Movimiento rápido (1 producto)'}</h2>
+        <small class="mut">${isEdit ? 'Corrige cantidad, tipo, costo, efecto financiero o nota de este ajuste.' : 'Registra una entrada, salida, merma o conteo físico puntual sin recorrer toda la lista.'}</small>
       </div>
       ${rows.length ? `<form id="mForm" class="stack">
         <div class="stack" style="gap:.3rem">
@@ -338,10 +470,10 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
         </div>
         <div class="grid">
           <label>Movimiento<select name="kind">
-            <option value="in">Entrada / ajuste de ingreso</option>
-            <option value="out">Salida o corrección</option>
-            <option value="merma">Merma o pérdida</option>
-            <option value="count">Conteo físico (cantidad real)</option>
+            <option value="in" ${initKind === 'in' ? 'selected' : ''}>Entrada / ajuste de ingreso</option>
+            <option value="out" ${initKind === 'out' ? 'selected' : ''}>Salida o corrección</option>
+            <option value="merma" ${initKind === 'merma' ? 'selected' : ''}>Merma o pérdida</option>
+            <option value="count" ${initKind === 'count' ? 'selected' : ''}>Conteo físico (cantidad real)</option>
           </select></label>
           <label id="mModeW" class="hidden">Ingresar en<select name="qty_mode" id="mMode"><option value="unit">Unidades</option><option value="pack">Bultos / Cajas</option></select></label>
           <label id="mQtyLbl">Cantidad<input name="qty" type="number" step="0.001" min="0" required></label>
@@ -353,24 +485,45 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
           <label id="mFinAccW" class="hidden">Pagado desde<select name="account_id" id="mFinAcc">${acctOpts(accs, defAccId)}</select></label>
         </div>
         <small id="mFinAccBal" class="hidden" style="display:block;margin-top:-.45rem"></small>
-        <label style="margin:0">Nota (opcional)<input name="notes" placeholder="Ej: derrame en bodega, muestra, conteo rápido"></label>
+        <label style="margin:0">Nota (opcional)<input name="notes" value="${esc(isEdit ? (editB.note || '') : '')}" placeholder="Ej: derrame en bodega, muestra, conteo rápido"></label>
         <p class="mut" id="mValInfo" style="margin:0"></p>
         <small class="mut" id="mHint" style="display:block;line-height:1.35">En ingreso puedes indicar el costo unitario y se recalculará el costo promedio. En salida o conteo se aplica el costo actual del producto.</small>
-        <div class="row" style="margin:0"><button class="btn" type="submit">Registrar movimiento</button></div>
+        <div class="row" style="margin:0">
+          <button class="btn" type="submit">${isEdit ? 'Guardar corrección' : 'Registrar movimiento'}</button>
+          ${isEdit ? '<button type="button" class="btn ghost" id="mCancelBtn" data-nodelay="1">Cancelar</button>' : ''}
+        </div>
       </form>` : '<p class="mut" style="margin:0">Primero crea productos con inventario en la pestaña Productos.</p>'}
     </div>`;
 
   document.querySelectorAll('[data-ajsub]').forEach(b => {
-    b.onclick = () => { AJ.sub = b.dataset.ajsub; render(); };
+    b.onclick = () => {
+      if (AJ.editBatch && b.dataset.ajsub !== AJ.sub) resetAjEditState();
+      AJ.sub = b.dataset.ajsub;
+      render();
+    };
   });
+  const cancelIndEdit = () => {
+    resetAjEditState();
+    AJ.sub = 'historial';
+    render();
+  };
+  if ($('#mCancelEdit')) $('#mCancelEdit').onclick = cancelIndEdit;
+  if ($('#mCancelBtn')) $('#mCancelBtn').onclick = cancelIndEdit;
+  if ($('#mToMass') && isEdit) $('#mToMass').onclick = () => startEditAdjustment(editB, rows, true);
 
   const form = $('#mForm');
   if (!form) return;
 
-  const syncFinOpts = () => {
+  const baseStockOfProd = (p) => {
+    if (!p) return 0;
+    const oldD = (isEdit && Number(editItem.product_id) === Number(p.product_id)) ? Number(editItem.delta || 0) : 0;
+    return Math.round((Number(p.stock || 0) - oldD) * 1000) / 1000;
+  };
+
+  const syncFinOpts = (forceVal = null) => {
     const kind = form.elements.kind.value;
     const finSel = $('#mFin');
-    const prev = finSel.value || 'none';
+    const prev = forceVal !== null ? forceVal : (finSel.value || 'none');
     const opts = kind === 'in'
       ? {none: 'No afecta las finanzas', pago: 'Sí: lo pagué desde una cuenta'}
       : {none: 'No afecta las finanzas', gasto: 'Sí: registrar como pérdida (gasto) por su costo'};
@@ -393,6 +546,8 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
     }
     const curCost = Number(p.avg_cost_usd || 0);
     const curStock = Number(p.stock || 0);
+    const baseStock = baseStockOfProd(p);
+    const sameEditProd = isEdit && Number(editItem.product_id) === pid;
     const costInp = $('#mCost');
     const costLbl = $('#mCostLbl');
     const modeW = $('#mModeW'), modeSel = $('#mMode'), qtyLbl = $('#mQtyLbl');
@@ -417,7 +572,10 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
       costLbl.firstChild.textContent = usePack ? `Costo por ${pName} (${curLabel()})` : `Costo unitario de entrada (${curLabel()})`;
       costInp.readOnly = false;
       costInp.disabled = false;
-      if (resetCost || costInp.value === '') costInp.value = curCost > 0 ? Math.round(curCost * mult * 10000) / 10000 : 0;
+      if (resetCost || costInp.value === '') {
+        const defUc = (sameEditProd && editB.mode === 'ingreso' && editItem.unit_cost_usd != null) ? Number(editItem.unit_cost_usd) : curCost;
+        costInp.value = defUc > 0 ? Math.round(defUc * mult * 10000) / 10000 : 0;
+      }
     } else {
       costLbl.firstChild.textContent = kind === 'count' ? `Costo actual del producto (${curLabel()})` : `Costo de salida (fijo actual ${curLabel()})`;
       costInp.value = curCost;
@@ -429,23 +587,24 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
     const qv = Math.round(rawQ * mult * 1000) / 1000;
     const uc = kind === 'in' ? ((+costInp.value || 0) / mult) : curCost;
     const pkNote = usePack && rawQ > 0 ? ` (${qty(rawQ)} ${typeof packPlural === 'function' ? packPlural(pName, rawQ) : pName} = <b>${qty(qv)} ${esc(p.unit)}</b>)` : '';
+    const stBaseNote = sameEditProd ? `Sin este ajuste: <b>${qty(baseStock)} ${esc(p.unit)}</b> (hoy: ${qty(curStock)})` : `Stock en sistema: <b>${qty(curStock)} ${esc(p.unit)}</b>`;
     let inTot = 0;
     if (kind === 'in') {
       inTot = qv * uc;
-      const newAvg = (Math.max(curStock, 0) + qv) > 0
-        ? ((Math.max(curStock, 0) * curCost) + (qv * uc)) / (Math.max(curStock, 0) + qv)
+      const newAvg = (Math.max(baseStock, 0) + qv) > 0
+        ? ((Math.max(baseStock, 0) * curCost) + (qv * uc)) / (Math.max(baseStock, 0) + qv)
         : uc;
       $('#mValInfo').innerHTML = qv > 0
-        ? `Valor de entrada${pkNote}: <b>${fmtCur(inTot)}</b>${S.rate ? ' (' + fmt(inTot * S.rate) + ' Bs)' : ''} | Costo unit: <b>${fmtCur(uc, 4)}</b> | Nuevo prom: <b>${fmtCur(newAvg, 4)}</b>`
-        : `Costo actual: ${fmtCur(curCost, 4)} | Stock actual: ${qty(curStock)} ${esc(p.unit)}${upk > 1 && typeof packBreakdown === 'function' ? ' (' + esc(packBreakdown(curStock, upk, pName, p.unit)) + ')' : ''}`;
+        ? `Valor de entrada${pkNote}: <b>${fmtCur(inTot)}</b>${S.rate ? ' (' + fmt(inTot * S.rate) + ' Bs)' : ''} | Costo unit: <b>${fmtCur(uc, 4)}</b> | Stock final: <b>${qty(baseStock + qv)} ${esc(p.unit)}</b>${!sameEditProd ? ` | Nuevo prom: <b>${fmtCur(newAvg, 4)}</b>` : ''}`
+        : `Costo actual: ${fmtCur(curCost, 4)} | ${stBaseNote}${upk > 1 && typeof packBreakdown === 'function' ? ' (' + esc(packBreakdown(curStock, upk, pName, p.unit)) + ')' : ''}`;
     } else if (kind === 'count') {
-      const diff = Math.round((qv - curStock) * 1000) / 1000;
-      $('#mValInfo').innerHTML = `Stock en sistema: <b>${qty(curStock)} ${esc(p.unit)}</b>${pkNote} | Diferencia: <b>${diff >= 0 ? '+' : ''}${qty(diff)}</b> (${fmtCur(Math.abs(diff) * curCost)})`;
+      const diff = Math.round((qv - baseStock) * 1000) / 1000;
+      $('#mValInfo').innerHTML = `${stBaseNote}${pkNote} | Diferencia: <b>${diff >= 0 ? '+' : ''}${qty(diff)}</b> (${fmtCur(Math.abs(diff) * curCost)})`;
     } else {
       const tot = qv * curCost;
       $('#mValInfo').innerHTML = qv > 0
-        ? `Salida${pkNote} al costo actual (${fmtCur(curCost, 4)}): <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Stock restante: <b>${qty(curStock - qv)} ${esc(p.unit)}</b>`
-        : `Sale al costo actual: <b>${fmtCur(curCost, 4)}</b> | Disponible: ${qty(curStock)} ${esc(p.unit)}`;
+        ? `Salida${pkNote} al costo actual (${fmtCur(curCost, 4)}): <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''} | Stock restante: <b>${qty(baseStock - qv)} ${esc(p.unit)}</b>`
+        : `Sale al costo actual: <b>${fmtCur(curCost, 4)}</b> | ${stBaseNote}`;
     }
     if ($('#mFin').value === 'pago' && $('#mFinAccBal')) {
       const a = accs.find(x => String(x.id) === $('#mFinAcc').value);
@@ -555,9 +714,21 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
   };
 
   const picker = mountQuickMovePicker();
-  syncFinOpts();
-  if (preId) picker.setSelected(preId, {focusQty: true});
-  else syncMovUI(true);
+  syncFinOpts(isEdit ? (editB.fin_effect || 'none') : null);
+  if (preId) {
+    picker.setSelected(preId, {focusQty: !isEdit});
+    if (isEdit) {
+      const p0 = rows.find(x => String(x.product_id) === preId);
+      const preQty = initKind === 'count'
+        ? Math.max(0, Number(p0 ? p0.stock : editItem.new_stock || 0))
+        : Math.abs(Number(editItem.delta || 0));
+      form.elements.qty.value = Math.round(preQty * 1000) / 1000;
+      if (initKind === 'in' && editItem.unit_cost_usd != null) $('#mCost').value = Number(editItem.unit_cost_usd);
+      syncMovUI(false);
+    }
+  } else {
+    syncMovUI(true);
+  }
 
   form.elements.kind.onchange = () => { syncFinOpts(); syncMovUI(true); };
   $('#mFin').onchange = () => { syncFinOpts(); syncMovUI(false); };
@@ -577,8 +748,9 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
     const n = Math.round(rawN * mult * 1000) / 1000;
     run(async () => {
       if (kind !== 'count' && !(n > 0)) throw new Error('La cantidad debe ser mayor que cero');
-      const deltaVal = Math.round((kind === 'in' ? n : kind === 'count' ? n - Number(p.stock) : -n) * 1000) / 1000;
-      if (Math.abs(deltaVal) < 0.0004) throw new Error('El conteo coincide con el sistema: no hay nada que ajustar');
+      const baseStock = baseStockOfProd(p);
+      const deltaVal = Math.round((kind === 'in' ? n : kind === 'count' ? n - baseStock : -n) * 1000) / 1000;
+      if (Math.abs(deltaVal) < 0.0004) throw new Error(isEdit ? 'El conteo coincide con el stock sin este ajuste (diferencia 0). Si deseas eliminarlo, usa "Anular ajuste".' : 'El conteo coincide con el sistema: no hay nada que ajustar');
       const unitCost = kind === 'in'
         ? Math.max(0, Number($('#mCost').value || 0) / mult)
         : (Number(p.avg_cost_usd) || 0);
@@ -588,9 +760,12 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
       const noteTxt = [userNote || defLabel, packTag].filter(Boolean).join(' · ');
       const finEffect = String($('#mFin').value || 'none');
       const modeMap = {in: 'ingreso', out: 'salida', merma: 'salida', count: 'conteo'};
-      const beforeCosts = (kind === 'in' && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
+      const touchedPids = (kind === 'in' || editB?.mode === 'ingreso')
+        ? [...new Set([pid, ...(isEdit ? [Number(editItem.product_id)] : [])].filter(Boolean))]
+        : [];
+      const beforeCosts = (touchedPids.length && typeof snapshotProductCosts === 'function') ? await snapshotProductCosts() : null;
 
-      await q(db.rpc('ajuste_masivo2', {
+      const payload = {
         p_items: [{product_id: pid, qty: n, unit_cost_usd: Math.round(unitCost * 10000) / 10000}],
         p_mode: modeMap[kind] || 'conteo',
         p_reason: kind === 'merma' ? 'merma' : 'otro',
@@ -598,28 +773,37 @@ function renderAjusteIndividual(tabBar, rows, types, accs) {
         p_fin: finEffect,
         p_account_id: finEffect === 'pago' ? +$('#mFinAcc').value : null,
         p_expense_type_id: finEffect === 'gasto' ? (+$('#mFinType').value || null) : null
-      }));
+      };
 
-      toast(kind === 'count' ? 'Conteo aplicado: ajuste de ' + (deltaVal > 0 ? '+' : '') + qty(deltaVal) : 'Movimiento registrado');
+      if (isEdit) {
+        await q(db.rpc('actualizar_ajuste_inventario', {p_id: editB.id, ...payload}));
+        resetAjEditState();
+        toast(`Ajuste ${editIdLbl} actualizado. Stock, costos y saldos recalculados.`);
+        AJ.sub = 'historial';
+      } else {
+        await q(db.rpc('ajuste_masivo2', payload));
+        toast(kind === 'count' ? 'Conteo aplicado: ajuste de ' + (deltaVal > 0 ? '+' : '') + qty(deltaVal) : 'Movimiento registrado');
+      }
       render();
-      if (beforeCosts && typeof checkPurchaseCostImpact === 'function') {
-        await checkPurchaseCostImpact(beforeCosts, [pid], {title: 'Ingreso en inventario'});
+      if (beforeCosts && touchedPids.length && typeof checkPurchaseCostImpact === 'function') {
+        await checkPurchaseCostImpact(beforeCosts, touchedPids, {title: isEdit ? `Corrección ajuste ${editIdLbl}` : 'Ingreso en inventario'});
       }
     });
   };
 }
 
-function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
+function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types, rows = []) {
   const MLAB = {conteo: 'Conteo real', ingreso: 'Ingreso', salida: 'Salida'};
   const accName = (id) => accs.find(a => String(a.id) === String(id))?.name || '';
   const typeName = (id) => types.find(t => String(t.id) === String(id))?.name || '';
 
-  const totIn = batches.reduce((s, b) => s + Number(b.in_usd || 0), 0);
-  const totOut = batches.reduce((s, b) => s + Number(b.out_usd || 0), 0);
+  const activeBatches = batches.filter(b => b.status !== 'anulado');
+  const totIn = activeBatches.reduce((s, b) => s + Number(b.in_usd || 0), 0);
+  const totOut = activeBatches.reduce((s, b) => s + Number(b.out_usd || 0), 0);
 
   $('#view').innerHTML = `${tabBar}
     <div class="stats">
-      <div class="stat"><span>Ajustes registrados</span><b>${batches.length}</b></div>
+      <div class="stat"><span>Ajustes activos</span><b>${activeBatches.length}</b></div>
       <div class="stat"><span>Total entradas</span><b class="pos">+${fmtCur(totIn)}</b></div>
       <div class="stat bad"><span>Total salidas</span><b>-${fmtCur(totOut)}</b></div>
     </div>
@@ -651,16 +835,20 @@ function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
     });
     $('#ajHL').innerHTML = list.map(b => {
       const idLbl = Number(b.id) < 0 ? 'LOC-' + Math.abs(b.id) : '#' + b.id;
+      const isVoid = b.status === 'anulado';
       const finTxt = b.fin_effect === 'gasto' ? ' · Gasto' : b.fin_effect === 'pago' ? ' · Pagado' : '';
-      return `<button class="item" data-bid="${b.id}">
+      const stTag = isVoid
+        ? ' <span class="badge out" style="font-size:.66rem;vertical-align:middle">Anulado</span>'
+        : (b.updated_at ? ' <span class="badge" style="font-size:.66rem;vertical-align:middle">Editado</span>' : '');
+      return `<button class="item" data-bid="${b.id}" style="${isVoid ? 'opacity:.65' : ''}">
         <span style="flex:1">
-          <b>${idLbl} · ${esc(MLAB[b.mode] || b.mode)} (${b.items_count} ${b.items_count === 1 ? 'producto' : 'productos'})</b>
+          <b style="${isVoid ? 'text-decoration:line-through' : ''}">${idLbl} · ${esc(MLAB[b.mode] || b.mode)} (${b.items_count} ${b.items_count === 1 ? 'producto' : 'productos'})</b>${stTag}
           <small>${fdate(b.created_at)} · ${esc(b.created_by || 'Usuario')}${finTxt}</small>
           ${b.note ? `<small style="display:block">${esc(b.note)}</small>` : ''}
         </span>
         <span class="n">
-          ${+b.in_usd > 0 ? `<b class="pos">+${fmtCur(b.in_usd)}</b>` : ''}
-          ${+b.out_usd > 0 ? `<b class="neg">-${fmtCur(b.out_usd)}</b>` : ''}
+          ${+b.in_usd > 0 ? `<b class="${isVoid ? 'mut' : 'pos'}">+${fmtCur(b.in_usd)}</b>` : ''}
+          ${+b.out_usd > 0 ? `<b class="${isVoid ? 'mut' : 'neg'}">-${fmtCur(b.out_usd)}</b>` : ''}
           ${!(+b.in_usd > 0) && !(+b.out_usd > 0) ? `<small class="mut">${fmtCur(0)}</small>` : ''}
         </span>
       </button>`;
@@ -684,17 +872,18 @@ function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
     if (!b) return;
     const items = Array.isArray(b.items) ? b.items : [];
     const idLbl = Number(b.id) < 0 ? 'LOC-' + Math.abs(b.id) : '#' + b.id;
+    const isVoid = b.status === 'anulado';
     const finDesc = b.fin_effect === 'gasto'
       ? `Registrado como gasto (${typeName(b.expense_type_id) || 'Pérdida de inventario'})`
       : b.fin_effect === 'pago'
         ? `Pagado desde ${accName(b.account_id) || 'cuenta'}`
         : 'Sin efecto financiero';
 
-    openSheet(`Ajuste ${idLbl} · ${MLAB[b.mode] || b.mode}`, `
-      <p class="mut" style="margin:0 0 .6rem">${fdate(b.created_at)} · Responsable: <b>${esc(b.created_by || 'Usuario')}</b><br>${esc(finDesc)}${b.note ? '<br>Nota: ' + esc(b.note) : ''}</p>
+    openSheet(`Ajuste ${idLbl} · ${MLAB[b.mode] || b.mode}${isVoid ? ' (Anulado)' : ''}`, `
+      <p class="mut" style="margin:0 0 .6rem">${fdate(b.created_at)} · Responsable: <b>${esc(b.created_by || 'Usuario')}</b><br>${esc(finDesc)}${b.note ? '<br>Nota: ' + esc(b.note) : ''}${b.updated_at && !isVoid ? `<br><small>Última corrección: ${fdate(b.updated_at)}</small>` : ''}${isVoid && b.voided_at ? `<br><span class="bad"><b>Anulado el ${fdate(b.voided_at)}</b></span>` : ''}</p>
       <div class="rl"><span>Productos ajustados</span><b>${b.items_count}</b></div>
-      ${+b.in_usd > 0 ? `<div class="rl"><span>Valor entradas</span><b class="pos">+${fmtCur(b.in_usd)}</b></div>` : ''}
-      ${+b.out_usd > 0 ? `<div class="rl"><span>Valor salidas</span><b class="neg">-${fmtCur(b.out_usd)}</b></div>` : ''}
+      ${+b.in_usd > 0 ? `<div class="rl"><span>Valor entradas</span><b class="${isVoid ? 'mut' : 'pos'}">+${fmtCur(b.in_usd)}</b></div>` : ''}
+      ${+b.out_usd > 0 ? `<div class="rl"><span>Valor salidas</span><b class="${isVoid ? 'mut' : 'neg'}">-${fmtCur(b.out_usd)}</b></div>` : ''}
       <div class="scroll" style="margin-top:.8rem"><table>
         <thead><tr><th>Producto</th><th class="n">Antes &rarr; Después</th><th class="n">Cambio</th><th class="n">Costo</th><th class="n">Total ${esc(curLabel())}</th></tr></thead>
         <tbody>${items.map(i => `<tr>
@@ -705,20 +894,44 @@ function renderAjusteHistorial(tabBar, batches, legacyMoves, accs, types) {
           <td class="n">${fmt(i.total_usd)}</td>
         </tr>`).join('')}</tbody>
       </table></div>
+      ${!isVoid ? `<div class="row">
+        <button type="button" class="btn" id="ajEditBtn" data-nodelay="1">Editar ajuste</button>
+        <button type="button" class="btn ghost" id="ajVoidBtn" data-nodelay="1" style="color:var(--bad)">Anular ajuste</button>
+      </div>` : ''}
       <div class="row">
         <button type="button" class="btn ghost" id="ajCsv">Descargar CSV</button>
-        <button type="button" class="btn" id="ajWa">Compartir resumen</button>
+        <button type="button" class="btn ghost" id="ajWa">Compartir resumen</button>
       </div>`);
 
+    if ($('#ajEditBtn')) {
+      $('#ajEditBtn').onclick = () => {
+        closeSheet();
+        startEditAdjustment(b, rows, false);
+      };
+    }
+    if ($('#ajVoidBtn')) {
+      $('#ajVoidBtn').onclick = () => run(async () => {
+        const finWarn = b.fin_effect === 'gasto'
+          ? '\nTambién se revertirá el gasto de pérdida asociado.'
+          : b.fin_effect === 'pago'
+            ? '\nTambién se devolverá el pago descontado de la cuenta.'
+            : '';
+        if (!confirm(`¿Anular el ajuste ${idLbl}? Se revertirá su impacto en inventario y costos promedio.${finWarn}`)) return;
+        await q(db.rpc('anular_ajuste_inventario', {p_id: b.id}));
+        closeSheet();
+        toast(`Ajuste ${idLbl} anulado. Stock, costos y saldos restaurados.`);
+        render();
+      });
+    }
     $('#ajCsv').onclick = () => {
       const esc2 = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-      const csv = [`Producto,SKU,Unidad,Stock Anterior,Stock Nuevo,Cambio,Costo ${curCode()},Total ${curCode()}`, 
+      const csv = [`Producto,SKU,Unidad,Stock Anterior,Stock Nuevo,Cambio,Costo ${curCode()},Total ${curCode()}`,
         ...items.map(i => [esc2(i.name), esc2(i.sku), esc2(i.unit), i.prev_stock, i.new_stock, i.delta, i.unit_cost_usd, i.total_usd].join(','))].join('\n');
       downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `ajuste_${b.id}_${caracasDate()}.csv`);
     };
     $('#ajWa').onclick = () => {
       const lines = [
-        `*AJUSTE DE INVENTARIO ${idLbl} (${MLAB[b.mode] || b.mode})*`,
+        `*AJUSTE DE INVENTARIO ${idLbl} (${MLAB[b.mode] || b.mode})${isVoid ? ' - ANULADO' : ''}*`,
         `Fecha: ${fdate(b.created_at)} · Por: ${b.created_by || 'Usuario'}`,
         b.note ? `Nota: ${b.note}` : '',
         '',
