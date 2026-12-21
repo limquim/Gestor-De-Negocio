@@ -185,6 +185,117 @@ function showPrev(blobP, set) {
   });
 }
 
+
+// Ajuste inteligente del nombre del negocio en tickets:
+// 1) Reduce ligeramente el tamaño para mantenerlo en 1 sola línea limpia (ej. "Suministros y Soluciones LimQuim C.A.").
+// 2) Si es sumamente largo, divide en 2 líneas balanceadas sin dejar sufijos huérfanos ("C.A.", "S.A.", etc.) ni conectores sueltos.
+const BIZ_SUFFIX_RX = /^(c\.?a\.?|s\.?a\.?|s\.?r\.?l\.?|r\.?l\.?|f\.?p\.?|llc|inc\.?)$/i;
+const BIZ_CONN_RX = /^(y|e|o|u|de|del|la|las|los|el|en|para|por|con|&|-)$/i;
+
+function fitBizName(ctx, name, maxW, maxSz, fntFn, weight = 800) {
+  const clean = String(name || 'Mi negocio').trim().replace(/\s+/g, ' ');
+  const meas = (t, sz) => { ctx.font = fntFn(sz, weight); return ctx.measureText(t).width; };
+  const minSingleSz = Math.max(17, Math.round(maxSz * 0.64));
+
+  for (let sz = maxSz; sz >= minSingleSz; sz--) {
+    if (meas(clean, sz) <= maxW) {
+      return {lines: [clean], sz, lineH: Math.round(sz * 1.22), ascent: Math.round(sz * 0.87)};
+    }
+  }
+
+  const words = clean.split(' ');
+  const minTwoSz = Math.max(15, Math.round(maxSz * 0.56));
+  if (words.length >= 2) {
+    const startTwoSz = Math.min(maxSz, Math.max(minSingleSz + 2, Math.round(maxSz * 0.82)));
+    for (let sz = startTwoSz; sz >= minTwoSz; sz--) {
+      let best = null;
+      for (let i = 1; i < words.length; i++) {
+        const l1 = words.slice(0, i).join(' ');
+        const l2 = words.slice(i).join(' ');
+        const w1 = meas(l1, sz), w2 = meas(l2, sz);
+        if (w1 <= maxW && w2 <= maxW) {
+          const orphanPen = (words.length >= 3 && (BIZ_SUFFIX_RX.test(l2) || l2.length <= 5)) ? maxW * 0.65 : 0;
+          const connPen = BIZ_CONN_RX.test(words[i - 1]) ? maxW * 0.22 : 0;
+          const score = Math.abs(w1 - w2) + orphanPen + connPen;
+          if (!best || score < best.score) best = {lines: [l1, l2], score};
+        }
+      }
+      if (best) {
+        return {lines: best.lines, sz, lineH: Math.round(sz * 1.18), ascent: Math.round(sz * 0.86)};
+      }
+    }
+  }
+
+  // Fallback para nombres extremadamente largos
+  const sz = minTwoSz;
+  ctx.font = fntFn(sz, weight);
+  const out = [];
+  let ln = '';
+  words.forEach(wd => {
+    const tt = ln ? ln + ' ' + wd : wd;
+    if (ln && ctx.measureText(tt).width > maxW) { out.push(ln); ln = wd; } else ln = tt;
+  });
+  if (ln) out.push(ln);
+  if (out.length >= 2) {
+    const last = out[out.length - 1];
+    const prevW = out[out.length - 2].split(' ');
+    if (prevW.length >= 3 && (BIZ_SUFFIX_RX.test(last) || last.length <= 5)) {
+      const moved = prevW.pop();
+      const candLast = moved + ' ' + last;
+      if (ctx.measureText(candLast).width <= maxW) {
+        out[out.length - 2] = prevW.join(' ');
+        out[out.length - 1] = candLast;
+      }
+    }
+  }
+  return {lines: out.length ? out : [clean], sz, lineH: Math.round(sz * 1.18), ascent: Math.round(sz * 0.86)};
+}
+
+function wrapBalancedText(str, maxChars) {
+  const clean = String(str || '').trim().replace(/\s+/g, ' ');
+  if (!clean || clean.length <= maxChars) return [clean];
+  const words = clean.split(' ');
+  if (words.length >= 2) {
+    let best = null;
+    for (let i = 1; i < words.length; i++) {
+      const l1 = words.slice(0, i).join(' ');
+      const l2 = words.slice(i).join(' ');
+      if (l1.length <= maxChars && l2.length <= maxChars) {
+        const orphanPen = (words.length >= 3 && (BIZ_SUFFIX_RX.test(l2) || l2.length <= 5)) ? maxChars : 0;
+        const connPen = BIZ_CONN_RX.test(words[i - 1]) ? Math.round(maxChars * 0.25) : 0;
+        const score = Math.abs(l1.length - l2.length) + orphanPen + connPen;
+        if (!best || score < best.score) best = {lines: [l1, l2], score};
+      }
+    }
+    if (best) return best.lines;
+  }
+  const out = [];
+  let ln = '';
+  words.forEach(wd => {
+    if (wd.length > maxChars) {
+      if (ln) { out.push(ln); ln = ''; }
+      for (let i = 0; i < wd.length; i += maxChars) out.push(wd.slice(i, i + maxChars));
+      return;
+    }
+    const tt = ln ? ln + ' ' + wd : wd;
+    if (ln && tt.length > maxChars) { out.push(ln); ln = wd; } else ln = tt;
+  });
+  if (ln) out.push(ln);
+  if (out.length >= 2) {
+    const last = out[out.length - 1];
+    const prevW = out[out.length - 2].split(' ');
+    if (prevW.length >= 3 && (BIZ_SUFFIX_RX.test(last) || last.length <= 5)) {
+      const moved = prevW.pop();
+      const candLast = moved + ' ' + last;
+      if (candLast.length <= maxChars) {
+        out[out.length - 2] = prevW.join(' ');
+        out[out.length - 1] = candLast;
+      }
+    }
+  }
+  return out.length ? out : [clean];
+}
+
 async function receiptBlob(doc, set) {
   const cfg = ticketCfg(set);
   const minimal = set.ticket_style === 'minimal';
@@ -231,11 +342,12 @@ async function receiptBlob(doc, set) {
     let hh = 0;
     if (logoCenter) {
       const tmax = W - P * 2;
-      const nameL = wrap(set.business_name || 'Mi negocio', tmax, fs(30), 800);
+      const bn = fitBizName(m, set.business_name || 'Mi negocio', tmax, fs(30), fnt, 800);
+      const nameL = bn.lines;
       const subL = sub.flatMap(t => wrap(t, tmax, fs(15), 400));
       let ty = P;
       if (logo) ty += logoDim + 16;
-      ty += nameL.length * fs(36) + (subL.length ? 6 + subL.length * fs(21) : 0);
+      ty += nameL.length * bn.lineH + (subL.length ? 6 + subL.length * fs(21) : 0);
       hh = ty + P - 10;
       if (minimal) {
         R(0, 0, W, 10, 0, acc);
@@ -253,15 +365,16 @@ async function receiptBlob(doc, set) {
         }
         cy += logoDim + 16;
       }
-      cy += fs(26);
-      nameL.forEach(t => { T(t, W / 2, cy, fs(30), 800, nameCol, 'center'); cy += fs(36); });
-      cy -= fs(12);
+      cy += bn.ascent;
+      nameL.forEach(t => { T(t, W / 2, cy, bn.sz, 800, nameCol, 'center'); cy += bn.lineH; });
+      cy -= Math.round(bn.lineH * 0.34);
       subL.forEach(t => { cy += fs(21); T(t, W / 2, cy, fs(15), 400, subCol, 'center'); });
     } else {
       const tx = logo ? P + logoDim + 18 : P, tmax = W - tx - P;
-      const nameL = wrap(set.business_name || 'Mi negocio', tmax, fs(30), 800);
+      const bn = fitBizName(m, set.business_name || 'Mi negocio', tmax, fs(30), fnt, 800);
+      const nameL = bn.lines;
       const subL = sub.flatMap(t => wrap(t, tmax, fs(15), 400));
-      const textH = nameL.length * fs(36) + (subL.length ? 8 + subL.length * fs(21) : 0);
+      const textH = nameL.length * bn.lineH + (subL.length ? 8 + subL.length * fs(21) : 0);
       hh = P + Math.max(textH, logo ? logoDim : 0) + P - 6;
       if (minimal) {
         R(0, 0, W, 10, 0, acc);
@@ -277,9 +390,9 @@ async function receiptBlob(doc, set) {
           g.drawImage(logo, P + logoDim / 2 - lw / 2, P - 4 + logoDim / 2 - lh / 2, lw, lh);
         }
       }
-      let ty = P + fs(26);
-      nameL.forEach(t => { T(t, tx, ty, fs(30), 800, nameCol); ty += fs(36); });
-      ty -= fs(12);
+      let ty = P + bn.ascent;
+      nameL.forEach(t => { T(t, tx, ty, bn.sz, 800, nameCol); ty += bn.lineH; });
+      ty -= Math.round(bn.lineH * 0.34);
       subL.forEach(t => { ty += fs(21); T(t, tx, ty, fs(15), 400, subCol); });
     }
 
@@ -457,8 +570,9 @@ async function prodOrderBlob(doc, set, showCosts = false) {
   const paint = () => {
     // Encabezado
     const tx = logo ? P + 90 : P, tmax = W - tx - P;
-    const nameL = wrap(set?.business_name || 'Mi negocio', tmax, 26, 800);
-    const hh = P + Math.max(nameL.length * 32 + 24, logo ? 72 : 0) + P - 12;
+    const bn = fitBizName(m, set?.business_name || 'Mi negocio', tmax, 26, fnt, 800);
+    const nameL = bn.lines;
+    const hh = P + Math.max(nameL.length * bn.lineH + 24, logo ? 72 : 0) + P - 12;
     R(0, 0, W, hh, 0, acc);
     if (logo) {
       R(P, P - 4, 72, 72, 16, '#fff');
@@ -467,9 +581,9 @@ async function prodOrderBlob(doc, set, showCosts = false) {
         g.drawImage(logo, P + 36 - lw / 2, P + 32 - lh / 2, lw, lh);
       }
     }
-    let ty = P + 24;
-    nameL.forEach(t => { T(t, tx, ty, 26, 800, '#fff'); ty += 32; });
-    T('HOJA DE PRODUCCIÓN / LOTE', tx, ty - 4, 14, 700, 'rgba(255,255,255,.88)');
+    let ty = P + bn.ascent;
+    nameL.forEach(t => { T(t, tx, ty, bn.sz, 800, '#fff'); ty += bn.lineH; });
+    T('HOJA DE PRODUCCIÓN / LOTE', tx, ty - Math.round(bn.lineH * 0.14), 14, 700, 'rgba(255,255,255,.88)');
 
     // Orden, fecha y estado
     y = hh + 46;
@@ -631,8 +745,9 @@ async function paymentReceiptBlob(doc, set) {
   const paint = () => {
     const tx = logo ? P + 96 : P, tmax = W - tx - P;
     const info = set?.ticket_show_info === false ? [] : [set?.business_rif && 'RIF: ' + set.business_rif, set?.business_phone].filter(Boolean);
-    const nameL = wrap(set?.business_name || 'Mi negocio', tmax, 28, 800);
-    const hh = P + Math.max(nameL.length * 34 + (info.length ? 22 : 0), logo ? 78 : 0) + P - 10;
+    const bn = fitBizName(m, set?.business_name || 'Mi negocio', tmax, 28, fnt, 800);
+    const nameL = bn.lines;
+    const hh = P + Math.max(nameL.length * bn.lineH + (info.length ? 22 : 0), logo ? 78 : 0) + P - 10;
     R(0, 0, W, hh, 0, acc);
     if (logo) {
       R(P, P - 4, 78, 78, 16, '#fff');
@@ -641,9 +756,9 @@ async function paymentReceiptBlob(doc, set) {
         g.drawImage(logo, P + 39 - lw / 2, P + 35 - lh / 2, lw, lh);
       }
     }
-    let ty = P + 26;
-    nameL.forEach(t => { T(t, tx, ty, 28, 800, '#fff'); ty += 34; });
-    if (info.length) T(info.join('  ·  '), tx, ty - 6, 14, 500, 'rgba(255,255,255,.88)');
+    let ty = P + bn.ascent;
+    nameL.forEach(t => { T(t, tx, ty, bn.sz, 800, '#fff'); ty += bn.lineH; });
+    if (info.length) T(info.join('  ·  '), tx, ty - Math.round(bn.lineH * 0.18), 14, 500, 'rgba(255,255,255,.88)');
 
     y = hh + 48;
     T('COMPROBANTE DE PAGO', P, y, 22, 800, acc);
@@ -801,13 +916,19 @@ function buildEscPosTicket(doc, set) {
   };
   const align = (n) => push(0x1B, 0x61, n);
   const bold = (on) => push(0x1B, 0x45, on ? 1 : 0);
-  const size = (dbl) => push(0x1D, 0x21, dbl ? 0x11 : 0x00);
+  const size = (mode) => push(0x1D, 0x21, (mode === 'both' || mode === true) ? 0x11 : mode === 'tall' ? 0x01 : 0x00);
 
   push(0x1B, 0x40);
   align(1);
   bold(true);
-  size(true);
-  line((set?.business_name || 'MI NEGOCIO').toUpperCase().slice(0, Math.floor(w / 2)));
+  const bizUp = thermalSanitize((set?.business_name || 'MI NEGOCIO').toUpperCase().trim().replace(/\s+/g, ' '));
+  if (bizUp.length <= Math.floor(w / 2)) {
+    size('both');
+    line(bizUp);
+  } else {
+    size('tall');
+    wrapBalancedText(bizUp, w).forEach(l => line(l));
+  }
   size(false);
   bold(false);
   if (set?.ticket_header) wrapLine(set.ticket_header);

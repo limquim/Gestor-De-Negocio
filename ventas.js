@@ -1006,16 +1006,46 @@ async function cobroForm(id, bal, customer = 'Cliente general', phone = '') {
 
 // ---------- Ticket como foto (se comparte por WhatsApp) y logo ----------
 async function ticketBlob(text, set) {
-  const wide = set.ticket_paper === '80mm', W = wide ? 576 : 384, ch = wide ? 42 : 32, sc = 2, pad = 16;
-  const lines = text.split('\n').flatMap(l => l.length > ch ? l.match(new RegExp('.{1,' + ch + '}', 'g')) : [l]);
+  const wide = set.ticket_paper === '80mm', W = wide ? 576 : 384, ch = wide ? 42 : 32, sc = 2, pad = 16, maxW = W - pad * 2;
+  const rawLines = text.split('\n');
   const m = document.createElement('canvas').getContext('2d'); m.font = '20px "Courier New", monospace';
-  const fs = Math.floor(20 * (W - pad * 2) / (ch * m.measureText('M').width)), lh = Math.round(fs * 1.4);
+  const fs = Math.floor(20 * maxW / (ch * m.measureText('M').width)), lh = Math.round(fs * 1.4);
+  const items = [];
+  rawLines.forEach((l, idx) => {
+    if (idx === 0) {
+      const clean = String(l || '').trim().replace(/\s+/g, ' ');
+      let fitFs = fs;
+      const minFs = Math.max(10, Math.round(fs * 0.72));
+      m.font = `700 ${fitFs}px "Courier New", monospace`;
+      while (fitFs > minFs && m.measureText(clean).width > maxW) {
+        fitFs--;
+        m.font = `700 ${fitFs}px "Courier New", monospace`;
+      }
+      if (m.measureText(clean).width <= maxW) {
+        items.push({t: clean, bold: true, sz: fitFs});
+      } else {
+        const wLines = typeof wrapBalancedText === 'function' ? wrapBalancedText(clean, ch) : (clean.match(new RegExp('.{1,' + ch + '}', 'g')) || [clean]);
+        wLines.forEach(wl => items.push({t: wl, bold: true, sz: fs}));
+      }
+      return;
+    }
+    if (l.length > ch) {
+      const wLines = typeof wrapBalancedText === 'function' ? wrapBalancedText(l, ch) : l.match(new RegExp('.{1,' + ch + '}', 'g'));
+      (wLines || [l]).forEach(wl => items.push({t: wl, bold: false, sz: fs}));
+    } else {
+      items.push({t: l, bold: false, sz: fs});
+    }
+  });
   const logo = set.ticket_show_logo && set.logo_data ? await new Promise(r => { const im = new Image(); im.onload = () => r(im); im.onerror = () => r(null); im.src = set.logo_data; }) : null;
-  const lw = logo ? Math.min(W * 0.6, logo.width) : 0, lg = logo ? lw * logo.height / logo.width : 0, H = pad * 2 + (logo ? lg + 12 : 0) + lines.length * lh;
+  const lw = logo ? Math.min(W * 0.6, logo.width) : 0, lg = logo ? lw * logo.height / logo.width : 0, H = pad * 2 + (logo ? lg + 12 : 0) + items.length * lh;
   const c = document.createElement('canvas'); c.width = W * sc; c.height = H * sc;
-  const g = c.getContext('2d'); g.scale(sc, sc); g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.fillStyle = '#000'; g.font = fs + 'px "Courier New", monospace'; g.textBaseline = 'top';
+  const g = c.getContext('2d'); g.scale(sc, sc); g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.fillStyle = '#000'; g.textBaseline = 'top';
   let y = pad; if (logo) { g.drawImage(logo, (W - lw) / 2, y, lw, lg); y += lg + 12; }
-  lines.forEach(t => { g.fillText(t, pad, y); y += lh; });
+  items.forEach(it => {
+    g.font = `${it.bold ? '700 ' : ''}${it.sz}px "Courier New", monospace`;
+    g.fillText(it.t, pad, y + (it.sz < fs ? Math.round((fs - it.sz) / 2) : 0));
+    y += lh;
+  });
   return new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('No se pudo crear la imagen')), 'image/png'));
 }
 function downloadBlob(b, n) { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = n; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
