@@ -736,6 +736,453 @@ async function viewEvolucionMensual() {
   });
 }
 
+// ---------- Libro de Equilibrio (Punto de equilibrio mensual, histórico y simulador) ----------
+const EQ = {scope: 'fixed'}; // 'fixed' (costos fijos + nómina) | 'all' (todos los gastos + nómina)
+
+async function viewEquilibrio() {
+  const hoy = caracasDate();
+  const baseDate = new Date(hoy + 'T12:00:00');
+  const cy = baseDate.getFullYear(), cm = baseDate.getMonth();
+  const curYm = `${cy}-${String(cm + 1).padStart(2, '0')}`;
+  const daysInMonth = new Date(cy, cm + 1, 0).getDate();
+  const dayOfMonth = Math.max(1, Math.min(daysInMonth, baseDate.getDate()));
+  const daysLeft = Math.max(1, daysInMonth - dayOfMonth + 1);
+  const payrollMod = typeof hasMod === 'function' && hasMod('payroll');
+
+  const periods = [];
+  for (let i = 5; i >= 0; i--) {
+    const d0 = new Date(cy, cm - i, 1);
+    const d1 = i === 0 ? baseDate : new Date(cy, cm - i + 1, 0);
+    const yr = d0.getFullYear(), mo = d0.getMonth();
+    periods.push({
+      ym: `${yr}-${String(mo + 1).padStart(2, '0')}`,
+      short: MES_CORTO[mo],
+      full: `${MES_CORTO[mo]} ${yr}`,
+      from: dstr(d0),
+      to: dstr(d1),
+      isCur: i === 0,
+      days: new Date(yr, mo + 1, 0).getDate()
+    });
+  }
+
+  const from3m = periods[Math.max(0, periods.length - 3)].from;
+  const [reps, recs, emps, prods, set, recentSales] = await Promise.all([
+    Promise.all(periods.map(p => q(db.rpc('reporte_resumen', {p_from: p.from, p_to: p.to})))),
+    db.from('recurring_expenses').select('*').eq('active', true).order('due_day').then(r => r.error ? [] : (r.data || [])),
+    payrollMod ? db.from('employees').select('id,name,pay_type,salary_usd,active').eq('active', true).then(r => r.error ? [] : (r.data || [])) : Promise.resolve([]),
+    db.from('products').select('id,name,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd,is_service,is_combo,track_inventory,product_categories(name,sells_regularly)').eq('active', true)
+      .then(r => r.error ? q(db.from('products').select('id,name,unit,sale_price_usd,avg_cost_usd,is_service').eq('active', true)) : (r.data || [])),
+    q(db.from('settings').select('business_name,business_phone,min_margin_percent').eq('id', 1).single()).catch(() => ({})),
+    q(db.from('sales').select('id,subtotal_usd,discount_usd,status').gte('sale_date', from3m).lte('sale_date', hoy).neq('status', 'anulada')).catch(() => [])
+  ]);
+
+  const U = (n) => fmtCur(n);
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+  const recToUsd = (rc) => {
+    const amt = Number(rc.amount || 0);
+    if (!(amt > 0)) return 0;
+    if (String(rc.currency || 'USD').toUpperCase() === 'USD') return amt;
+    return Number(S.rate || 0) > 0 ? amt / Number(S.rate) : 0;
+  };
+  const empMonthlyUsd = (e) => {
+    const sal = Number(e.salary_usd || 0);
+    if (!(sal > 0)) return 0;
+    const pt = String(e.pay_type || 'mensual').toLowerCase();
+    if (pt === 'semanal') return sal * (52 / 12);
+    if (pt === 'quincenal') return sal * 2;
+    return sal;
+  };
+
+  // Analizar cada mes del libro histórico
+  const monthRows = periods.map((p, idx) => {
+    const r = reps[idx] || {};
+    const ventas = Number(r.ingresos || 0);
+    const costo = Number(r.costo_ventas || 0);
+    const bruta = ventas - costo;
+    const mb = ventas > 0.01 ? (bruta / ventas * 100) : 0;
+    const fijosPag = (r.gastos_por_tipo || []).filter(x => x.fijo).reduce((a, x) => a + Number(x.total || 0), 0);
+    const varPag = (r.gastos_por_tipo || []).filter(x => !x.fijo).reduce((a, x) => a + Number(x.total || 0), 0);
+    const gastosTot = Number(r.gastos || 0);
+    const sueldos = Number(r.sueldos || 0);
+    const numVentas = Number(r.num_ventas || 0);
+    return {...p, ventas, costo, bruta, mb, fijosPag, varPag, gastosTot, sueldos, numVentas};
+  });
+
+  const cur = monthRows[monthRows.length - 1];
+  const pendingRecs = (recs || []).filter(rc => rc.last_paid_ym !== curYm);
+  const pendingRecUsd = Math.round(pendingRecs.reduce((s, rc) => s + recToUsd(rc), 0) * 100) / 100;
+  const estNominaMes = Math.round((emps || []).reduce((s, e) => s + empMonthlyUsd(e), 0) * 100) / 100;
+  const nominaMes = Math.round(Math.max(cur.sueldos, estNominaMes) * 100) / 100;
+  const pendingNominaMes = Math.max(0, Math.round((nominaMes - cur.sueldos) * 100) / 100);
+  const showSueldos = payrollMod || nominaMes > 0.01 || monthRows.some(x => x.sueldos > 0.01);
+
+  const scope = EQ.scope === 'all' ? 'all' : 'fixed';
+  const curCostosCubrir = Math.round((cur.fijosPag + pendingRecUsd + nominaMes + (scope === 'all' ? cur.varPag : 0)) * 100) / 100;
+
+  // Margen bruto de referencia (mes actual si tiene >=3 ventas, sino promedio 3 meses, 6 meses, catálogo o meta)
+  const last3 = monthRows.slice(-3);
+  const s3V = last3.reduce((a, x) => a + x.ventas, 0);
+  const s3B = last3.reduce((a, x) => a + x.bruta, 0);
+  const avg3Mb = s3V > 0.01 ? (s3B / s3V * 100) : 0;
+  const s6V = monthRows.reduce((a, x) => a + x.ventas, 0);
+  const s6B = monthRows.reduce((a, x) => a + x.bruta, 0);
+  const avg6Mb = s6V > 0.01 ? (s6B / s6V * 100) : 0;
+
+  const isNonSale = (p) => (typeof isRawMaterialProd === 'function')
+    ? isRawMaterialProd(p)
+    : (p.product_categories?.sells_regularly === false);
+  const prodCost = (p) => Number(p?.auto_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
+  const sellableProds = (prods || []).filter(p => !isNonSale(p) && Number(p.sale_price_usd || 0) > 0);
+  const validCatProds = sellableProds.filter(p => {
+    const c = prodCost(p);
+    return c > 0 && Number(p.sale_price_usd) > c;
+  });
+  const catMb = validCatProds.length
+    ? (validCatProds.reduce((a, p) => a + ((Number(p.sale_price_usd) - prodCost(p)) / Number(p.sale_price_usd) * 100), 0) / validCatProds.length)
+    : 0;
+
+  let refMb = 0, refMbSrc = '';
+  if (cur.numVentas >= 3 && cur.mb > 0.5) {
+    refMb = cur.mb; refMbSrc = `Margen bruto de ${cur.short} (${cur.numVentas} ventas)`;
+  } else if (avg3Mb > 0.5) {
+    refMb = avg3Mb; refMbSrc = 'Promedio últimos 3 meses';
+  } else if (cur.mb > 0.5) {
+    refMb = cur.mb; refMbSrc = `Margen bruto de ${cur.short}`;
+  } else if (avg6Mb > 0.5) {
+    refMb = avg6Mb; refMbSrc = 'Promedio últimos 6 meses';
+  } else if (catMb > 0.5) {
+    refMb = catMb; refMbSrc = 'Margen promedio del catálogo';
+  } else {
+    refMb = Math.max(5, Number(set?.min_margin_percent || 30));
+    refMbSrc = 'Margen mínimo configurado (sin historial de ventas)';
+  }
+
+  const peMes = (curCostosCubrir > 0.01 && refMb > 0.5) ? Math.round((curCostosCubrir / (refMb / 100)) * 100) / 100 : 0;
+  const pctMes = peMes > 0.01 ? Math.round((cur.ventas / peMes) * 100) : 0;
+  const barPct = peMes > 0.01 ? Math.min(100, Math.max(cur.ventas > 0 ? 3 : 0, Math.round((cur.ventas / peMes) * 100))) : 0;
+  const reached = peMes > 0.01 && cur.ventas >= peMes - 0.01;
+  const faltaMes = Math.max(0, Math.round((peMes - cur.ventas) * 100) / 100);
+  const colchonMes = Math.max(0, Math.round((cur.ventas - peMes) * 100) / 100);
+  const gananciaSobreEq = Math.round((colchonMes * (refMb / 100)) * 100) / 100;
+  const metaDiariaRest = faltaMes > 0.01 ? (faltaMes / daysLeft) : 0;
+  const metaDiariaMes = peMes > 0.01 ? (peMes / daysInMonth) : 0;
+
+  // Ticket promedio (mes actual si >= 3 ventas, sino últimos 3 meses)
+  const s3Num = last3.reduce((a, x) => a + x.numVentas, 0);
+  const ticketProm = cur.numVentas >= 3
+    ? (cur.ventas / cur.numVentas)
+    : (s3Num > 0 ? (s3V / s3Num) : (cur.numVentas > 0 ? (cur.ventas / cur.numVentas) : 0));
+  const ventasEqMes = (peMes > 0.01 && ticketProm > 0.01) ? Math.ceil(peMes / ticketProm) : 0;
+  const ventasFaltan = (faltaMes > 0.01 && ticketProm > 0.01) ? Math.ceil(faltaMes / ticketProm) : 0;
+
+  // Equivalencia en productos principales (top 5 vendidos en 3 meses, o top del catálogo con margen positivo)
+  const saleMap3 = new Map((recentSales || []).map(s => [Number(s.id), s]));
+  const saleIds3 = (recentSales || []).map(s => s.id);
+  const prodById = new Map((prods || []).map(p => [Number(p.id), p]));
+  const prodStats = {};
+  for (let i = 0; i < saleIds3.length; i += 150) {
+    const chunk = saleIds3.slice(i, i + 150);
+    const its = await db.from('sale_items').select('sale_id,product_id,quantity,unit_price_usd,unit_cost_usd').in('sale_id', chunk).then(r => r.error ? [] : (r.data || []));
+    its.forEach(it => {
+      const pid = Number(it.product_id || 0);
+      if (!pid) return;
+      const p = prodById.get(pid);
+      if (!p || isNonSale(p)) return;
+      const s = saleMap3.get(Number(it.sale_id));
+      const ratio = Number(s?.subtotal_usd || 0) > 0 ? Math.max(0, 1 - Number(s.discount_usd || 0) / Number(s.subtotal_usd || 1)) : 1;
+      const qn = Number(it.quantity || 0);
+      if (!(qn > 0)) return;
+      const rev = qn * Number(it.unit_price_usd || 0) * ratio;
+      const cost = qn * Number(it.unit_cost_usd ?? prodCost(p));
+      const b = prodStats[pid] || (prodStats[pid] = {pid, name: p.name, unit: p.unit || 'und', qty: 0, rev: 0, gain: 0});
+      b.qty += qn; b.rev += rev; b.gain += (rev - cost);
+    });
+  }
+  let topProdEq = Object.values(prodStats)
+    .map(x => ({...x, unitGain: x.qty > 0 ? (x.gain / x.qty) : 0}))
+    .filter(x => x.unitGain > 0.005)
+    .sort((a, b) => b.gain - a.gain)
+    .slice(0, 5);
+  let topProdSource = 'Tus productos más rentables de los últimos 3 meses';
+  if (!topProdEq.length && validCatProds.length) {
+    topProdEq = validCatProds
+      .map(p => ({pid: p.id, name: p.name, unit: p.unit || 'und', unitGain: Number(p.sale_price_usd) - prodCost(p)}))
+      .sort((a, b) => b.unitGain - a.unitGain)
+      .slice(0, 5);
+    topProdSource = 'Según los precios y costos actuales de tu catálogo';
+  }
+
+  // Enriquecer libro histórico (6 meses)
+  const histRows = monthRows.map(m => {
+    const costos = m.isCur
+      ? curCostosCubrir
+      : Math.round((m.fijosPag + m.sueldos + (scope === 'all' ? m.varPag : 0)) * 100) / 100;
+    const mbUse = m.mb > 0.5 ? m.mb : refMb;
+    const eqVal = (costos > 0.01 && mbUse > 0.5) ? Math.round((costos / (mbUse / 100)) * 100) / 100 : 0;
+    const diff = eqVal > 0.01 ? Math.round((m.ventas - eqVal) * 100) / 100 : 0;
+    const ok = eqVal > 0.01 && m.ventas >= eqVal - 0.01;
+    return {...m, costos, mbUse, mbOwn: m.mb > 0.5, eqVal, diff, ok};
+  });
+  const evalHist = histRows.filter(x => !x.isCur && x.eqVal > 0.01);
+  const okMonths = evalHist.filter(x => x.ok).length;
+
+  const L = (a, b, c = '') => `<div class="rl ${c}"><span>${a}</span><b>${b}</b></div>`;
+  const barCls = reached ? 'ok' : pctMes >= 55 ? '' : 'warn';
+
+  $('#view').innerHTML = `
+  <div class="card stack" style="padding:.85rem 1rem;gap:.65rem">
+    <div class="title-row" style="gap:.5rem">
+      <div>
+        <b style="font-size:.98rem">Libro de equilibrio · ${esc(cur.full)}</b>
+        <small class="mut" style="display:block">Día ${dayOfMonth} de ${daysInMonth} · ${daysLeft === 1 ? 'Último día del mes' : `Quedan ${daysLeft} días`}</small>
+      </div>
+      <button class="lnk" id="eqWa" data-nodelay="1">Compartir WhatsApp</button>
+    </div>
+    <div class="v-seg" id="eqScope" role="group" aria-label="Base de costos para equilibrio">
+      <button type="button" data-sc="fixed" class="${scope === 'fixed' ? 'on' : ''}">Costos fijos${showSueldos ? ' + nómina' : ''}</button>
+      <button type="button" data-sc="all" class="${scope === 'all' ? 'on' : ''}">Todos los gastos</button>
+    </div>
+    <div class="row" style="margin:0">
+      <button type="button" class="btn" id="eqXlsx">Exportar Excel (.xlsx)</button>
+      <button type="button" class="btn ghost" id="eqGoFin">Gestionar gastos fijos</button>
+    </div>
+  </div>
+
+  <div class="card stack" style="gap:.65rem">
+    <div class="title-row">
+      <h2 style="margin:0">Termómetro de ${esc(cur.full)}</h2>
+      ${peMes > 0.01
+        ? `<span class="badge ${reached ? 'ok' : (pctMes >= 55 ? 'prep' : 'low')}">${reached ? 'Superado (' + pctMes + '%)' : pctMes + '% cubierto'}</span>`
+        : '<span class="badge">Sin costos fijos</span>'}
+    </div>
+    ${peMes > 0.01 ? `
+      <div class="v-tot-main">
+        <div>
+          <small class="mut" style="display:block">Punto de equilibrio del mes</small>
+          <span class="big">${U(peMes)}</span>
+          ${showBs ? `<small class="mut" style="display:block">${fmtSec(peMes * S.rate)}</small>` : ''}
+        </div>
+        <div style="text-align:right">
+          <small class="mut" style="display:block">Llevas vendido</small>
+          <b class="${reached ? 'pos' : ''}" style="font-size:1.25rem">${U(cur.ventas)}</b>
+          ${showBs ? `<small class="mut" style="display:block">${fmtSec(cur.ventas * S.rate)}</small>` : ''}
+        </div>
+      </div>
+      <div class="eq-bar"><i class="${barCls}" style="width:${barPct}%"></i></div>
+      <div class="stats" style="margin:0">
+        <div class="stat ${reached ? '' : 'warn'}">
+          <span>${reached ? 'Colchón sobre equilibrio' : 'Te falta por vender'}</span>
+          <b class="${reached ? 'pos' : ''}">${reached ? '+' + U(colchonMes) : U(faltaMes)}</b>
+          <span>${reached ? `Ganancia est.: +${U(gananciaSobreEq)}` : `${100 - Math.min(100, pctMes)}% restante`}</span>
+        </div>
+        <div class="stat">
+          <span>${reached ? 'Equilibrio diario base' : 'Ritmo diario necesario'}</span>
+          <b>${U(reached ? metaDiariaMes : metaDiariaRest)}</b>
+          <span>${reached ? `Promedio en ${daysInMonth} días` : `Por día (${daysLeft} ${daysLeft === 1 ? 'día restante' : 'días restantes'})`}</span>
+        </div>
+      </div>
+      <p class="mut" style="margin:0;font-size:.86rem;line-height:1.4">
+        ${reached
+          ? `¡Excelente! Ya cubriste tus <b>${U(curCostosCubrir)}</b> en ${scope === 'all' ? 'gastos operativos' : 'costos fijos'} de ${esc(cur.short)}. Cada dólar adicional vendido aporta aprox. <b>${fmt(refMb, 0)}¢</b> de utilidad neta.`
+          : `Para cerrar ${esc(cur.short)} sin pérdidas necesitas vender <b>${U(faltaMes)}</b> más antes de fin de mes (unos <b>${U(metaDiariaRest)}/día</b>).`}
+      </p>` : `
+      <p class="mut" style="margin:0;line-height:1.45">
+        ${curCostosCubrir <= 0.01
+          ? `Aún no tienes <b>gastos fijos programados</b> ni gastos marcados como fijos en ${esc(cur.short)}${cur.varPag > 0.01 ? ` (tienes <b>${U(cur.varPag)}</b> en gastos variables)` : ''}.`
+          : 'Aún no hay margen bruto positivo registrado para calcular el equilibrio.'}
+      </p>
+      <div class="row" style="margin:0">
+        ${cur.varPag > 0.01 && scope === 'fixed' ? '<button type="button" class="btn" id="eqUseAllBtn">Calcular con todos mis gastos</button>' : ''}
+        <button type="button" class="btn ghost" id="eqAddFixBtn">Configurar gastos fijos</button>
+      </div>`}
+  </div>
+
+  <div class="card">
+    <h2>Base de costos y margen (${esc(cur.short)})</h2>
+    ${L('Gastos fijos ya registrados', U(cur.fijosPag))}
+    ${L(`Gastos fijos programados pendientes (${pendingRecs.length})`, U(pendingRecUsd))}
+    ${scope === 'all' ? L('Otros gastos operativos (variables)', U(cur.varPag)) : ''}
+    ${showSueldos ? L(`Nómina mensual${pendingNominaMes > 0.01 ? ` (${U(cur.sueldos)} pag. + ${U(pendingNominaMes)} est.)` : ''}`, U(nominaMes)) : ''}
+    ${L('Total costos a cubrir este mes', U(curCostosCubrir), 'tot')}
+    ${L('Margen bruto usado', `${fmt(refMb, 1)}%`)}
+    <small class="mut" style="display:block;margin-top:.35rem">Referencia de margen: <b>${esc(refMbSrc)}</b>. Fórmula: Costos a cubrir &divide; Margen bruto.</small>
+  </div>
+
+  <div class="card stack" style="gap:.6rem">
+    <h2 style="margin:0">Equivalencia práctica</h2>
+    ${peMes > 0.01 && ticketProm > 0.01 ? `
+      <div>
+        ${L('Ticket promedio por venta', U(ticketProm))}
+        ${L('Ventas necesarias en el mes', `<b>${ventasEqMes} ${ventasEqMes === 1 ? 'venta' : 'ventas'}</b> (~${fmt(ventasEqMes / daysInMonth, 1)}/día)`)}
+        ${!reached && ventasFaltan > 0 ? L(`Ventas que faltan este mes (${daysLeft} días)`, `<span class="warn">${ventasFaltan} ${ventasFaltan === 1 ? 'venta' : 'ventas'}</span> (~${fmt(ventasFaltan / daysLeft, 1)}/día)`) : ''}
+      </div>` : `<small class="mut">Registra algunas ventas y gastos fijos para calcular cuántas ventas promedio cubren tu equilibrio.</small>`}
+    ${peMes > 0.01 && topProdEq.length ? `
+      <div class="stack" style="gap:.3rem">
+        <small class="mut"><b>En unidades de tus productos clave</b> (${esc(topProdSource)}):</small>
+        <div class="scroll"><table>
+          <thead><tr><th>Producto</th><th class="n">Gana / und</th><th class="n">Para equilibrio</th><th class="n">Por día</th></tr></thead>
+          <tbody>${topProdEq.map(p => {
+            const uNeed = Math.ceil(curCostosCubrir / p.unitGain);
+            const uDay = uNeed / daysInMonth;
+            return `<tr>
+              <td><b>${esc(p.name)}</b></td>
+              <td class="n pos">${U(p.unitGain)}</td>
+              <td class="n"><b>${qty(uNeed)} ${esc(p.unit)}</b></td>
+              <td class="n mut">${fmt(uDay, 1)} ${esc(p.unit)}/día</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>
+        <small class="mut">Referencia si cubrieras todos tus costos solo con ese producto; en el negocio real se combinan entre todos.</small>
+      </div>` : ''}
+  </div>
+
+  <div class="card stack" style="gap:.55rem">
+    <div class="title-row">
+      <h2 style="margin:0">Libro histórico (últimos 6 meses)</h2>
+      ${evalHist.length ? `<span class="badge ${okMonths >= Math.ceil(evalHist.length / 2) ? 'ok' : 'low'}">${okMonths}/${evalHist.length} superados</span>` : ''}
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Mes</th><th class="n">Costos</th><th class="n">Margen</th><th class="n">Equilibrio</th><th class="n">Vendido</th><th class="n">Estado</th></tr></thead>
+      <tbody>${histRows.slice().reverse().map(m => {
+        let stHtml = '<span class="mut">—</span>';
+        if (m.eqVal > 0.01) {
+          if (m.ok) stHtml = `<span class="pos"><b>+${U(m.diff)}</b></span>`;
+          else if (m.isCur) stHtml = `<span class="warn">En curso (${Math.round(m.ventas / m.eqVal * 100)}%)</span>`;
+          else stHtml = `<span class="neg"><b>${U(m.diff)}</b></span>`;
+        } else if (m.ventas > 0.01) {
+          stHtml = '<span class="mut">Sin fijos</span>';
+        }
+        return `<tr>
+          <td><b>${esc(m.full)}</b>${m.isCur ? ' <small class="mut">(hoy)</small>' : ''}</td>
+          <td class="n">${U(m.costos)}</td>
+          <td class="n">${m.mbUse > 0.5 ? fmt(m.mbUse, 0) + '%' + (m.mbOwn ? '' : '*') : '—'}</td>
+          <td class="n">${m.eqVal > 0.01 ? U(m.eqVal) : '—'}</td>
+          <td class="n"><b>${U(m.ventas)}</b></td>
+          <td class="n">${stHtml}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>
+    <small class="mut">El mes en curso incluye gastos fijos programados pendientes y nómina estimada. Los meses cerrados usan sus costos y ventas reales.</small>
+  </div>
+
+  <div class="card stack" style="gap:.65rem">
+    <div class="title-row">
+      <h2 style="margin:0">Simulador "¿Qué pasa si...?"</h2>
+      <button type="button" class="lnk" id="eqSimReset" data-nodelay="1" style="font-size:.82rem">Restablecer</button>
+    </div>
+    <small class="mut" style="margin-top:-.35rem">Prueba escenarios de gastos, margen o meta de ganancia sin cambiar tus datos reales.</small>
+    <div class="grid">
+      <label>Costos fijos al mes (${esc(curLabel())})<input id="eqSimFix" type="number" step="1" min="0" value="${curCostosCubrir > 0 ? Math.round(curCostosCubrir * 100) / 100 : ''}"></label>
+      <label>Margen bruto (%)<input id="eqSimMb" type="number" step="0.5" min="1" max="99" value="${Math.round(refMb * 10) / 10}"></label>
+      <label>Meta de ganancia neta (${esc(curLabel())})<input id="eqSimGoal" type="number" step="10" min="0" value="0" placeholder="Ej: 500"></label>
+    </div>
+    <div class="eq-sim-out stack" id="eqSimOut"></div>
+  </div>`;
+
+  const paintSim = () => {
+    const out = $('#eqSimOut');
+    if (!out) return;
+    const sFix = Math.max(0, +$('#eqSimFix').value || 0);
+    const sMb = Math.min(99, Math.max(0, +$('#eqSimMb').value || 0));
+    const sGoal = Math.max(0, +$('#eqSimGoal').value || 0);
+    if (!(sMb > 0)) {
+      out.innerHTML = '<small class="mut">Indica un margen bruto mayor a 0% para simular.</small>';
+      return;
+    }
+    const sPe = sFix > 0 ? (sFix / (sMb / 100)) : 0;
+    const sDay = sPe / 30;
+    const diffReal = peMes > 0.01 ? (sPe - peMes) : 0;
+    const sGoalSales = sGoal > 0 ? ((sFix + sGoal) / (sMb / 100)) : 0;
+    out.innerHTML = `
+      <div class="rl" style="padding:.25rem 0">
+        <span>Equilibrio simulado (al mes)</span>
+        <b>${U(sPe)}${showBs ? ` <small class="mut">(${fmtSec(sPe * S.rate)})</small>` : ''}</b>
+      </div>
+      <div class="rl" style="padding:.25rem 0${sGoal > 0 ? '' : ';border:0'}">
+        <span>Meta diaria (base 30 días)</span>
+        <b>${U(sDay)}/día</b>
+      </div>
+      ${sGoal > 0 ? `<div class="rl tot" style="padding:.35rem 0 0">
+        <span>Ventas para ganar ${U(sGoal)} netos</span>
+        <b class="pos">${U(sGoalSales)} <small class="mut" style="font-weight:600">(${U(sGoalSales / 30)}/día)</small></b>
+      </div>` : ''}
+      ${peMes > 0.01 && Math.abs(diffReal) > 0.5 ? `<small class="${diffReal < 0 ? 'pos' : 'warn'}" style="display:block;margin-top:.15rem">
+        ${diffReal < 0 ? `Bajaría tu punto de equilibrio en <b>${U(-diffReal)}/mes</b> menos por vender.` : `Subiría tu punto de equilibrio en <b>+${U(diffReal)}/mes</b> adicionales por vender.`}
+      </small>` : ''}`;
+  };
+  paintSim();
+  ['eqSimFix', 'eqSimMb', 'eqSimGoal'].forEach(id => $('#' + id)?.addEventListener('input', paintSim));
+  $('#eqSimReset').onclick = () => {
+    $('#eqSimFix').value = curCostosCubrir > 0 ? Math.round(curCostosCubrir * 100) / 100 : '';
+    $('#eqSimMb').value = Math.round(refMb * 10) / 10;
+    $('#eqSimGoal').value = 0;
+    paintSim();
+  };
+
+  $('#eqScope').onclick = (e) => {
+    const b = e.target.closest('[data-sc]'); if (!b) return;
+    if (b.dataset.sc === EQ.scope) return;
+    EQ.scope = b.dataset.sc;
+    render();
+  };
+  const goGastos = () => { SUB.fin = 'gastos'; go('finanzas'); };
+  if ($('#eqGoFin')) $('#eqGoFin').onclick = goGastos;
+  if ($('#eqAddFixBtn')) $('#eqAddFixBtn').onclick = goGastos;
+  if ($('#eqUseAllBtn')) $('#eqUseAllBtn').onclick = () => { EQ.scope = 'all'; render(); };
+
+  $('#eqWa').onclick = () => {
+    const lines = [
+      `*LIBRO DE EQUILIBRIO — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+      `Mes actual: ${cur.full} (día ${dayOfMonth}/${daysInMonth})`,
+      `Base: ${scope === 'all' ? 'Todos los gastos operativos' : 'Costos fijos' + (showSueldos ? ' + nómina' : '')}`,
+      '',
+      `• Costos a cubrir: ${U(curCostosCubrir)}`,
+      `• Margen bruto ref.: ${fmt(refMb, 1)}%`,
+      `*• Punto de equilibrio: ${U(peMes)}*${showBs ? ` (${fmtSec(peMes * S.rate)})` : ''}`,
+      `• Vendido hasta hoy: ${U(cur.ventas)} (${pctMes}%)`,
+      reached
+        ? `• Estado: SUPERADO (+${U(colchonMes)} sobre equilibrio)`
+        : `• Falta por vender: ${U(faltaMes)} (~${U(metaDiariaRest)}/día en ${daysLeft} días)`,
+      '',
+      '*Últimos 6 meses:*',
+      ...histRows.map(m => `• ${m.full}: Eq. ${m.eqVal > 0.01 ? U(m.eqVal) : '—'} | Ventas ${U(m.ventas)}${m.eqVal > 0.01 ? (m.ok ? ` (Superado +${U(m.diff)})` : ` (${U(m.diff)})`) : ''}`)
+    ];
+    window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.filter(Boolean).join('\n'))}`, '_blank');
+  };
+
+  $('#eqXlsx').onclick = () => run(async () => {
+    const cc = curCode();
+    const resSheet = [
+      ['LIBRO DE EQUILIBRIO DEL NEGOCIO', set?.business_name || 'Mi negocio'],
+      ['Mes actual', cur.full],
+      ['Base de cálculo', scope === 'all' ? 'Todos los gastos operativos + nómina' : 'Costos fijos + nómina'],
+      [],
+      ['Concepto', `Monto (${cc})`],
+      ['Gastos fijos pagados en el mes', cur.fijosPag],
+      ['Gastos fijos programados pendientes', pendingRecUsd],
+      ...(scope === 'all' ? [['Otros gastos operativos (variables)', cur.varPag]] : []),
+      ...(showSueldos ? [['Nómina mensual', nominaMes]] : []),
+      ['Total costos a cubrir', curCostosCubrir],
+      ['Margen bruto usado (%)', Math.round(refMb * 10) / 10],
+      ['Punto de equilibrio del mes', peMes],
+      ['Vendido hasta hoy', cur.ventas],
+      ['Avance (%)', pctMes],
+      [reached ? 'Colchón sobre equilibrio' : 'Falta por vender', reached ? colchonMes : faltaMes]
+    ];
+    const histSheet = [
+      ['Mes', `Costos a cubrir (${cc})`, 'Margen %', `Punto de equilibrio (${cc})`, `Ventas reales (${cc})`, `Diferencia (${cc})`, 'Estado'],
+      ...histRows.map(m => [
+        m.full, m.costos, Math.round(m.mbUse * 10) / 10, m.eqVal, m.ventas, m.diff,
+        m.eqVal > 0.01 ? (m.ok ? 'Superado' : (m.isCur ? 'En curso' : 'Por debajo')) : 'Sin costos fijos'
+      ])
+    ];
+    await exportExcelSheets(`libro_equilibrio_${hoy}.xlsx`, [
+      {name: 'Equilibrio Actual', rows: resSheet},
+      {name: 'Historico 6 Meses', rows: histSheet}
+    ]);
+  });
+}
+
 // Tarjeta "Requiere atención" para la pantalla de inicio
 async function alertasHtml() {
   const hoy = caracasDate(), curYm = hoy.slice(0, 7), curDay = parseInt(hoy.slice(8, 10), 10) || 1;

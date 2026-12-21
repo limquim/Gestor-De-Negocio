@@ -395,3 +395,10 @@ header.app-hdr #rateChip .price-tag{display:inline-flex;align-items:center;gap:.
 /* Chip de tasa clicable en encabezado (v4.31) */
 button.rate-chip-btn{border:0;font:inherit;cursor:pointer;text-align:left}
 button.rate-chip-btn:active{transform:scale(.985)}
+
+/* Libro de Equilibrio (v4.33): termómetro de progreso y simulador */
+.eq-bar{width:100%;height:12px;border-radius:99px;background:var(--line);overflow:hidden}
+.eq-bar>i{display:block;height:100%;border-radius:99px;background:var(--pri);transition:width .25s ease}
+.eq-bar>i.ok{background:var(--ok)}
+.eq-bar>i.warn{background:var(--tag)}
+.eq-sim-out{padding:.7rem .85rem;border-radius:12px;background:var(--bg);border:1px solid var(--line);gap:.15rem}
