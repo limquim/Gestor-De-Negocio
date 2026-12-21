@@ -72,7 +72,10 @@ th.n{text-align:right}
 <div id="app" class="hidden">
   <header class="app-hdr">
     <strong class="hdr-brand" title="Gestor Emprendedor">Gestor Emprendedor</strong>
-    <div id="rateChip" class="hdr-rate"></div>
+    <div class="hdr-sub">
+      <div id="rateChip" class="hdr-rate"></div>
+      <span id="hdrDate" class="hdr-date"></span>
+    </div>
     <div class="hdr-acts">
       <button type="button" class="icon-btn" id="globalSearchBtn" title="Buscar producto, cliente o venta" aria-label="Buscador global"><svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
       <button type="button" class="icon-btn" id="roleBtn" aria-label="Modo Empleado / PIN del dueño"></button>
@@ -459,7 +462,24 @@ function analyzeRateState(hist, cur, set = {}) {
   return {today, curRow, nextRow, policy, ovr, ovrOn, hasDual, usingNext};
 }
 
+function formatHeaderDate(iso = caracasDate()) {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return dmy(iso);
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 12, 0, 0));
+  const days = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+  return `${days[d.getUTCDay()]} ${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function paintHeaderDate() {
+  const el = $('#hdrDate');
+  if (!el) return;
+  const txt = formatHeaderDate(caracasDate());
+  el.textContent = txt;
+  el.title = txt;
+}
+
 function paintRateChip() {
+  paintHeaderDate();
   const el = $('#rateChip');
   if (!el) return;
   if (S.bimoneda === false) { el.innerHTML = ''; return; }
@@ -812,6 +832,7 @@ async function viewTasa() {
 // ---------- Navegación ----------
 const views = {tasa: viewTasa};
 const render = () => run(async () => {
+  paintHeaderDate();
   $('#view').innerHTML = '<p class="mut">Cargando...</p>';
   await views[tab]();
   LDB.paintBar();
@@ -880,7 +901,7 @@ async function enter() {
       GDRIVE._lastVisCheck = nowMs;
       GDRIVE.checkRemoteUpdate({interactive: false});
     };
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') maybePull(); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { paintHeaderDate(); maybePull(); } });
     window.addEventListener('online', () => setTimeout(maybePull, 1200));
   }
   LDB.paintBar();

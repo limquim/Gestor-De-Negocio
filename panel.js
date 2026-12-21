@@ -12,10 +12,7 @@ async function viewInicio() {
     $('#view').innerHTML = `
       <div class="card stack" style="border-left:5px solid var(--pri)">
         <div class="title-row">
-          <div>
-            <h1 class="pt">${esc(set.business_name || 'Mi negocio')}</h1>
-            <small class="mut">Modo Empleado · ${dmy(hoy)}</small>
-          </div>
+          <b style="font-size:1.02rem">Modo Empleado</b>
           <span class="badge low">Operación</span>
         </div>
         <div class="rl" style="border:0;padding:.2rem 0"><span>Ventas registradas hoy</span><b>${todaySales.length}</b></div>
@@ -145,14 +142,10 @@ async function viewInicio() {
     </div>`;
   }
 
-  $('#view').innerHTML = `<div class="title-row" style="margin:0 0 .6rem">
-    <p class="mut" style="margin:0">${esc(set.business_name || 'Mi negocio')} | ${dmy(hoy)}${set.fecha_apertura ? ' | Inicio: ' + dmy(set.fecha_apertura) : ''}</p>
-    <button class="lnk" id="pWaSum" style="font-size:.85rem">Enviar resumen</button>
-  </div>
-  ${demoCard}
+  $('#view').innerHTML = `${demoCard}
   ${tutCard}
   ${welcomeCard}
-  <div class="hero"><span>Ganancia neta del mes</span><b class="${U1 < 0 ? 'neg2' : ''}">${U(U1)}</b>
+  <div class="hero"><div class="hero-head"><span>Ganancia neta del mes</span><button type="button" class="hero-act" id="pWaSum" data-nodelay="1">Enviar resumen</button></div><b class="${U1 < 0 ? 'neg2' : ''}">${U(U1)}</b>
     ${S.bimoneda !== false ? `<small>${mesBs.ok ? `Bs históricos: <b>${fmt(mesBs.netaBs)} Bs</b>` : (S.rate ? fmt(U1 * S.rate) + ' Bs hoy' : '')}${mesBs.ok && S.rate ? ` · Equiv. hoy: ${fmt(U1 * S.rate)} Bs` : ''}</small>` : ''}
     <small>${dtxt(U1, ut(ant), 'vs el mismo período del mes pasado') || 'después de costos y gastos'}</small>
     <div class="hero3"><div><span>Ventas</span><b>${U(mes.ingresos)}</b><small>${dtxt(mes.ingresos, ant.ingresos, 'vs mes pasado')}</small></div><div><span>${Number(mes.sueldos || 0) > 0 ? 'Gastos y nómina' : 'Gastos'}</span><b>${U(Number(mes.gastos || 0) + Number(mes.sueldos || 0))}</b></div><div><span>Margen neto</span><b>${fmt(mg, 0)}%</b></div></div></div>
