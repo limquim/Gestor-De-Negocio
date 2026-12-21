@@ -1188,7 +1188,7 @@ async function alertasHtml() {
   const hoy = caracasDate(), curYm = hoy.slice(0, 7), curDay = parseInt(hoy.slice(8, 10), 10) || 1;
   const ordersOn = typeof hasMod === 'function' && hasMod('orders');
   const loansOn = typeof hasMod === 'function' && hasMod('loans');
-  const [venc, prods, stockRaw, rate, accs, enp, recs, ords, actLoans] = await Promise.all([
+  const [venc, prods, stockRaw, rate, accs, enp, recs, ords, actLoans, openBoxes] = await Promise.all([
     q(db.from('ventas_resumen').select('id').eq('status', 'pendiente').lt('due_date', hoy)),
     db.from('products').select('id,category_id,sale_price_usd,avg_cost_usd,track_inventory,is_combo,expiry_date,product_categories(name,sells_regularly)').eq('active', true).eq('is_service', false).then(r => r.error ? q(db.from('products').select('id,sale_price_usd,avg_cost_usd').eq('active', true).eq('is_service', false)) : r.data),
     q(db.from('stock_actual').select('product_id,bajo_minimo')),
@@ -1197,7 +1197,8 @@ async function alertasHtml() {
     q(db.from('production_orders').select('id').eq('status', 'en_proceso')),
     db.from('recurring_expenses').select('id,name,due_day,last_paid_ym').eq('active', true).then(r => r.error ? [] : (r.data || [])),
     ordersOn ? db.from('orders').select('id,delivery_date,status').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([]),
-    loansOn ? db.from('loans').select('id,lender_name,next_due_date,status').eq('status', 'activo').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([])
+    loansOn ? db.from('loans').select('id,lender_name,next_due_date,status').eq('status', 'activo').then(r => r.error ? [] : (r.data || [])) : Promise.resolve([]),
+    db.from('cash_closings').select('id,opening_date,label,status').eq('status', 'abierta').then(r => r.error ? [] : (r.data || []))
   ]);
   const untrSet = new Set(prods.filter(p => p.track_inventory === false || p.is_combo).map(p => Number(p.id)));
   const stock = stockRaw.filter(x => !untrSet.has(Number(x.product_id)));
@@ -1218,6 +1219,8 @@ async function alertasHtml() {
   }
   const dueRec = recs.filter(x => x.last_paid_ym !== curYm && Number(x.due_day || 1) <= curDay + 3);
   const dueOrds = ordersOn ? (ords || []).filter(o => ['pendiente', 'preparacion', 'listo'].includes(o.status) && o.delivery_date && o.delivery_date <= hoy) : [];
+  const oldOpenBox = (openBoxes || []).find(b => b.opening_date && b.opening_date < hoy);
+  if (oldOpenBox) A.push(['finanzas', `Caja abierta desde el ${dmy(oldOpenBox.opening_date)} sin cerrar`, '', "SUB.fin='cierre'"]);
   if (dueOrds.length) A.push(['ventas', `${dueOrds.length} ${dueOrds.length === 1 ? 'pedido por entregar hoy o atrasado' : 'pedidos por entregar hoy o atrasados'}`, '', "SUB.ven='pedidos';ORD.f='activos'"]);
   if (venc.length) A.push(['ventas', `${venc.length} ${venc.length === 1 ? 'venta vencida' : 'ventas vencidas'} por cobrar`, '', "SUB.ven='cobrar'"]);
   if (dueRec.length && ['admin', 'contador'].includes(S.role || 'admin')) {

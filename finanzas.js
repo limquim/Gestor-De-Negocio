@@ -33,7 +33,7 @@ const MOVK = {
   transferencia: 'Transferencia', ajuste: 'Ajuste', aporte: 'Aporte de capital',
   retiro: 'Retiro del dueño', nomina: 'Nómina', adelanto: 'Adelanto', reembolso: 'Reembolso', prestamo: 'Préstamo'
 };
-const CC = {date: '', counts: {}, note: '', apply: false};
+const CC = {date: '', counts: {}, note: '', apply: false, includeBanks: false, _ctxKey: ''};
 const GF = {q: '', acc: 'all', type: 'all'};
 
 async function copyText(text, msg = 'Copiado al portapapeles') {
@@ -394,10 +394,135 @@ function transferForm(accs) {
   };
 }
 
-// ---------- Cierre / Cuadre de caja diario ----------
+// ---------- Caja y cierre (apertura opcional de turno + cuadre diario o por turno) ----------
+function isCashAccount(a) {
+  if (!a) return false;
+  const tp = typeof normTxt === 'function' ? normTxt(a.type || '') : String(a.type || '').toLowerCase();
+  const nm = typeof normTxt === 'function' ? normTxt(a.name || '') : String(a.name || '').toLowerCase();
+  if (/efectivo|caja/.test(tp)) return true;
+  if (/banco|billetera|digital|zelle|pago\s*movil|binance|paypal/.test(tp)) return false;
+  if (/caja|efectivo|gaveta/.test(nm)) return true;
+  const ms = Array.isArray(a.methods) ? a.methods : [];
+  return ms.includes('efectivo') && ms.length === 1;
+}
+
+function fmtTimeVE(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  try {
+    return d.toLocaleTimeString('es-VE', {timeZone: 'America/Caracas', hour: 'numeric', minute: '2-digit', hour12: true});
+  } catch (e) {
+    return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  }
+}
+
+function openCashOpeningSheet(accs, cashAccs, bankAccs) {
+  const hasCash = cashAccs.length > 0;
+  const mainAccs = hasCash ? cashAccs : accs;
+  const extraAccs = hasCash ? bankAccs : [];
+  const initMap = {};
+  accs.forEach(a => { initMap[a.id] = Number(a.balance || 0).toFixed(2); });
+
+  const rowHtml = (a) => `<div class="item" data-oaid="${a.id}" style="gap:.55rem;align-items:center">
+    <span style="flex:1;min-width:120px">
+      <b>${esc(a.name)} (${esc(a.currency)})</b>
+      <small>Sistema: ${money(a.balance, a.currency)}</small>
+      <small class="ccDiff" style="display:block"></small>
+    </span>
+    <label style="width:8.2rem;margin:0">Fondo inicial<input data-ocnt="${a.id}" type="number" step="0.01" value="${esc(initMap[a.id])}"></label>
+  </div>`;
+
+  openSheet('Abrir caja / turno', `<form id="ccOpenForm" class="stack">
+    <p class="mut" style="margin:0">Confirma con cuánto dinero arrancas este turno. Al cerrar, el sistema calculará automáticamente las entradas y salidas desde esta hora.</p>
+    <label>Nombre del turno (opcional)<input name="label" placeholder="Ej: Turno mañana, Caja principal"></label>
+    <div class="stack" style="gap:.4rem">
+      <b style="font-size:.88rem">${hasCash ? 'Cajas / Efectivo' : 'Cuentas activas'}</b>
+      <div class="list" id="ccOpenMain">${mainAccs.map(rowHtml).join('') || '<p class="mut">No hay cuentas activas.</p>'}</div>
+    </div>
+    ${extraAccs.length ? `<details class="v-more" id="ccOpenBanksMore">
+      <summary>
+        <span><b>Bancos y digitales (${extraAccs.length})</b></span>
+        <small class="mut" id="ccOpenBanksSum">Solo efectivo</small>
+      </summary>
+      <div class="stack" style="margin-top:.6rem;gap:.5rem">
+        <label class="chk" style="margin:0"><input type="checkbox" id="ccOpenIncBanks"> Incluir bancos y digitales en este turno</label>
+        <div class="list hidden" id="ccOpenExtra">${extraAccs.map(rowHtml).join('')}</div>
+      </div>
+    </details>` : ''}
+    <div id="ccOpenTot" class="cat-inline" style="padding:.6rem .75rem"></div>
+    <label class="chk hidden" id="ccOpenAdjW" style="margin:0"><input type="checkbox" id="ccOpenAdj" checked> Ajustar saldo de cuenta(s) al fondo inicial contado</label>
+    <label style="margin:0">Nota de apertura (opcional)<input name="note" placeholder="Ej: sencillo en billetes de $1 y $5"></label>
+    <div class="row" style="margin:0"><button class="btn" type="submit">Confirmar apertura</button></div>
+  </form>`);
+
+  const form = $('#ccOpenForm');
+  const getSelectedAccs = () => {
+    const incB = !!$('#ccOpenIncBanks')?.checked;
+    return incB ? [...mainAccs, ...extraAccs] : [...mainAccs];
+  };
+  const buildOpenDet = () => getSelectedAccs().map(a => {
+    const sys = Number(a.balance || 0);
+    const raw = initMap[a.id];
+    const opn = raw === '' || raw === undefined ? sys : num(raw);
+    const diff = Math.round((opn - sys) * 100) / 100;
+    return {account_id: a.id, name: a.name, currency: a.currency, is_cash: isCashAccount(a), system_balance: sys, opening_balance: opn, diff};
+  });
+
+  const paintOpen = () => {
+    const det = buildOpenDet();
+    let totUsd = 0, anyDiff = false;
+    det.forEach(d => {
+      totUsd += toUsd(d.opening_balance, d.currency);
+      if (Math.abs(d.diff) >= 0.01) anyDiff = true;
+      const el = form.querySelector(`[data-oaid="${d.account_id}"] .ccDiff`);
+      if (!el) return;
+      if (Math.abs(d.diff) < 0.01) { el.className = 'ccDiff in'; el.textContent = 'Coincide con sistema'; }
+      else if (d.diff > 0) { el.className = 'ccDiff in'; el.textContent = `+${money(d.diff, d.currency)} vs sistema`; }
+      else { el.className = 'ccDiff outq'; el.textContent = `${money(d.diff, d.currency)} vs sistema`; }
+    });
+    const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+    $('#ccOpenTot').innerHTML = `<div class="rl" style="border:0;padding:0"><span>Fondo inicial total (${det.length} ${det.length === 1 ? 'cuenta' : 'cuentas'})</span><b>${fmtCur(totUsd)}${showBs ? ` <small class="mut" style="font-weight:500">(${fmtSec(totUsd * S.rate)})</small>` : ''}</b></div>`;
+    if ($('#ccOpenAdjW')) $('#ccOpenAdjW').classList.toggle('hidden', !anyDiff);
+    if ($('#ccOpenBanksSum')) $('#ccOpenBanksSum').textContent = $('#ccOpenIncBanks')?.checked ? 'Incluidas' : 'Solo efectivo';
+  };
+  paintOpen();
+
+  form.addEventListener('input', (e) => {
+    if (e.target.dataset.ocnt) { initMap[e.target.dataset.ocnt] = e.target.value; paintOpen(); }
+  });
+  if ($('#ccOpenIncBanks')) {
+    $('#ccOpenIncBanks').onchange = (e) => {
+      $('#ccOpenExtra')?.classList.toggle('hidden', !e.target.checked);
+      paintOpen();
+    };
+  }
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const f = new FormData(form);
+    const det = buildOpenDet();
+    if (!det.length) return toast('No hay cuentas activas para abrir caja', true);
+    const hasDiff = det.some(d => Math.abs(d.diff) >= 0.01);
+    run(async () => {
+      await q(db.rpc('abrir_caja', {
+        p_label: String(f.get('label') || '').trim() || null,
+        p_rate: S.rate || 1,
+        p_opening_details: det,
+        p_apply_opening_adjustments: hasDiff && !!$('#ccOpenAdj')?.checked,
+        p_include_banks: !!$('#ccOpenIncBanks')?.checked,
+        p_note: String(f.get('note') || '').trim() || null
+      }));
+      CC.counts = {}; CC.note = ''; CC.apply = false; CC._ctxKey = '';
+      closeSheet();
+      toast('Caja abierta. Ya puedes operar tu turno.');
+      render();
+    });
+  };
+}
+
 async function viewCierreCaja() {
-  if (!CC.date) CC.date = caracasDate();
-  const day = CC.date, fromTs = day + 'T00:00:00-04:00', toTs = day + 'T23:59:59-04:00';
+  const hoy = caracasDate();
+  if (!CC.date) CC.date = hoy;
   const toCaracasDay = (v) => {
     if (!v) return '';
     const s = String(v);
@@ -405,12 +530,33 @@ async function viewCierreCaja() {
     const d = new Date(s);
     return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', {timeZone: 'America/Caracas'});
   };
-  const [accsAll, allPays, moves, closings] = await Promise.all([
+
+  const [accsAll, allPays, closingsAll] = await Promise.all([
     loadAccountsRich(),
     db.from('payments').select('*').order('id', {ascending: false}).limit(500).then(r => r.error ? [] : (r.data || [])),
-    q(db.from('account_movements').select('account_id,kind,amount,note,created_at,accounts(name,currency)').gte('created_at', fromTs).lte('created_at', toTs).order('id')),
-    db.from('cash_closings').select('*').order('closing_date', {ascending: false}).order('id', {ascending: false}).limit(15).then(r => r.error ? [] : (r.data || []))
+    db.from('cash_closings').select('*').order('id', {ascending: false}).limit(40).then(r => r.error ? [] : (r.data || []))
   ]);
+
+  const openSession = closingsAll.find(c => c.status === 'abierta') || null;
+  const histClosings = closingsAll.filter(c => c.status !== 'abierta');
+  const isShift = !!openSession;
+  const day = isShift ? hoy : CC.date;
+
+  const fromTs = isShift ? openSession.opened_at : (day + 'T00:00:00-04:00');
+  const toTs = isShift ? new Date().toISOString() : (day + 'T23:59:59-04:00');
+  const openMs = isShift && openSession.opened_at ? new Date(openSession.opened_at).getTime() : 0;
+
+  const rawMoves = await q(db.from('account_movements')
+    .select('id,account_id,kind,amount,note,ref_type,ref_id,created_at,accounts(name,currency)')
+    .gte('created_at', fromTs)
+    .lte('created_at', toTs)
+    .order('id'));
+
+  // Excluir el ajuste de apertura del propio turno para no distorsionar entradas/salidas operativas
+  const moves = isShift
+    ? rawMoves.filter(m => !(m.ref_type === 'cash_opening' && Number(m.ref_id) === Number(openSession.id)))
+    : rawMoves;
+
   const rawSaleIds = [...new Set(allPays.filter(p => p.sale_id).map(p => p.sale_id))];
   const rawPurIds = [...new Set(allPays.filter(p => p.purchase_id).map(p => p.purchase_id))];
   const [salesMeta, pursMeta] = await Promise.all([
@@ -421,18 +567,60 @@ async function viewCierreCaja() {
   const purInfo = new Map(pursMeta.map(x => [x.id, x]));
   const badSales = new Set(salesMeta.filter(x => x.status === 'anulada').map(x => x.id));
   const badPurs = new Set(pursMeta.filter(x => x.status === 'anulada').map(x => x.id));
+
   const pays = allPays.filter(p => {
     const rawDt = p.paid_at || p.payment_date || p.created_at || p.date || p.fecha
       || (p.sale_id ? saleInfo.get(p.sale_id)?.sale_date : null)
       || (p.purchase_id ? purInfo.get(p.purchase_id)?.purchase_date : null);
+    if (isShift) {
+      if (!rawDt) return false;
+      const ms = /^\d{4}-\d{2}-\d{2}$/.test(String(rawDt))
+        ? new Date(String(rawDt) + 'T23:59:59-04:00').getTime()
+        : new Date(rawDt).getTime();
+      return Number.isFinite(ms) && ms >= openMs;
+    }
     return toCaracasDay(rawDt) === day;
   });
+
   const accs = accsAll.filter(a => a.active);
+  const cashAccs = accs.filter(isCashAccount);
+  const bankAccs = accs.filter(a => !isCashAccount(a));
+  const hasCash = cashAccs.length > 0;
+  const primaryAccs = hasCash ? cashAccs : accs;
+  const secondaryAccs = hasCash ? bankAccs : [];
+
+  const ctxKey = isShift ? `shift_${openSession.id}` : `day_${day}`;
+  if (CC._ctxKey !== ctxKey) {
+    CC._ctxKey = ctxKey;
+    CC.counts = {};
+    CC.includeBanks = isShift ? !!openSession.include_banks : false;
+  }
   accs.forEach(a => {
     if (CC.counts[a.id] === undefined) CC.counts[a.id] = Number(a.balance || 0).toFixed(2);
   });
 
-  // Agrupar cobros de ventas del día por método de pago (excluyendo ventas/compras anuladas)
+  // Mapa de fondo inicial y movimientos del turno por cuenta
+  const openMap = {};
+  if (isShift && Array.isArray(openSession.opening_details)) {
+    openSession.opening_details.forEach(d => { openMap[Number(d.account_id)] = Number(d.opening_balance || 0); });
+  }
+  const netMoveByAcc = {};
+  let inflowsUsd = 0, outflowsUsd = 0;
+  const movByKind = {};
+  moves.forEach(m => {
+    const aid = Number(m.account_id);
+    const amt = Number(m.amount || 0);
+    netMoveByAcc[aid] = Math.round(((netMoveByAcc[aid] || 0) + amt) * 100) / 100;
+    const k = MOVK[m.kind] || m.kind;
+    const usd = toUsd(amt, m.accounts?.currency || 'USD');
+    movByKind[k] = (movByKind[k] || 0) + usd;
+    if (usd > 0) inflowsUsd += usd;
+    else if (usd < 0) outflowsUsd += Math.abs(usd);
+  });
+  inflowsUsd = Math.round(inflowsUsd * 100) / 100;
+  outflowsUsd = Math.round(outflowsUsd * 100) / 100;
+
+  // Cobros de ventas por método de pago (excluyendo anuladas)
   const byMethodMap = {};
   let cobrosUsd = 0, pagosProvUsd = 0;
   pays.forEach(p => {
@@ -452,110 +640,190 @@ async function viewCierreCaja() {
   });
   const byMethodArr = Object.values(byMethodMap).sort((a, b) => b.usd - a.usd);
 
-  // Resumen de movimientos del día por tipo
-  const movByKind = {};
-  moves.forEach(m => {
-    const k = MOVK[m.kind] || m.kind;
-    const usd = toUsd(+m.amount, m.accounts?.currency || 'USD');
-    movByKind[k] = (movByKind[k] || 0) + usd;
-  });
-
-  const buildDetails = () => accs.map(a => {
+  const countedAccs = () => (CC.includeBanks && secondaryAccs.length) ? [...primaryAccs, ...secondaryAccs] : [...primaryAccs];
+  const buildDetails = () => countedAccs().map(a => {
     const sys = Number(a.balance || 0);
     const raw = CC.counts[a.id];
     const cnt = raw === '' || raw === undefined ? sys : num(raw);
     const diff = Math.round((cnt - sys) * 100) / 100;
+    const hasOpen = isShift && openMap[Number(a.id)] !== undefined;
+    const openingBal = hasOpen ? openMap[Number(a.id)] : null;
+    const shiftNet = isShift ? (netMoveByAcc[Number(a.id)] || 0) : null;
     return {
-      account_id: a.id, name: a.name, currency: a.currency,
+      account_id: a.id, name: a.name, currency: a.currency, is_cash: isCashAccount(a),
+      opening_balance: openingBal, shift_net: shiftNet,
       system_balance: sys, counted_balance: cnt, diff,
       system_usd: toUsd(sys, a.currency), counted_usd: toUsd(cnt, a.currency), diff_usd: toUsd(diff, a.currency)
     };
   });
 
-  const summaryText = () => {
-    const det = buildDetails();
-    const tSys = det.reduce((s, x) => s + x.system_usd, 0), tCnt = det.reduce((s, x) => s + x.counted_usd, 0), tDiff = tCnt - tSys;
+  const buildShareText = ({dateStr, title, label, openedAt, closedAt, openingTot, inUsd, outUsd, det, met, note, rateVal}) => {
+    const tSys = det.reduce((s, x) => s + Number(x.system_usd ?? toUsd(x.system_balance, x.currency)), 0);
+    const tCnt = det.reduce((s, x) => s + Number(x.counted_usd ?? toUsd(x.counted_balance, x.currency)), 0);
+    const tDiff = tCnt - tSys;
+    const cobTot = met.reduce((s, m) => s + Number(m.usd || 0), 0);
     const lines = [
-      `*CIERRE DE CAJA - ${dmy(day)}*`,
-      S.rate ? `Tasa: ${fmt(S.rate, 4)} ${secSym()}/${curLabel()}` : '',
+      `*${title} - ${dmy(dateStr)}*${label ? ` (${label})` : ''}`,
+      openedAt ? `Horario: ${fmtTimeVE(openedAt)}${closedAt ? ' a ' + fmtTimeVE(closedAt) : ' (en curso)'}` : '',
+      rateVal ? `Tasa: ${fmt(rateVal, 4)} ${secSym()}/${curLabel()}` : '',
       '',
+      openedAt ? `Fondo inicial: ${fmtCur(openingTot || 0)}` : '',
+      (inUsd > 0 || outUsd > 0) ? `Entradas: +${fmtCur(inUsd || 0)} | Salidas: -${fmtCur(outUsd || 0)}` : '',
       '*Cobros por método:*',
-      ...(byMethodArr.length ? byMethodArr.map(m => `- ${m.name} (${m.count}): ${fmtCur(m.usd)}${m.origVes ? ` [${fmt(m.origVes)} Bs]` : ''}`) : ['- Sin cobros registrados']),
-      `Total cobrado: ${fmtCur(cobrosUsd)}`,
+      ...(met.length ? met.map(m => `- ${m.name} (${m.count}): ${fmtCur(m.usd)}${m.origVes ? ` [${fmt(m.origVes)} Bs]` : ''}`) : ['- Sin cobros registrados']),
+      `Total cobrado: ${fmtCur(cobTot)}`,
       '',
       '*Arqueo por cuenta:*',
-      ...det.map(d => `- ${d.name}: Sistema ${money(d.system_balance, d.currency)} | Real ${money(d.counted_balance, d.currency)} (${d.diff === 0 ? 'Cuadrado' : (d.diff > 0 ? '+' : '') + money(d.diff, d.currency)})`),
+      ...det.map(d => {
+        const initTag = d.opening_balance != null ? `Inicial ${money(d.opening_balance, d.currency)} -> ` : '';
+        return `- ${d.name}: ${initTag}Sistema ${money(d.system_balance, d.currency)} | Real ${money(d.counted_balance, d.currency)} (${Math.abs(d.diff) < 0.01 ? 'Cuadrado' : (d.diff > 0 ? '+' : '') + money(d.diff, d.currency)})`;
+      }),
       '',
       `Total sistema: ${fmtCur(tSys)}`,
       `Total contado: ${fmtCur(tCnt)}`,
-      `Diferencia: ${tDiff >= 0 ? '+' : ''}${fmtCur(tDiff)}`,
-      CC.note ? `Nota: ${CC.note}` : ''
+      `Diferencia: ${Math.abs(tDiff) < 0.01 ? 'Cuadrado (' + fmtCur(0) + ')' : (tDiff >= 0 ? '+' : '') + fmtCur(tDiff)}`,
+      note ? `Nota: ${note}` : ''
     ].filter(x => x !== '');
     return lines.join('\n');
   };
 
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+  const openOldDays = isShift && openSession.opening_date && openSession.opening_date < hoy ? diasDesde(openSession.opening_date) : 0;
+  const bankTotalUsd = secondaryAccs.reduce((s, a) => s + toUsd(a.balance, a.currency), 0);
+
+  const renderAccRow = (a) => {
+    const hasOp = isShift && openMap[Number(a.id)] !== undefined;
+    const netM = netMoveByAcc[Number(a.id)] || 0;
+    const subInfo = hasOp
+      ? `Inicial: ${money(openMap[Number(a.id)], a.currency)}${Math.abs(netM) >= 0.01 ? ` · Mov: ${netM > 0 ? '+' : ''}${money(netM, a.currency)}` : ''} · <b>Esperado: ${money(a.balance, a.currency)}</b>`
+      : `Sistema: <b>${money(a.balance, a.currency)}</b>${Math.abs(netM) >= 0.01 ? ` · Mov: ${netM > 0 ? '+' : ''}${money(netM, a.currency)}` : ''}`;
+    return `<div class="item" data-aid="${a.id}" style="gap:.6rem;align-items:center">
+      <span style="flex:1;min-width:130px">
+        <b>${esc(a.name)} (${esc(a.currency)})</b>
+        <small style="display:block">${subInfo}</small>
+        <small class="ccDiff" style="display:block"></small>
+      </span>
+      <label style="width:8.3rem;margin:0">Conteo real<input data-cnt="${a.id}" type="number" step="0.01" value="${esc(CC.counts[a.id])}"></label>
+    </div>`;
+  };
+
+  const scopeLbl = isShift ? 'del turno' : 'del día';
+  const topBanner = isShift ? `
+    <div class="card stack cc-open-card">
+      <div class="title-row" style="gap:.5rem;align-items:flex-start">
+        <div>
+          <div class="row0" style="gap:.4rem;flex-wrap:wrap">
+            <span class="badge ok">Caja abierta</span>
+            ${openSession.label ? `<b>${esc(openSession.label)}</b>` : '<b>Turno activo</b>'}
+            ${openOldDays > 0 ? `<span class="badge low">Desde hace ${openOldDays} ${openOldDays === 1 ? 'día' : 'días'}</span>` : ''}
+          </div>
+          <small class="mut" style="display:block;margin-top:.25rem">
+            Abierta el ${dmy(openSession.opening_date || toCaracasDay(openSession.opened_at))} a las <b>${esc(fmtTimeVE(openSession.opened_at))}</b> · Por: ${esc(openSession.opened_by || 'Usuario')}
+          </small>
+        </div>
+        <button type="button" class="lnk bad" id="ccCancelOpen" data-nodelay="1" style="font-size:.8rem;padding:0;white-space:nowrap">Cancelar apertura</button>
+      </div>
+      <div class="cc-eq-grid">
+        <div><small class="mut">Fondo inicial</small><b>${fmtCur(openSession.opening_total_usd || 0)}</b></div>
+        <div><small class="mut">+ Entradas</small><b class="pos">+${fmtCur(inflowsUsd)}</b></div>
+        <div><small class="mut">- Salidas</small><b class="neg">-${fmtCur(outflowsUsd)}</b></div>
+      </div>
+      ${openSession.opening_note ? `<small class="mut" style="display:block">Nota apertura: ${esc(openSession.opening_note)}</small>` : ''}
+    </div>` : `
+    <div class="card stack" style="gap:.65rem">
+      <div class="title-row" style="gap:.5rem">
+        <div>
+          <h2 style="margin:0">Caja y cierre</h2>
+          <small class="mut">Vende sin abrir caja y cuadra al final del día, o abre un turno para controlar fondo inicial y horarios.</small>
+        </div>
+        <input id="ccDate" type="date" value="${esc(day)}" style="width:auto;margin:0;flex:none">
+      </div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="ccOpenBtn" data-nodelay="1">Abrir caja / turno</button>
+      </div>
+    </div>`;
+
   $('#view').innerHTML = `
-    <div class="card stack">
-      <div class="title-row"><h2>Cierre y cuadre de caja</h2><input id="ccDate" type="date" value="${esc(day)}" style="width:auto;margin:0"></div>
-      <p class="mut" style="margin:0">Revisa cuánto entró por cada método de pago y compara el saldo del sistema contra el dinero físico / bancario real.</p>
-    </div>
+    ${topBanner}
 
     <div class="stats">
-      <div class="stat"><span>Cobros del día</span><b>${fmtCur(cobrosUsd)}</b><span>${S.rate ? fmt(cobrosUsd * S.rate) + ' Bs' : ''}</span></div>
-      <div class="stat"><span>Pagos a proveedores</span><b>${fmtCur(pagosProvUsd)}</b></div>
+      <div class="stat"><span>Cobros ${scopeLbl}</span><b>${fmtCur(cobrosUsd)}</b><span>${showBs ? fmtSec(cobrosUsd * S.rate) : ''}</span></div>
+      <div class="stat ${outflowsUsd > 0 ? 'bad' : ''}"><span>Salidas ${scopeLbl}</span><b>${fmtCur(outflowsUsd)}</b><span>${pagosProvUsd > 0 ? `Prov.: ${fmtCur(pagosProvUsd)}` : 'Gastos, pagos y retiros'}</span></div>
+      <div class="stat"><span>Flujo neto ${scopeLbl}</span><b class="${inflowsUsd - outflowsUsd >= 0 ? 'pos' : 'neg'}">${inflowsUsd - outflowsUsd >= 0 ? '+' : ''}${fmtCur(inflowsUsd - outflowsUsd)}</b><span>Entradas menos salidas</span></div>
     </div>
 
     <div class="card">
-      <h2>Cobros del día por método de pago</h2>
+      <h2>Cobros ${scopeLbl} por método de pago</h2>
       ${byMethodArr.length ? byMethodArr.map(m => `<div class="rl">
         <span><b>${esc(m.name)}</b> <small class="mut">(${m.count} ${m.count === 1 ? 'pago' : 'pagos'})</small>
         ${m.origUsd || m.origVes ? `<small class="mut" style="display:block">${[m.origUsd ? fmtCur(m.origUsd) : '', m.origVes ? fmt(m.origVes) + ' Bs' : ''].filter(Boolean).join(' + ')}</small>` : ''}</span>
         <b>${fmtCur(m.usd)}</b>
-      </div>`).join('') : '<p class="mut">No se registraron cobros de ventas en esta fecha.</p>'}
+      </div>`).join('') : `<p class="mut">No se registraron cobros de ventas ${isShift ? 'en este turno todavía' : 'en esta fecha'}.</p>`}
     </div>
 
     <div class="card">
-      <h2>Resumen de movimientos del día (${esc(curLabel())} aprox.)</h2>
+      <h2>Resumen de movimientos ${scopeLbl} (${esc(curLabel())} aprox.)</h2>
       ${Object.keys(movByKind).length ? Object.entries(movByKind).map(([k, v]) => `<div class="rl"><span>${esc(k)}</span><b class="${v >= 0 ? 'pos' : 'neg'}">${v >= 0 ? '+' : ''}${fmtCur(v)}</b></div>`).join('')
-        : '<p class="mut">Sin movimientos de cuentas en esta fecha.</p>'}
+        : `<p class="mut">Sin movimientos de cuentas ${isShift ? 'desde la apertura' : 'en esta fecha'}.</p>`}
     </div>
 
-    <div class="card stack">
-      <h2>Arqueo por cuenta (hoy)</h2>
-      <p class="mut" style="margin:0">Escribe cuánto dinero real hay en cada cuenta. El sistema calcula automáticamente sobrantes o faltantes.</p>
-      <div class="list" id="ccAccs">
-        ${accs.map(a => `<div class="item" data-aid="${a.id}" style="gap:.6rem;align-items:center">
-          <span style="flex:1">
-            <b>${esc(a.name)} (${a.currency})</b>
-            <small>Sistema: ${money(a.balance, a.currency)}</small>
-            <small class="ccDiff" style="display:block"></small>
-          </span>
-          <label style="width:8.5rem;margin:0">Conteo real<input data-cnt="${a.id}" type="number" step="0.01" value="${esc(CC.counts[a.id])}"></label>
-        </div>`).join('') || '<p class="mut">No hay cuentas activas.</p>'}
+    <div class="card stack" id="ccArqCard">
+      <div>
+        <h2 style="margin-bottom:.15rem">${isShift ? 'Arqueo y cierre de turno' : 'Arqueo por cuenta (cuadre diario)'}</h2>
+        <small class="mut">Escribe cuánto dinero real hay en ${hasCash ? 'tus cajas de efectivo' : 'cada cuenta'}. El sistema calcula automáticamente sobrantes o faltantes.</small>
       </div>
+      <div class="list" id="ccAccs">
+        ${primaryAccs.map(renderAccRow).join('') || '<p class="mut">No hay cuentas activas.</p>'}
+      </div>
+      ${secondaryAccs.length ? `<details class="v-more" id="ccBanksMore" ${CC.includeBanks ? 'open' : ''}>
+        <summary>
+          <span><b>Bancos y digitales (${secondaryAccs.length})</b></span>
+          <small class="mut" id="ccBanksSum">${CC.includeBanks ? 'Incluidas en arqueo' : `Saldo: ${fmtCur(bankTotalUsd)} · Opcional`}</small>
+        </summary>
+        <div class="stack" style="margin-top:.6rem;gap:.55rem">
+          <label class="chk" style="margin:0"><input type="checkbox" id="ccIncBanks" ${CC.includeBanks ? 'checked' : ''}> Incluir bancos y cuentas digitales en este cierre</label>
+          <div class="list ${CC.includeBanks ? '' : 'hidden'}" id="ccBankAccs">${secondaryAccs.map(renderAccRow).join('')}</div>
+        </div>
+      </details>` : ''}
       <div id="ccTot"></div>
-      <label class="chk"><input type="checkbox" id="ccApply" ${CC.apply ? 'checked' : ''}> Aplicar diferencias como ajuste de arqueo en las cuentas</label>
-      <label>Nota del cierre<input id="ccNote" value="${esc(CC.note)}" placeholder="Ej: cierre turno tarde sin novedad"></label>
-      <div class="row">
-        <button class="btn" id="ccSave">Guardar cierre de caja</button>
-        <button class="btn ghost" id="ccWa">Compartir por WhatsApp</button>
+      <label class="chk" style="margin:0"><input type="checkbox" id="ccApply" ${CC.apply ? 'checked' : ''}> Aplicar diferencias como ajuste de arqueo en las cuentas</label>
+      <label style="margin:0">Nota del cierre<input id="ccNote" value="${esc(CC.note)}" placeholder="Ej: cierre turno tarde sin novedad"></label>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="ccSave">${isShift ? 'Cerrar caja / turno' : 'Guardar cuadre diario'}</button>
+        <button type="button" class="btn ghost" id="ccWa" data-nodelay="1">Compartir WhatsApp</button>
       </div>
     </div>
 
     <div class="card">
-      <h2>Historial de cierres recientes</h2>
+      <h2>Historial de cajas y cierres</h2>
       <div class="list" id="ccHist">
-        ${closings.map((c, i) => `<button class="item" data-ci="${i}">
-          <span><b>Cierre ${dmy(c.closing_date)}</b><small>${esc(c.closed_by || 'Usuario')}${c.adjustments_applied ? ' | Con ajuste' : ''}${c.note ? ' | ' + esc(c.note) : ''}</small></span>
-          <span class="n"><b>${fmtCur(c.total_counted_usd)}</b><small class="${+c.diff_usd === 0 ? 'in' : +c.diff_usd > 0 ? 'in' : 'outq'}">${+c.diff_usd === 0 ? 'Cuadrado' : (+c.diff_usd > 0 ? '+' : '') + fmtCur(c.diff_usd)}</small></span>
-        </button>`).join('') || '<p class="mut">Aún no hay cierres de caja guardados.</p>'}
+        ${histClosings.map((c, i) => {
+          const isTurn = c.kind === 'turno' || !!c.opened_at;
+          const isVoid = c.status === 'anulada';
+          const timeRng = isTurn && c.opened_at ? `${fmtTimeVE(c.opened_at)} – ${fmtTimeVE(c.closed_at || c.created_at)}` : '';
+          const tagHtml = isVoid
+            ? '<span class="badge out" style="font-size:.66rem">Anulado</span>'
+            : isTurn
+              ? '<span class="badge ok" style="font-size:.66rem">Turno</span>'
+              : '<span class="badge" style="font-size:.66rem">Cuadre diario</span>';
+          return `<button type="button" class="item" data-ci="${i}" style="${isVoid ? 'opacity:.62' : ''}">
+            <span style="flex:1;min-width:140px">
+              <b style="${isVoid ? 'text-decoration:line-through' : ''}">${isTurn && c.label ? esc(c.label) + ' · ' : ''}${dmy(c.closing_date)}</b> ${tagHtml}
+              <small style="display:block">${[timeRng, c.closed_by || 'Usuario', c.adjustments_applied ? 'Con ajuste' : '', c.note || ''].filter(Boolean).join(' · ')}</small>
+            </span>
+            <span class="n">
+              <b class="${isVoid ? 'mut' : ''}">${fmtCur(c.total_counted_usd)}</b>
+              <small class="${isVoid ? 'mut' : (Math.abs(+c.diff_usd) < 0.01 || +c.diff_usd > 0 ? 'in' : 'outq')}">${Math.abs(+c.diff_usd) < 0.01 ? 'Cuadrado' : (+c.diff_usd > 0 ? '+' : '') + fmtCur(c.diff_usd)}</small>
+            </span>
+          </button>`;
+        }).join('') || '<p class="mut">Aún no hay cierres de caja guardados.</p>'}
       </div>
     </div>`;
 
   const paintArqueo = () => {
     const det = buildDetails();
     det.forEach(d => {
-      const el = document.querySelector(`#ccAccs [data-aid="${d.account_id}"] .ccDiff`);
+      const el = document.querySelector(`#ccArqCard [data-aid="${d.account_id}"] .ccDiff`);
       if (!el) return;
       if (Math.abs(d.diff) < 0.01) {
         el.className = 'ccDiff in'; el.textContent = 'Cuadrado';
@@ -567,53 +835,143 @@ async function viewCierreCaja() {
     });
     const tSys = det.reduce((s, x) => s + x.system_usd, 0), tCnt = det.reduce((s, x) => s + x.counted_usd, 0), tDiff = tCnt - tSys;
     $('#ccTot').innerHTML = `
-      <div class="rl"><span>Total en sistema</span><b>${fmtCur(tSys)}</b></div>
+      <div class="rl"><span>Total esperado (${det.length} ${det.length === 1 ? 'cuenta' : 'cuentas'})</span><b>${fmtCur(tSys)}</b></div>
       <div class="rl"><span>Total contado real</span><b>${fmtCur(tCnt)}</b></div>
-      <div class="rl tot ${Math.abs(tDiff) < 0.01 ? 'pos' : tDiff > 0 ? 'pos' : 'neg'}"><span>Diferencia total</span><b>${Math.abs(tDiff) < 0.01 ? 'Cuadrado (' + fmtCur(0) + ')' : fmtCurSigned(tDiff)}</b></div>`;
+      <div class="rl tot ${Math.abs(tDiff) < 0.01 || tDiff > 0 ? 'pos' : 'neg'}"><span>Diferencia total</span><b>${Math.abs(tDiff) < 0.01 ? 'Cuadrado (' + fmtCur(0) + ')' : fmtCurSigned(tDiff)}</b></div>`;
+    if ($('#ccBanksSum')) {
+      $('#ccBanksSum').textContent = CC.includeBanks ? 'Incluidas en arqueo' : `Saldo: ${fmtCur(bankTotalUsd)} · Opcional`;
+    }
   };
   paintArqueo();
 
-  $('#ccDate').onchange = (e) => { CC.date = e.target.value || caracasDate(); render(); };
-  $('#ccAccs').addEventListener('input', (e) => { if (e.target.dataset.cnt) { CC.counts[e.target.dataset.cnt] = e.target.value; paintArqueo(); } });
+  if ($('#ccDate')) $('#ccDate').onchange = (e) => { CC.date = e.target.value || hoy; render(); };
+  if ($('#ccOpenBtn')) $('#ccOpenBtn').onclick = () => openCashOpeningSheet(accs, cashAccs, bankAccs);
+  if ($('#ccCancelOpen') && openSession) {
+    $('#ccCancelOpen').onclick = () => run(async () => {
+      const warnAdj = openSession.opening_adjustments_applied ? '\nTambién se revertirá el ajuste de saldo hecho al abrir.' : '';
+      if (!confirm(`¿Cancelar la apertura de caja actual? Tus ventas y pagos registrados NO se borran.${warnAdj}`)) return;
+      await q(db.rpc('anular_cierre_caja', {p_id: openSession.id}));
+      CC.counts = {}; CC._ctxKey = '';
+      toast('Apertura cancelada');
+      render();
+    });
+  }
+  $('#ccArqCard').addEventListener('input', (e) => {
+    if (e.target.dataset.cnt) { CC.counts[e.target.dataset.cnt] = e.target.value; paintArqueo(); }
+  });
+  if ($('#ccIncBanks')) {
+    $('#ccIncBanks').onchange = (e) => {
+      CC.includeBanks = e.target.checked;
+      $('#ccBankAccs')?.classList.toggle('hidden', !CC.includeBanks);
+      paintArqueo();
+    };
+  }
   $('#ccApply').onchange = (e) => { CC.apply = e.target.checked; };
   $('#ccNote').oninput = (e) => { CC.note = e.target.value; };
-  $('#ccWa').onclick = () => window.open(`https://wa.me/?text=${encodeURIComponent(summaryText())}`, '_blank');
+  $('#ccWa').onclick = () => {
+    const txt = buildShareText({
+      dateStr: day,
+      title: isShift ? 'CIERRE DE TURNO' : 'CUADRE DE CAJA',
+      label: openSession?.label || '',
+      openedAt: openSession?.opened_at || null,
+      closedAt: isShift ? new Date().toISOString() : null,
+      openingTot: openSession?.opening_total_usd || 0,
+      inUsd: inflowsUsd,
+      outUsd: outflowsUsd,
+      det: buildDetails(),
+      met: byMethodArr,
+      note: CC.note.trim(),
+      rateVal: S.rate
+    });
+    window.open(`https://wa.me/?text=${encodeURIComponent(txt)}`, '_blank');
+  };
 
   $('#ccSave').onclick = () => run(async () => {
     const det = buildDetails();
+    if (!det.length) throw new Error('No hay cuentas seleccionadas para cerrar');
     const hasDiff = det.some(d => Math.abs(d.diff) >= 0.01);
-    const msg = CC.apply && hasDiff
-      ? 'Se guardará el cierre de caja y se ajustarán los saldos de las cuentas con diferencia. ¿Continuar?'
-      : '¿Guardar este cierre de caja en el historial?';
+    const msg = isShift
+      ? (CC.apply && hasDiff ? 'Se cerrará el turno actual y se ajustarán los saldos con diferencia. ¿Continuar?' : '¿Cerrar el turno de caja actual y guardarlo en el historial?')
+      : (CC.apply && hasDiff ? 'Se guardará el cuadre diario y se ajustarán los saldos de las cuentas con diferencia. ¿Continuar?' : '¿Guardar este cuadre diario en el historial?');
     if (!confirm(msg)) return;
     await q(db.rpc('registrar_cierre_caja', {
+      p_session_id: isShift ? openSession.id : null,
       p_date: day,
       p_rate: S.rate || 1,
       p_details: det,
       p_by_method: byMethodArr,
+      p_inflows_usd: inflowsUsd,
+      p_outflows_usd: outflowsUsd,
+      p_include_banks: !!CC.includeBanks,
       p_apply_adjustments: !!CC.apply,
       p_note: CC.note.trim() || null
     }));
-    CC.counts = {}; CC.note = ''; CC.apply = false;
-    toast('Cierre de caja guardado');
+    CC.counts = {}; CC.note = ''; CC.apply = false; CC._ctxKey = '';
+    toast(isShift ? 'Turno cerrado y guardado en el historial' : 'Cuadre diario guardado');
     render();
   });
 
   $('#ccHist').onclick = (e) => {
     const b = e.target.closest('[data-ci]'); if (!b) return;
-    const c = closings[+b.dataset.ci];
+    const c = histClosings[+b.dataset.ci];
+    if (!c) return;
     const det = Array.isArray(c.details) ? c.details : [];
     const met = Array.isArray(c.by_method) ? c.by_method : [];
-    openSheet(`Cierre del ${dmy(c.closing_date)}`, `
-      <p class="mut">Realizado por: <b>${esc(c.closed_by || 'Usuario')}</b> | ${fdate(c.created_at)}${c.note ? '<br>Nota: ' + esc(c.note) : ''}</p>
-      <div class="rl"><span>Sistema</span><b>${fmtCur(c.total_system_usd)}</b></div>
-      <div class="rl"><span>Contado</span><b>${fmtCur(c.total_counted_usd)}</b></div>
-      <div class="rl tot ${+c.diff_usd >= 0 ? 'pos' : 'neg'}"><span>Diferencia</span><b>${+c.diff_usd >= 0 ? '+' : ''}${fmtCur(c.diff_usd)}</b></div>
+    const isTurn = c.kind === 'turno' || !!c.opened_at;
+    const isVoid = c.status === 'anulada';
+    const hasInitCol = isTurn && det.some(d => d.opening_balance != null);
+    const titleStr = `${isTurn ? (c.label || 'Turno') : 'Cuadre diario'} · ${dmy(c.closing_date)}${isVoid ? ' (Anulado)' : ''}`;
+
+    openSheet(titleStr, `
+      <p class="mut" style="margin:0 0 .65rem">
+        ${isTurn && c.opened_at ? `Horario: <b>${esc(fmtTimeVE(c.opened_at))} – ${esc(fmtTimeVE(c.closed_at || c.created_at))}</b><br>` : ''}
+        Cerrado por: <b>${esc(c.closed_by || 'Usuario')}</b> · ${fdate(c.closed_at || c.created_at)}
+        ${c.adjustments_applied ? '<br>Con ajuste automático de arqueo' : ''}
+        ${c.opening_note ? '<br>Nota apertura: ' + esc(c.opening_note) : ''}
+        ${c.note ? '<br>Nota cierre: ' + esc(c.note) : ''}
+        ${isVoid && c.voided_at ? `<br><span class="bad"><b>Anulado el ${fdate(c.voided_at)}</b></span>` : ''}
+      </p>
+      ${isTurn ? `<div class="rl"><span>Fondo inicial (apertura)</span><b>${fmtCur(c.opening_total_usd || 0)}</b></div>` : ''}
+      ${(+c.inflows_usd > 0 || +c.outflows_usd > 0) ? `<div class="rl"><span>Entradas / Salidas</span><b><span class="pos">+${fmtCur(c.inflows_usd || 0)}</span> · <span class="neg">-${fmtCur(c.outflows_usd || 0)}</span></b></div>` : ''}
+      <div class="rl"><span>Total esperado (sistema)</span><b>${fmtCur(c.total_system_usd)}</b></div>
+      <div class="rl"><span>Total contado real</span><b>${fmtCur(c.total_counted_usd)}</b></div>
+      <div class="rl tot ${Math.abs(+c.diff_usd) < 0.01 || +c.diff_usd > 0 ? 'pos' : 'neg'}"><span>Diferencia</span><b>${Math.abs(+c.diff_usd) < 0.01 ? 'Cuadrado (' + fmtCur(0) + ')' : (+c.diff_usd > 0 ? '+' : '') + fmtCur(c.diff_usd)}</b></div>
       ${met.length ? `<h2 style="margin-top:1rem">Cobros por método</h2>${met.map(m => `<div class="rl"><span>${esc(m.name)} (${m.count})</span><b>${fmtCur(m.usd)}</b></div>`).join('')}` : ''}
-      ${det.length ? `<h2 style="margin-top:1rem">Detalle por cuenta</h2><div class="scroll"><table><thead><tr><th>Cuenta</th><th class="n">Sistema</th><th class="n">Real</th><th class="n">Dif.</th></tr></thead><tbody>
-        ${det.map(d => `<tr><td>${esc(d.name)}</td><td class="n">${money(d.system_balance, d.currency)}</td><td class="n">${money(d.counted_balance, d.currency)}</td><td class="n ${+d.diff < 0 ? 'outq' : 'in'}">${+d.diff > 0 ? '+' : ''}${fmt(d.diff)}</td></tr>`).join('')}
+      ${det.length ? `<h2 style="margin-top:1rem">Detalle por cuenta</h2><div class="scroll"><table><thead><tr><th>Cuenta</th>${hasInitCol ? '<th class="n">Inicial</th>' : ''}<th class="n">Esperado</th><th class="n">Real</th><th class="n">Dif.</th></tr></thead><tbody>
+        ${det.map(d => `<tr><td>${esc(d.name)}</td>${hasInitCol ? `<td class="n">${d.opening_balance != null ? money(d.opening_balance, d.currency) : '—'}</td>` : ''}<td class="n">${money(d.system_balance, d.currency)}</td><td class="n">${money(d.counted_balance, d.currency)}</td><td class="n ${+d.diff < -0.005 ? 'outq' : 'in'}">${Math.abs(+d.diff) < 0.01 ? '0,00' : (+d.diff > 0 ? '+' : '') + fmt(d.diff)}</td></tr>`).join('')}
       </tbody></table></div>` : ''}
+      <div class="row" style="margin-top:.9rem">
+        <button type="button" class="btn ghost" id="ccHistWa" data-nodelay="1">Compartir WhatsApp</button>
+        ${!isVoid ? '<button type="button" class="btn ghost" id="ccHistVoid" data-nodelay="1" style="color:var(--bad)">Anular cierre</button>' : ''}
+      </div>
     `);
+
+    $('#ccHistWa').onclick = () => {
+      const txt = buildShareText({
+        dateStr: c.closing_date,
+        title: isTurn ? 'CIERRE DE TURNO' : 'CUADRE DE CAJA',
+        label: c.label || '',
+        openedAt: c.opened_at || null,
+        closedAt: c.closed_at || c.created_at,
+        openingTot: c.opening_total_usd || 0,
+        inUsd: Number(c.inflows_usd || 0),
+        outUsd: Number(c.outflows_usd || 0),
+        det, met, note: c.note || '', rateVal: c.exchange_rate || S.rate
+      });
+      window.open(`https://wa.me/?text=${encodeURIComponent(txt)}`, '_blank');
+    };
+    if ($('#ccHistVoid')) {
+      $('#ccHistVoid').onclick = () => run(async () => {
+        const adjWarn = (c.adjustments_applied || c.opening_adjustments_applied)
+          ? '\nTambién se revertirán los ajustes automáticos de arqueo en las cuentas.'
+          : '';
+        if (!confirm(`¿Anular este registro de cierre del ${dmy(c.closing_date)}?${adjWarn}`)) return;
+        await q(db.rpc('anular_cierre_caja', {p_id: c.id}));
+        closeSheet();
+        toast('Cierre de caja anulado');
+        render();
+      });
+    }
   };
 }
 

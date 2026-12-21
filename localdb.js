@@ -55,6 +55,7 @@ const LDB_RPC_RESULT_TABLE = {
   registrar_compra: 'purchases',
   registrar_pago_compra: 'payments',
   registrar_gasto: 'expenses',
+  abrir_caja: 'cash_closings',
   registrar_cierre_caja: 'cash_closings',
   crear_metodo_pago: 'payment_methods',
   ajuste_masivo2: 'inventory_adjustments',
@@ -414,7 +415,14 @@ const LDB = {
     else if (fnName === 'registrar_gasto') { add('accounts', p.p_account_id); add('expense_types', p.p_type_id); }
     else if (fnName === 'anular_gasto') { add('expenses', p.p_id); }
     else if (fnName === 'registrar_transferencia') { add('accounts', p.p_from_id); add('accounts', p.p_to_id); }
-    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital', 'registrar_cierre_caja'].includes(fnName)) { add('accounts', p.p_account_id); }
+    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital'].includes(fnName)) { add('accounts', p.p_account_id); }
+    else if (fnName === 'abrir_caja') { (p.p_opening_details || []).forEach(d => add('accounts', d.account_id)); }
+    else if (fnName === 'registrar_cierre_caja') {
+      add('cash_closings', p.p_session_id);
+      add('accounts', p.p_account_id);
+      (p.p_details || []).forEach(d => add('accounts', d.account_id));
+    }
+    else if (fnName === 'anular_cierre_caja') { add('cash_closings', p.p_id); }
     else if (fnName === 'marcar_cuenta_predeterminada') { add('accounts', p.p_id); }
     else if (fnName === 'ajuste_masivo2') { (p.p_items || []).forEach(i => add('products', i.product_id)); add('accounts', p.p_account_id); add('expense_types', p.p_expense_type_id); }
     else if (fnName === 'actualizar_ajuste_inventario') { add('inventory_adjustments', p.p_id); (p.p_items || []).forEach(i => add('products', i.product_id)); add('accounts', p.p_account_id); add('expense_types', p.p_expense_type_id); }
@@ -487,7 +495,16 @@ const LDB = {
     else if (fnName === 'registrar_gasto') { p.p_account_id = mapId('accounts', p.p_account_id); if (p.p_type_id != null) p.p_type_id = mapId('expense_types', p.p_type_id); }
     else if (fnName === 'anular_gasto') { p.p_id = mapId('expenses', p.p_id); }
     else if (fnName === 'registrar_transferencia') { p.p_from_id = mapId('accounts', p.p_from_id); p.p_to_id = mapId('accounts', p.p_to_id); }
-    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital', 'registrar_cierre_caja'].includes(fnName)) { p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital'].includes(fnName)) { p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'abrir_caja') {
+      (p.p_opening_details || []).forEach(d => { if (d.account_id != null) d.account_id = mapId('accounts', d.account_id); });
+    }
+    else if (fnName === 'registrar_cierre_caja') {
+      if (p.p_session_id != null) p.p_session_id = mapId('cash_closings', p.p_session_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      (p.p_details || []).forEach(d => { if (d.account_id != null) d.account_id = mapId('accounts', d.account_id); });
+    }
+    else if (fnName === 'anular_cierre_caja') { p.p_id = mapId('cash_closings', p.p_id); }
     else if (fnName === 'marcar_cuenta_predeterminada') { p.p_id = mapId('accounts', p.p_id); }
     else if (fnName === 'ajuste_masivo2') {
       (p.p_items || []).forEach(i => { if (i.product_id != null) i.product_id = mapId('products', i.product_id); });
@@ -2070,7 +2087,7 @@ const LDB = {
     const origDate = this.todayStr();
     const origRate = Number(P.p_rate || (typeof S !== 'undefined' ? S.rate : 1) || 1) || 1;
     const refs = this.collectRpcRefs(fnName, P);
-    const isEditRpc = ['registrar_venta', 'guardar_cotizacion', 'guardar_formula'].includes(fnName) && P.p_id != null;
+    const isEditRpc = (['registrar_venta', 'guardar_cotizacion', 'guardar_formula'].includes(fnName) && P.p_id != null) || (fnName === 'registrar_cierre_caja' && P.p_session_id != null);
     const res = await this._execRpcCore(fnName, P, {now: origNow, today: origDate, rate: origRate});
     if (res && !res.error) {
       const created = [];
@@ -2676,26 +2693,159 @@ const LDB = {
       return {data: {ok: true, kind: P.p_kind, amount: signed}, error: null};
     }
 
+    if (fnName === 'abrir_caja') {
+      const cls = this.mem.cash_closings || [];
+      const already = cls.find(x => x.status === 'abierta');
+      if (already) return {data: null, error: new Error('Ya hay una caja abierta. Ciérrala o cancélala antes de abrir otra.')};
+      const cid = this.nextId('cash_closings');
+      const openDet = (P.p_opening_details || []).map(d => {
+        const sys = this.r2(Number(d.system_balance || 0));
+        const opn = this.r2(Number(d.opening_balance ?? sys));
+        const diff = this.r2(opn - sys);
+        return {
+          account_id: Number(d.account_id),
+          name: d.name || 'Cuenta',
+          currency: d.currency || 'USD',
+          is_cash: d.is_cash !== false,
+          system_balance: sys,
+          opening_balance: opn,
+          diff
+        };
+      });
+      let openTotUsd = 0;
+      for (const d of openDet) {
+        openTotUsd += this.toUsdLocal(d.opening_balance, d.currency || 'USD', rate);
+        if (P.p_apply_opening_adjustments && Math.abs(d.diff) >= 0.01) {
+          await this.addAccMove(d.account_id, d.diff, 'ajuste', 'Ajuste apertura de caja (' + today + ')', {ref_type: 'cash_opening', ref_id: cid});
+        }
+      }
+      const actor = this.mem.settings?.[0]?.owner_name || 'Dueño';
+      cls.unshift({
+        id: cid,
+        kind: 'turno',
+        status: 'abierta',
+        label: P.p_label || null,
+        opening_date: today,
+        opened_at: now,
+        opened_by: actor,
+        opening_rate: rate,
+        opening_details: openDet,
+        opening_total_usd: this.r2(openTotUsd),
+        opening_adjustments_applied: !!P.p_apply_opening_adjustments,
+        opening_note: P.p_note || null,
+        include_banks: !!P.p_include_banks,
+        closing_date: today,
+        closed_at: null,
+        closed_by: null,
+        exchange_rate: rate,
+        total_system_usd: 0,
+        total_counted_usd: 0,
+        diff_usd: 0,
+        inflows_usd: 0,
+        outflows_usd: 0,
+        details: [],
+        by_method: [],
+        adjustments_applied: false,
+        note: null,
+        created_at: now
+      });
+      await this.saveTable('cash_closings', cls);
+      return {data: cid, error: null};
+    }
+
     if (fnName === 'registrar_cierre_caja') {
-      const cid = this.nextId('cash_closings'), det = P.p_details || [];
+      const cls = this.mem.cash_closings || [];
+      const sess = P.p_session_id != null ? cls.find(x => Number(x.id) === Number(P.p_session_id)) : null;
+      if (P.p_session_id != null && (!sess || sess.status !== 'abierta')) {
+        return {data: null, error: new Error('La caja abierta no fue encontrada o ya fue cerrada.')};
+      }
+      const cid = sess ? Number(sess.id) : this.nextId('cash_closings');
+      const det = P.p_details || [];
       let tSys = 0, tCnt = 0;
       for (const d of det) {
         tSys += this.toUsdLocal(d.system_balance, d.currency || 'USD', rate);
         tCnt += this.toUsdLocal(d.counted_balance, d.currency || 'USD', rate);
         const diff = this.r2(Number(d.counted_balance) - Number(d.system_balance));
         if (P.p_apply_adjustments && Math.abs(diff) >= 0.01) {
-          await this.addAccMove(d.account_id, diff, 'ajuste', 'Arqueo cierre de caja (' + (P.p_date || today) + ')');
+          await this.addAccMove(d.account_id, diff, 'ajuste', 'Arqueo cierre de caja (' + (P.p_date || today) + ')', {ref_type: 'cash_closing', ref_id: cid});
         }
       }
-      const cls = this.mem.cash_closings || [];
-      cls.unshift({
-        id: cid, closing_date: P.p_date || today, exchange_rate: rate,
-        total_system_usd: this.r2(tSys), total_counted_usd: this.r2(tCnt), diff_usd: this.r2(tCnt - tSys),
-        details: det, by_method: P.p_by_method || [], adjustments_applied: !!P.p_apply_adjustments,
-        note: P.p_note || null, closed_by: this.mem.settings?.[0]?.owner_name || 'Dueño', created_at: now
-      });
+      const actor = this.mem.settings?.[0]?.owner_name || 'Dueño';
+      if (sess) {
+        sess.kind = 'turno';
+        sess.status = 'cerrada';
+        sess.closing_date = P.p_date || today;
+        sess.closed_at = now;
+        sess.closed_by = actor;
+        sess.exchange_rate = rate;
+        sess.total_system_usd = this.r2(tSys);
+        sess.total_counted_usd = this.r2(tCnt);
+        sess.diff_usd = this.r2(tCnt - tSys);
+        sess.inflows_usd = this.r2(Number(P.p_inflows_usd || 0));
+        sess.outflows_usd = this.r2(Number(P.p_outflows_usd || 0));
+        sess.include_banks = !!P.p_include_banks;
+        sess.details = det;
+        sess.by_method = P.p_by_method || [];
+        sess.adjustments_applied = !!P.p_apply_adjustments;
+        sess.note = P.p_note || null;
+      } else {
+        cls.unshift({
+          id: cid,
+          kind: 'diario',
+          status: 'cerrada',
+          label: null,
+          opening_date: null,
+          opened_at: null,
+          opened_by: null,
+          opening_details: [],
+          opening_total_usd: 0,
+          closing_date: P.p_date || today,
+          closed_at: now,
+          closed_by: actor,
+          exchange_rate: rate,
+          total_system_usd: this.r2(tSys),
+          total_counted_usd: this.r2(tCnt),
+          diff_usd: this.r2(tCnt - tSys),
+          inflows_usd: this.r2(Number(P.p_inflows_usd || 0)),
+          outflows_usd: this.r2(Number(P.p_outflows_usd || 0)),
+          include_banks: !!P.p_include_banks,
+          details: det,
+          by_method: P.p_by_method || [],
+          adjustments_applied: !!P.p_apply_adjustments,
+          note: P.p_note || null,
+          created_at: now
+        });
+      }
       await this.saveTable('cash_closings', cls);
       return {data: {id: cid, total_system_usd: this.r2(tSys), total_counted_usd: this.r2(tCnt), diff_usd: this.r2(tCnt - tSys)}, error: null};
+    }
+
+    if (fnName === 'anular_cierre_caja') {
+      const cid = Number(P.p_id);
+      const cls = this.mem.cash_closings || [];
+      const c = cls.find(x => Number(x.id) === cid);
+      if (!c) return {data: null, error: new Error('Registro de caja no encontrado')};
+      if (c.status === 'anulada') return {data: {ok: true, id: cid}, error: null};
+      const wasOpen = c.status === 'abierta';
+      const ams = this.mem.account_movements || [];
+      const closeTs = (c.closed_at || c.created_at) ? new Date(c.closed_at || c.created_at).getTime() : 0;
+      const keepAms = ams.filter(m => {
+        if ((m.ref_type === 'cash_closing' || m.ref_type === 'cash_opening') && Number(m.ref_id) === cid) return false;
+        // Respaldo para cierres antiguos anteriores a v4.36 con ajuste de arqueo
+        if (!wasOpen && c.adjustments_applied && !m.ref_type && m.kind === 'ajuste' && String(m.note || '').startsWith('Arqueo cierre de caja') && closeTs && m.created_at) {
+          const mt = new Date(m.created_at).getTime();
+          if (Number.isFinite(mt) && Math.abs(mt - closeTs) <= 6000) return false;
+        }
+        return true;
+      });
+      if (keepAms.length !== ams.length) {
+        await this.saveTable('account_movements', keepAms, false);
+      }
+      c.status = 'anulada';
+      c.voided_at = now;
+      await this.saveTable('cash_closings', cls);
+      await this.addAudit('UPDATE', 'cash_closings', cid, {status: wasOpen ? 'abierta' : 'cerrada'}, {status: 'anulada'});
+      return {data: {ok: true, id: cid, wasOpen}, error: null};
     }
 
     if (fnName === 'crear_metodo_pago') {

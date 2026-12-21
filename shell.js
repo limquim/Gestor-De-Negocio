@@ -284,7 +284,7 @@ views.finanzas = page('Finanzas', async () => {
   const fns = {};
   if (staffCan('finanzas_cuentas')) { subs.cuentas = 'Cuentas'; fns.cuentas = viewCuentas; }
   if (staffCan('finanzas_gastos') || staffCan('finanzas_cuentas')) {
-    subs.cierre = 'Cierre de caja'; fns.cierre = viewCierreCaja;
+    subs.cierre = 'Caja y cierre'; fns.cierre = viewCierreCaja;
     subs.gastos = 'Gastos'; fns.gastos = viewGastos;
   }
   if (staffCan('finanzas_cuentas') && hasMod('loans')) {

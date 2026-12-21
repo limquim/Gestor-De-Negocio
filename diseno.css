@@ -416,3 +416,10 @@ button.rate-chip-btn:active{transform:scale(.985)}
 .eq-bar>i.ok{background:var(--ok)}
 .eq-bar>i.warn{background:var(--tag)}
 .eq-sim-out{padding:.7rem .85rem;border-radius:12px;background:var(--bg);border:1px solid var(--line);gap:.15rem}
+
+/* Caja y cierre: tarjeta de turno abierto (v4.36) */
+.cc-open-card{border-left:5px solid var(--ok);gap:.6rem}
+.cc-eq-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.45rem;padding:.55rem .7rem;border-radius:12px;background:var(--bg);border:1px solid var(--line)}
+.cc-eq-grid>div{min-width:0}
+.cc-eq-grid small{display:block;font-size:.73rem}
+.cc-eq-grid b{display:block;font-size:.96rem;margin-top:.08rem;font-variant-numeric:tabular-nums}
