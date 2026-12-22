@@ -320,6 +320,11 @@ const LDB = {
         });
         if (touched) await this.idbPut('tables', this.mem[t], t);
       }
+      // Migración única y no destructiva: recalcular costos con promedio móvil real (sin mezclar stock agotado) / FIFO
+      if ((this.mem.settings || []).length > 0 && !this.meta.costAvgFifoV437) {
+        await this.recalcularCostos();
+        this.meta.costAvgFifoV437 = true;
+      }
       await this.idbPut('kv', this.sync, 'sync_state');
       await this.idbPut('kv', this.meta, 'meta');
     })();
@@ -1307,6 +1312,10 @@ const LDB = {
           const st = this.r3(stockMap[Number(p.id)] || 0);
           const minSt = Number(p.min_stock || 0);
           const cost = Number(p.auto_cost_usd ?? p.avg_cost_usd ?? p.manual_cost_usd ?? 0);
+          const isFifo = (this.mem.settings?.[0]?.cost_method || 'avg') === 'fifo';
+          const valUsd = (isFifo && p.fifo_value_usd != null && st > 0)
+            ? this.r2(p.fifo_value_usd)
+            : this.r2(Math.max(st, 0) * cost);
           return {
             product_id: p.id,
             sku: p.sku || null,
@@ -1319,7 +1328,7 @@ const LDB = {
             min_stock: minSt,
             avg_cost_usd: cost,
             sale_price_usd: Number(p.sale_price_usd || 0),
-            valor_usd: this.r2(Math.max(st, 0) * cost),
+            valor_usd: valUsd,
             bajo_minimo: minSt > 0 && st <= minSt,
             expiry_date: p.expiry_date || null,
             units_per_pack: Number(p.units_per_pack || 0),
@@ -1649,33 +1658,167 @@ const LDB = {
     return this.r4(total);
   },
 
-  async recalcularCostos(onlyPid = null) {
+  _buildCostReplayContext() {
     const method = (this.mem.settings?.[0]?.cost_method) || 'avg';
+    const voidedPurs = new Set((this.mem.purchases || []).filter(x => x.status === 'anulada').map(x => Number(x.id)));
+    const voidedProds = new Set((this.mem.production_orders || []).filter(x => x.status === 'anulada').map(x => Number(x.id)));
+    const sortedMoves = [...(this.mem.inventory_movements || [])].sort(
+      (a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || Number(a.id) - Number(b.id)
+    );
+    return {method, voidedPurs, voidedProds, sortedMoves};
+  },
+
+  computeProductCostState(productId, ctx = null) {
+    const c = ctx || this._buildCostReplayContext();
+    const pid = Number(productId);
+    const pr = (this.mem.products || []).find(x => Number(x.id) === pid);
+    const manualC = Number(pr?.manual_cost_usd || 0);
+    const pMoves = c.sortedMoves.filter(m => {
+      if (Number(m.product_id) !== pid) return false;
+      if (m.ref_type === 'purchase' && m.ref_id != null && c.voidedPurs.has(Number(m.ref_id))) return false;
+      if (m.ref_type === 'production' && m.ref_id != null && c.voidedProds.has(Number(m.ref_id))) return false;
+      return true;
+    });
+
+    let runStock = 0;
+    let runAvg = null;
+    let lastC = null;
+    let maxC = null;
+    let hasCostedIn = false;
+
+    // Cola FIFO (PEPS): capas más antiguas primero [{qty, cost}]
+    const layers = [];
+    let debtQty = 0;
+
+    for (const m of pMoves) {
+      const qv = Number(m.quantity || 0);
+      if (Math.abs(qv) < 0.000001) continue;
+      const hasValidCost = m.unit_cost_usd != null && m.unit_cost_usd !== '' && Number(m.unit_cost_usd) >= 0;
+      const mc = hasValidCost ? Number(m.unit_cost_usd) : null;
+
+      if (qv > 0) {
+        const isPrimaryIn = ['compra', 'produccion_entrada', 'ajuste'].includes(m.movement_type) && hasValidCost;
+        if (isPrimaryIn) {
+          hasCostedIn = true;
+          lastC = mc;
+          maxC = maxC == null ? mc : Math.max(maxC, mc);
+          // Promedio ponderado móvil real: si el stock estaba en 0 (o negativo), NO promedia con el inventario agotado anterior
+          if (runStock <= 0.0004) {
+            runAvg = mc;
+          } else {
+            const prevC = runAvg != null ? runAvg : mc;
+            runAvg = (runStock * prevC + qv * mc) / (runStock + qv);
+          }
+        } else if (m.movement_type === 'devolucion' && hasValidCost) {
+          if (runStock <= 0.0004) {
+            if (runAvg == null || mc > 0) runAvg = mc;
+          } else if (runAvg != null) {
+            runAvg = (runStock * runAvg + qv * mc) / (runStock + qv);
+          } else {
+            runAvg = mc;
+          }
+        }
+        runStock = this.r3(runStock + qv);
+
+        // Actualizar capas FIFO
+        const layerCost = hasValidCost ? mc : (lastC != null ? lastC : manualC);
+        let rem = qv;
+        if (debtQty > 0.0004) {
+          const cover = Math.min(debtQty, rem);
+          debtQty = this.r3(debtQty - cover);
+          rem = this.r3(rem - cover);
+        }
+        if (rem > 0.0004) {
+          if (m.movement_type === 'devolucion') layers.unshift({qty: rem, cost: layerCost});
+          else layers.push({qty: rem, cost: layerCost});
+        }
+      } else {
+        // Salida (venta, consumo de producción, merma, ajuste de salida)
+        runStock = this.r3(runStock + qv);
+
+        let need = Math.abs(qv);
+        while (need > 0.0004 && layers.length) {
+          const take = Math.min(layers[0].qty, need);
+          layers[0].qty = this.r3(layers[0].qty - take);
+          need = this.r3(need - take);
+          if (layers[0].qty <= 0.0004) layers.shift();
+        }
+        if (need > 0.0004) debtQty = this.r3(debtQty + need);
+      }
+    }
+
+    const fifoVal = this.r2(layers.reduce((s, l) => s + l.qty * l.cost, 0));
+    const fifoNextCost = layers.length ? layers[0].cost : (lastC != null ? lastC : manualC);
+    let autoC = manualC;
+    if (hasCostedIn) {
+      if (c.method === 'last') autoC = lastC;
+      else if (c.method === 'max') autoC = maxC;
+      else if (c.method === 'fifo') autoC = fifoNextCost;
+      else autoC = runAvg != null ? runAvg : lastC;
+    }
+    return {
+      method: c.method,
+      hasCostedIn,
+      autoC: hasCostedIn ? this.r4(autoC) : null,
+      lastC: lastC != null ? this.r4(lastC) : null,
+      fifoNextCost: this.r4(fifoNextCost),
+      fifoVal,
+      layers,
+      runStock
+    };
+  },
+
+  getOutgoingUnitCost(productId, qtyOut = 1, ctx = null) {
+    const pid = Number(productId);
+    const pr = (this.mem.products || []).find(x => Number(x.id) === pid);
+    if (!pr) return 0;
+    const method = (this.mem.settings?.[0]?.cost_method) || 'avg';
+    const fallback = Number(pr.auto_cost_usd ?? pr.avg_cost_usd ?? pr.manual_cost_usd ?? 0);
+    if (method !== 'fifo' || pr.is_service || pr.track_inventory === false) return fallback;
+
+    const qNeed = Math.abs(Number(qtyOut || 0));
+    if (!(qNeed > 0.000001)) return fallback;
+    const st = this.computeProductCostState(pid, ctx);
+    if (!st.layers.length) return st.lastC != null ? st.lastC : fallback;
+
+    let rem = qNeed, totCost = 0;
+    for (const lay of st.layers) {
+      if (rem <= 0.000001) break;
+      const take = Math.min(lay.qty, rem);
+      totCost += take * lay.cost;
+      rem -= take;
+    }
+    if (rem > 0.000001) {
+      const remCost = st.lastC != null ? st.lastC : fallback;
+      totCost += rem * remCost;
+    }
+    return this.r4(totCost / qNeed);
+  },
+
+  async recalcularCostos(onlyPids = null) {
+    const ctx = this._buildCostReplayContext();
     const prods = this.mem.products || [];
-    const moves = [...(this.mem.inventory_movements || [])].sort((a, b) => Number(a.id) - Number(b.id));
+    let filterSet = null;
+    if (onlyPids != null) {
+      if (onlyPids instanceof Set) filterSet = new Set([...onlyPids].map(Number).filter(Boolean));
+      else if (Array.isArray(onlyPids)) filterSet = new Set(onlyPids.map(Number).filter(Boolean));
+      else filterSet = new Set([Number(onlyPids)]);
+      if (!filterSet.size) return;
+    }
     for (const p of prods) {
       if (p.is_combo) continue;
-      if (onlyPid != null && Number(p.id) !== Number(onlyPid)) continue;
-      const inMoves = moves.filter(m => Number(m.product_id) === Number(p.id) && Number(m.quantity) > 0 && m.unit_cost_usd != null && Number(m.unit_cost_usd) >= 0 && ['compra', 'produccion_entrada', 'ajuste'].includes(m.movement_type));
-      if (!inMoves.length) {
+      if (filterSet && !filterSet.has(Number(p.id))) continue;
+      const st = this.computeProductCostState(p.id, ctx);
+      if (!st.hasCostedIn) {
         p.auto_cost_usd = null;
         p.avg_cost_usd = Number(p.manual_cost_usd || 0);
+        p.fifo_value_usd = null;
         continue;
       }
-      let autoC = Number(p.manual_cost_usd || 0);
-      const lastC = Number(inMoves[inMoves.length - 1].unit_cost_usd || 0);
-      if (method === 'last') {
-        autoC = lastC;
-      } else if (method === 'max') {
-        autoC = Math.max(...inMoves.map(m => Number(m.unit_cost_usd || 0)));
-      } else {
-        let sumQ = 0, sumV = 0;
-        inMoves.forEach(m => { sumQ += Number(m.quantity); sumV += Number(m.quantity) * Number(m.unit_cost_usd || 0); });
-        autoC = sumQ > 0 ? sumV / sumQ : lastC;
-      }
-      p.auto_cost_usd = this.r4(autoC);
-      p.avg_cost_usd = this.r4(autoC);
-      p.last_cost_usd = this.r4(lastC);
+      p.auto_cost_usd = st.autoC;
+      p.avg_cost_usd = st.autoC;
+      p.last_cost_usd = st.lastC;
+      p.fifo_value_usd = ctx.method === 'fifo' ? st.fifoVal : null;
     }
     for (const p of prods) {
       if (!p.is_combo) continue;
@@ -1683,6 +1826,7 @@ const LDB = {
       p.manual_cost_usd = cc;
       p.avg_cost_usd = cc;
       p.auto_cost_usd = null;
+      p.fifo_value_usd = null;
     }
     await this.saveTable('products', prods, false);
   },
@@ -2172,8 +2316,13 @@ const LDB = {
       const saleId = isEdit ? Number(P.p_id) : this.nextId('sales');
       const items = P.p_items || [], pays = P.p_payments || [], docType = P.p_doc_type || 'nota_entrega';
 
+      const touchedSalePids = new Set();
       if (isEdit) {
+        (this.mem.inventory_movements || [])
+          .filter(m => m.ref_type === 'sale' && Number(m.ref_id) === saleId)
+          .forEach(m => touchedSalePids.add(Number(m.product_id)));
         await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'sale' && Number(m.ref_id) === saleId)), false);
+        if (touchedSalePids.size) await this.recalcularCostos(touchedSalePids);
         const oldPays = (this.mem.payments || []).filter(p => Number(p.sale_id) === saleId);
         for (const op of oldPays) await this.addAccMove(op.account_id, -Number(op.amount), 'anulacion', 'Corrección venta #' + saleId);
         await this.saveTable('sale_items', (this.mem.sale_items || []).filter(i => Number(i.sale_id) !== saleId), false);
@@ -2191,7 +2340,7 @@ const LDB = {
         const ls = Number(it.quantity) * Number(it.unit_price_usd);
         sub += ls; rawTax += ls * pct / 100;
         const isCombo = !!(pr?.is_combo && Array.isArray(pr.combo_items) && pr.combo_items.length);
-        const ucost = hasPid ? (isCombo ? this.getComboCost(pr) : Number(pr?.auto_cost_usd ?? pr?.avg_cost_usd ?? pr?.manual_cost_usd ?? 0)) : 0;
+        let ucost = 0;
         const itemRow = {
           id: this.nextId('sale_items'),
           sale_id: saleId,
@@ -2199,22 +2348,29 @@ const LDB = {
           custom_name: it.custom_name ? String(it.custom_name) : null,
           quantity: Number(it.quantity),
           unit_price_usd: Number(it.unit_price_usd),
-          unit_cost_usd: ucost,
+          unit_cost_usd: 0,
           tax_percent: pct
         };
         if (isCombo) {
           itemRow.combo_snapshot = pr.combo_items.map(ci => ({product_id: Number(ci.product_id), quantity: Number(ci.quantity)}));
+          let comboUnitCost = 0;
           for (const ci of itemRow.combo_snapshot) {
-            const cp = prodById(ci.product_id);
-            const cCost = Number(cp?.auto_cost_usd ?? cp?.avg_cost_usd ?? cp?.manual_cost_usd ?? 0);
             const cQty = this.r3(Number(it.quantity) * Number(ci.quantity));
+            const cCost = this.getOutgoingUnitCost(ci.product_id, cQty);
+            comboUnitCost += Number(ci.quantity) * cCost;
+            touchedSalePids.add(Number(ci.product_id));
             await this.addInvMove(ci.product_id, -cQty, cCost, 'venta', 'sale', saleId, 'Combo: ' + (pr?.name || ('#' + it.product_id)));
           }
+          ucost = this.r4(comboUnitCost);
         } else if (hasPid) {
+          ucost = this.getOutgoingUnitCost(it.product_id, Number(it.quantity));
+          touchedSalePids.add(Number(it.product_id));
           await this.addInvMove(it.product_id, -Number(it.quantity), ucost, 'venta', 'sale', saleId, null);
         }
+        itemRow.unit_cost_usd = ucost;
         newItems.push(itemRow);
       }
+      if (touchedSalePids.size) await this.recalcularCostos(touchedSalePids);
       const disc = Math.min(Number(P.p_discount_usd || 0), sub);
       const tax = sub > 0 ? this.r2(rawTax * (sub - disc) / sub) : 0;
       const total = this.r2(sub - disc + tax);
@@ -2271,6 +2427,8 @@ const LDB = {
         for (const py of (this.mem.payments || []).filter(x => Number(x.sale_id) === id)) {
           await this.addAccMove(py.account_id, -Number(py.amount), 'anulacion', 'Anulación venta #' + id);
         }
+        const avPids = (this.mem.inventory_movements || []).filter(m => m.ref_type === 'sale' && Number(m.ref_id) === id).map(m => Number(m.product_id));
+        if (avPids.length) await this.recalcularCostos(avPids);
         await this.addAudit('UPDATE', 'sales', id, {status: 'activa'}, {status: 'anulada'});
       }
       return {data: true, error: null};
@@ -2460,6 +2618,8 @@ const LDB = {
       rets.unshift({id: retId, sale_id: sid, return_date: today, reason: P.p_reason || null, notes: P.p_notes || null, total_usd: this.r2(totalUsd), refund_usd: this.r2(refundUsd), refunds: savedRefunds, status: 'activa', created_at: now});
       await this.saveTable('sale_returns', rets);
       await this.saveTable('sale_return_items', [...(this.mem.sale_return_items || []), ...rItems], false);
+      const rdPids = rItems.filter(x => x.restock).flatMap(x => x.combo_snapshot ? x.combo_snapshot.map(c => Number(c.product_id)) : [Number(x.product_id)]);
+      if (rdPids.length) await this.recalcularCostos(rdPids);
       const vr = this.computeView('ventas_resumen').find(x => Number(x.id) === sid);
       if (s && vr && vr.paid_usd >= vr.total_usd - 0.01) { s.status = 'pagada'; await this.saveTable('sales', this.mem.sales, false); }
       return {data: retId, error: null};
@@ -2489,6 +2649,9 @@ const LDB = {
         for (const rf of (r.refunds || [])) {
           await this.addAccMove(rf.account_id, Math.abs(Number(rf.amount)), 'anulacion', 'Anulación devolución #' + id);
         }
+        const adPids = (this.mem.sale_return_items || []).filter(x => Number(x.return_id) === id && x.restock)
+          .flatMap(x => x.combo_snapshot ? x.combo_snapshot.map(c => Number(c.product_id)) : [Number(x.product_id)]);
+        if (adPids.length) await this.recalcularCostos(adPids);
         const s = (this.mem.sales || []).find(x => Number(x.id) === Number(r.sale_id));
         if (s && s.status !== 'anulada') {
           const vr = this.computeView('ventas_resumen').find(x => Number(x.id) === Number(r.sale_id));
@@ -2953,18 +3116,21 @@ const LDB = {
       const stList = this.computeView('stock_actual');
       let n = 0, inUsd = 0, outUsd = 0;
       const logItems = [];
+      const touchedAdjPids = new Set();
       for (const it of (P.p_items || [])) {
         const st = stList.find(x => Number(x.product_id) === Number(it.product_id));
         const pr = prodById(it.product_id);
         const curSt = Number(st?.stock || 0), curCost = Number(st?.avg_cost_usd || pr?.avg_cost_usd || 0);
         const delta = mode === 'conteo' ? this.r3(Number(it.qty) - curSt) : mode === 'ingreso' ? this.r3(Math.abs(Number(it.qty))) : this.r3(-Math.abs(Number(it.qty)));
         if (Math.abs(delta) < 0.0004) continue;
-        const uc = delta > 0 ? Number(it.unit_cost_usd ?? curCost) : curCost;
-        await this.addInvMove(it.product_id, delta, uc, (delta < 0 && P.p_reason === 'merma') ? 'merma' : 'ajuste', 'ajuste_masivo', adjId, P.p_note || null, delta > 0 && it.unit_cost_usd != null);
+        const uc = delta > 0 ? Number(it.unit_cost_usd ?? curCost) : this.getOutgoingUnitCost(it.product_id, Math.abs(delta));
+        await this.addInvMove(it.product_id, delta, uc, (delta < 0 && P.p_reason === 'merma') ? 'merma' : 'ajuste', 'ajuste_masivo', adjId, P.p_note || null, false);
+        touchedAdjPids.add(Number(it.product_id));
         if (delta > 0) inUsd += delta * uc; else outUsd += Math.abs(delta) * uc;
         logItems.push({product_id: Number(it.product_id), name: pr?.name || st?.name || ('Producto #' + it.product_id), sku: pr?.sku || null, unit: pr?.unit || 'und', prev_stock: curSt, new_stock: this.r3(curSt + delta), delta, unit_cost_usd: this.r4(uc), total_usd: this.r2(Math.abs(delta) * uc)});
         n++;
       }
+      if (touchedAdjPids.size) await this.recalcularCostos(touchedAdjPids);
       const finLinks = n > 0
         ? await applyAdjFinance(adjId, P.p_fin || 'none', outUsd, inUsd, P.p_expense_type_id, P.p_account_id, P.p_note, today)
         : {expense_id: null, acc_move_id: null};
@@ -3010,7 +3176,7 @@ const LDB = {
         const curSt = Number(st?.stock || 0), curCost = Number(st?.avg_cost_usd || pr?.avg_cost_usd || 0);
         const delta = mode === 'conteo' ? this.r3(Number(it.qty) - curSt) : mode === 'ingreso' ? this.r3(Math.abs(Number(it.qty))) : this.r3(-Math.abs(Number(it.qty)));
         if (Math.abs(delta) < 0.0004) continue;
-        const uc = delta > 0 ? Number(it.unit_cost_usd ?? curCost) : curCost;
+        const uc = delta > 0 ? Number(it.unit_cost_usd ?? curCost) : this.getOutgoingUnitCost(it.product_id, Math.abs(delta));
         await this.addInvMove(it.product_id, delta, uc, (delta < 0 && reason === 'merma') ? 'merma' : 'ajuste', 'ajuste_masivo', adjId, noteTxt, false);
         if (delta > 0) inUsd += delta * uc; else outUsd += Math.abs(delta) * uc;
         logItems.push({product_id: Number(it.product_id), name: pr?.name || st?.name || ('Producto #' + it.product_id), sku: pr?.sku || null, unit: pr?.unit || 'und', prev_stock: curSt, new_stock: this.r3(curSt + delta), delta, unit_cost_usd: this.r4(uc), total_usd: this.r2(Math.abs(delta) * uc)});
@@ -3132,19 +3298,26 @@ const LDB = {
       const prodId = Number(rec?.product_id || P.p_product_id || 0), qtyP = Number(P.p_qty || 1);
       let totCost = 0;
       const pItems = (P.p_items || []).map(i => {
-        const pr = prodById(i.product_id), uc = Number(pr?.avg_cost_usd ?? pr?.manual_cost_usd ?? 0);
-        totCost += Number(i.actual || 0) * uc;
-        return {id: this.nextId('production_items'), production_id: oid, product_id: Number(i.product_id), planned_qty: Number(i.planned || 0), actual_qty: Number(i.actual || 0)};
+        const aq = Number(i.actual || 0);
+        const uc = this.getOutgoingUnitCost(i.product_id, aq > 0 ? aq : 1);
+        totCost += aq * uc;
+        return {id: this.nextId('production_items'), production_id: oid, product_id: Number(i.product_id), planned_qty: Number(i.planned || 0), actual_qty: aq, _uc: uc};
       });
       const finish = !!P.p_finish;
       if (finish) {
+        const prTouched = new Set();
         for (const it of pItems) {
           if (!(Number(it.actual_qty) > 0.000001)) continue;
-          const pr = prodById(it.product_id);
-          await this.addInvMove(it.product_id, -it.actual_qty, Number(pr?.avg_cost_usd || 0), 'produccion_consumo', 'production', oid, P.p_notes || null);
+          await this.addInvMove(it.product_id, -it.actual_qty, it._uc, 'produccion_consumo', 'production', oid, P.p_notes || null);
+          prTouched.add(Number(it.product_id));
         }
-        if (prodId) await this.addInvMove(prodId, qtyP, qtyP > 0 ? totCost / qtyP : 0, 'produccion_entrada', 'production', oid, P.p_notes || null, true);
+        if (prodId) {
+          await this.addInvMove(prodId, qtyP, qtyP > 0 ? totCost / qtyP : 0, 'produccion_entrada', 'production', oid, P.p_notes || null, false);
+          prTouched.add(Number(prodId));
+        }
+        if (prTouched.size) await this.recalcularCostos(prTouched);
       }
+      pItems.forEach(it => { delete it._uc; });
       const orders = this.mem.production_orders || [];
       const bSize = Number(P.p_batch_size) > 0 ? Number(P.p_batch_size) : null;
       const bUnit = bSize ? (String(P.p_batch_unit || rec?.batch_unit || 'g').trim() || null) : null;
@@ -3171,12 +3344,21 @@ const LDB = {
           if (P.p_batch_label !== undefined) o.batch_label = o.batch_size ? (String(P.p_batch_label || '').trim() || null) : null;
         }
         if (o.status === 'completada') {
+          const prTouched = new Set((this.mem.inventory_movements || []).filter(m => m.ref_type === 'production' && Number(m.ref_id) === oid).map(m => Number(m.product_id)));
           await this.saveTable('inventory_movements', (this.mem.inventory_movements || []).filter(m => !(m.ref_type === 'production' && Number(m.ref_id) === oid)), false);
+          if (prTouched.size) await this.recalcularCostos(prTouched);
+          tot = 0;
           for (const it of pItems) {
             if (!(Number(it.actual_qty) > 0.000001)) continue;
-            await this.addInvMove(it.product_id, -it.actual_qty, Number(prodById(it.product_id)?.avg_cost_usd || 0), 'produccion_consumo', 'production', oid, o.notes);
+            const uc = this.getOutgoingUnitCost(it.product_id, it.actual_qty);
+            tot += Number(it.actual_qty) * uc;
+            await this.addInvMove(it.product_id, -it.actual_qty, uc, 'produccion_consumo', 'production', oid, o.notes);
+            prTouched.add(Number(it.product_id));
           }
-          await this.addInvMove(o.product_id, o.qty_produced, o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, true);
+          o.total_cost_usd = this.r2(tot);
+          await this.addInvMove(o.product_id, o.qty_produced, o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, false);
+          prTouched.add(Number(o.product_id));
+          if (prTouched.size) await this.recalcularCostos(prTouched);
         }
         await this.saveTable('production_orders', this.mem.production_orders);
       }
@@ -3189,13 +3371,19 @@ const LDB = {
       if (o && o.status === 'en_proceso') {
         const items = (this.mem.production_items || []).filter(x => Number(x.production_id) === oid);
         let tot = 0;
+        const prTouched = new Set();
         for (const it of items) {
           const aq = Number(it.actual_qty || 0);
-          const uc = Number(prodById(it.product_id)?.avg_cost_usd || 0);
+          const uc = this.getOutgoingUnitCost(it.product_id, aq > 0 ? aq : 1);
           tot += aq * uc;
-          if (aq > 0.000001) await this.addInvMove(it.product_id, -aq, uc, 'produccion_consumo', 'production', oid, o.notes);
+          if (aq > 0.000001) {
+            await this.addInvMove(it.product_id, -aq, uc, 'produccion_consumo', 'production', oid, o.notes);
+            prTouched.add(Number(it.product_id));
+          }
         }
-        await this.addInvMove(o.product_id, Number(o.qty_produced), o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, true);
+        await this.addInvMove(o.product_id, Number(o.qty_produced), o.qty_produced > 0 ? tot / o.qty_produced : 0, 'produccion_entrada', 'production', oid, o.notes, false);
+        prTouched.add(Number(o.product_id));
+        if (prTouched.size) await this.recalcularCostos(prTouched);
         o.status = 'completada'; o.total_cost_usd = this.r2(tot); o.produced_at = now;
         await this.saveTable('production_orders', this.mem.production_orders);
       }
@@ -3214,6 +3402,7 @@ const LDB = {
         }
         o.status = 'anulada';
         await this.saveTable('production_orders', this.mem.production_orders);
+        await this.recalcularCostos();
       }
       return {data: true, error: null};
     }

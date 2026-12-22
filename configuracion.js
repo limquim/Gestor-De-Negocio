@@ -108,14 +108,15 @@ async function viewReglasYMetas() {
 
       <div class="card stack">
         <h2>Inventario y cálculo de costos</h2>
-        <label>Método de costo automático de los productos
-          <select name="cost_method">
-            <option value="avg" ${curCostMethod === 'avg' ? 'selected' : ''}>Costo promedio ponderado (recomendado)</option>
+        <label>Método de valuación de costo de los productos
+          <select name="cost_method" id="rmCostMethod">
+            <option value="avg" ${curCostMethod === 'avg' ? 'selected' : ''}>Costo promedio ponderado móvil (recomendado)</option>
+            <option value="fifo" ${curCostMethod === 'fifo' ? 'selected' : ''}>FIFO / PEPS (primero en entrar, primero en salir)</option>
             <option value="last" ${curCostMethod === 'last' ? 'selected' : ''}>Costo de la última compra o fabricación</option>
             <option value="max" ${curCostMethod === 'max' ? 'selected' : ''}>Costo más alto registrado</option>
           </select>
         </label>
-        <p class="mut" style="margin:0">Define cómo se actualiza el costo de cada producto al registrar compras o producciones. Si lo cambias, el sistema recalcula los costos de todo tu inventario al guardar.</p>
+        <p class="mut" id="rmCostHelp" style="margin:0"></p>
         <label class="chk" style="margin-top:.15rem">
           <input type="checkbox" name="enable_product_photos" ${curPhotosOn ? 'checked' : ''}>
           <span><b>Permitir fotos en los productos</b><br><small class="mut">Activa la carga de imágenes al crear o editar productos para mostrarlas en inventario y catálogo.</small></span>
@@ -157,6 +158,20 @@ async function viewReglasYMetas() {
         <button class="btn" type="submit">Guardar reglas, costos y metas</button>
       </div>
     </form>`;
+
+  const COST_HELP = {
+    avg: 'Promedia el costo únicamente con las unidades que aún quedan en existencia. Si un producto se agota por completo (stock en 0), la nueva compra arranca limpia con su nuevo costo sin mezclarse con inventario anterior.',
+    fifo: 'PEPS (Primero en Entrar, Primero en Salir): cada venta o producción consume primero el costo del lote más antiguo en inventario; al agotarse ese lote, pasa automáticamente al costo del siguiente.',
+    last: 'Usa siempre el costo unitario de la compra o fabricación más reciente (útil si repones precios rápido según el último costo de reposición).',
+    max: 'Toma el costo más alto registrado entre las compras vigentes para proteger el margen ante alzas de proveedores.'
+  };
+  const syncCostHelp = () => {
+    const el = $('#rmCostHelp');
+    const v = $('#rmCostMethod')?.value || 'avg';
+    if (el) el.textContent = (COST_HELP[v] || COST_HELP.avg) + ' Si cambias de método, al guardar se recalcula todo tu inventario.';
+  };
+  syncCostHelp();
+  $('#rmCostMethod')?.addEventListener('change', syncCostHelp);
 
   $('#rmForm').onsubmit = (e) => {
     e.preventDefault();
@@ -311,8 +326,8 @@ async function viewConfiguracion() {
         },
         {
           k: 'reglas', name: 'Reglas de venta, costos y metas',
-          desc: 'Método de costo (promedio/último/máximo), fotos de productos, meta mensual, margen y control de stock',
-          pill: activeControls.length ? activeControls[0] : (set.cost_method === 'last' ? 'Último costo' : set.cost_method === 'max' ? 'Costo máx.' : 'Promedio'),
+          desc: 'Método de costo (promedio/FIFO/último/máximo), fotos de productos, meta mensual, margen y control de stock',
+          pill: activeControls.length ? activeControls[0] : (set.cost_method === 'fifo' ? 'FIFO (PEPS)' : set.cost_method === 'last' ? 'Último costo' : set.cost_method === 'max' ? 'Costo máx.' : 'Promedio'),
           pillCls: activeControls.length ? 'ok' : ''
         },
         {
