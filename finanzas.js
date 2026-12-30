@@ -976,6 +976,114 @@ async function viewCierreCaja() {
 }
 
 // ---------- Gastos (con gastos fijos recurrentes del mes, búsqueda y filtros) ----------
+// Formulario compartido para registrar o editar un gasto (usado en Finanzas > Gastos y Actividad)
+async function openExpenseEditorSheet(editExp = null, opts = {}) {
+  const hoy = caracasDate(), curYm = hoy.slice(0, 7);
+  const preRec = opts.preRec || null;
+  const isEdit = !!editExp;
+  const [types, accs] = await Promise.all([
+    opts.types ? Promise.resolve(opts.types) : q(db.from('expense_types').select('id,name,is_fixed').eq('active', true).order('name')),
+    opts.accs ? Promise.resolve(opts.accs) : loadAccountsRich().then(l => l.filter(a => a.active))
+  ]);
+  if (!accs.length) return toast('Primero crea una cuenta activa en Finanzas > Cuentas', true);
+
+  const defAcc = isEdit
+    ? (accs.find(a => String(a.id) === String(editExp.account_id)) || accs[0])
+    : (preRec?.account_id ? accs.find(a => String(a.id) === String(preRec.account_id)) : accs[0]);
+  const defCur = defAcc?.currency || 'USD';
+  let defAmt = '';
+  if (isEdit) {
+    defAmt = Number(editExp.amount || 0).toFixed(2);
+  } else if (preRec && Number(preRec.amount) > 0) {
+    if (preRec.currency === defCur) defAmt = Number(preRec.amount).toFixed(2);
+    else if (defCur === 'VES' && S.rate) defAmt = (Number(preRec.amount) * S.rate).toFixed(2);
+    else if (defCur === 'USD' && S.rate) defAmt = (Number(preRec.amount) / S.rate).toFixed(2);
+  }
+  const defDesc = isEdit ? (editExp.description || '') : (preRec ? `${preRec.name} (${curYm})` : '');
+  const defTypeId = isEdit ? editExp.expense_type_id : preRec?.expense_type_id;
+  const defDate = isEdit ? (editExp.expense_date || hoy) : hoy;
+  const defRate = isEdit ? (Number(editExp.exchange_rate || S.rate || 0) || '') : (S.rate || '');
+  const bi = S.bimoneda !== false;
+
+  const title = isEdit ? `Editar gasto #${editExp.id}` : (preRec ? 'Pagar gasto fijo: ' + esc(preRec.name) : 'Nuevo gasto');
+  openSheet(title, `<form id="gF" class="stack">
+    ${isEdit ? '<p class="mut" style="margin:0;font-size:.84rem">Al guardar se actualiza el gasto y se recalcula el saldo de la cuenta automáticamente.</p>' : ''}
+    <label>Tipo de gasto<select name="type">${types.map(t => `<option value="${t.id}" ${defTypeId != null && String(t.id) === String(defTypeId) ? 'selected' : ''}>${esc(t.name)}${t.is_fixed ? ' (fijo)' : ''}</option>`).join('')}</select></label>
+    <label>Descripción<input name="desc" value="${esc(defDesc)}" placeholder="Ej: pago de alquiler de octubre"></label>
+    <label>Pagado desde<select name="acc">${acctOpts(accs, defAcc?.id)}</select></label>
+    <small id="gAccBal" style="display:block;margin-top:-.45rem"></small>
+    <div id="gRateW" class="${bi && defCur === 'VES' ? '' : 'hidden'}">
+      <label>Tasa (${esc(secSym())} por ${esc(curLabel())})<input name="rate" type="number" step="0.0001" min="0.0001" value="${esc(defRate)}" ${bi && defCur === 'VES' ? '' : 'disabled'}></label>
+    </div>
+    <label id="gAmtLbl">Monto (${defCur === 'VES' ? esc(secSym()) : esc(curLabel())})<input name="amount" type="number" step="0.01" min="0.01" value="${esc(defAmt)}" required></label>
+    <label>Fecha<input name="date" type="date" value="${esc(defDate)}"></label>
+    <button class="btn" type="submit">${isEdit ? 'Guardar cambios' : (preRec ? 'Registrar pago del mes' : 'Registrar gasto')}</button></form>`);
+
+  const el = $('#gF').elements;
+  let pc = defCur;
+  const getUseRate = () => (el.rate && !el.rate.disabled && +el.rate.value > 0) ? +el.rate.value : (Number(S.rate || 0) || 1);
+  const paintGBal = () => {
+    const a = accs.find(x => String(x.id) === el.acc.value);
+    const cur = a?.currency || 'USD';
+    const needR = bi && cur === 'VES';
+    $('#gRateW')?.classList.toggle('hidden', !needR);
+    if (el.rate) el.rate.disabled = !needR;
+    if ($('#gAmtLbl')) $('#gAmtLbl').firstChild.textContent = `Monto (${cur === 'VES' ? secSym() : curLabel()})`;
+    const amt = num(el.amount.value) || 0;
+    const effAcc = (isEdit && a && String(a.id) === String(editExp.account_id))
+      ? {...a, balance: Number(a.balance || 0) + Number(editExp.amount || 0)}
+      : a;
+    $('#gAccBal').innerHTML = accBalanceLine(effAcc, amt, true);
+  };
+  paintGBal();
+  el.amount.oninput = paintGBal;
+  if (el.rate) el.rate.oninput = paintGBal;
+  el.acc.onchange = () => {
+    const nc = accs.find(a => String(a.id) === el.acc.value)?.currency || 'USD';
+    const v = num(el.amount.value);
+    const rt = Number(el.rate?.value || S.rate || 0);
+    if (v && nc !== pc && rt > 0) el.amount.value = (nc === 'VES' ? v * rt : v / rt).toFixed(2);
+    pc = nc;
+    paintGBal();
+  };
+  $('#gF').onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const payDate = el.date.value || hoy;
+      const curAcc = accs.find(a => String(a.id) === el.acc.value);
+      const useRate = curAcc?.currency === 'VES' ? getUseRate() : (isEdit ? (Number(editExp.exchange_rate || S.rate || 1)) : (S.rate || 1));
+      if (isEdit) {
+        await q(db.rpc('actualizar_gasto', {
+          p_id: editExp.id,
+          p_type_id: +el.type.value || null,
+          p_desc: el.desc.value.trim() || null,
+          p_account_id: +el.acc.value,
+          p_amount: num(el.amount.value),
+          p_date: payDate,
+          p_rate: useRate
+        }));
+        closeSheet();
+        toast(`Gasto #${editExp.id} actualizado`);
+      } else {
+        await q(db.rpc('registrar_gasto', {
+          p_type_id: +el.type.value || null,
+          p_desc: el.desc.value.trim() || null,
+          p_account_id: +el.acc.value,
+          p_amount: num(el.amount.value),
+          p_date: payDate,
+          p_rate: useRate
+        }));
+        if (preRec) {
+          try { await q(db.from('recurring_expenses').update({last_paid_ym: payDate.slice(0, 7), last_paid_at: payDate}).eq('id', preRec.id)); } catch (err) {}
+        }
+        closeSheet();
+        toast(preRec ? `Gasto fijo "${preRec.name}" pagado` : 'Gasto registrado');
+      }
+      render();
+    });
+  };
+}
+
 async function viewGastos() {
   const hoy = caracasDate(), curYm = hoy.slice(0, 7), curDay = parseInt(hoy.slice(8, 10), 10) || 1;
   const [rows, types, accs, recRes] = await Promise.all([
@@ -986,50 +1094,8 @@ async function viewGastos() {
   ]);
   const recs = recRes.rows;
 
-  // Abre el formulario de gasto (nuevo o precargado desde un gasto fijo recurrente)
-  const openExpenseSheet = (preRec = null) => {
-    const defAcc = preRec?.account_id ? accs.find(a => String(a.id) === String(preRec.account_id)) : accs[0];
-    const defCur = defAcc?.currency || 'USD';
-    let defAmt = '';
-    if (preRec && Number(preRec.amount) > 0) {
-      if (preRec.currency === defCur) defAmt = Number(preRec.amount).toFixed(2);
-      else if (defCur === 'VES' && S.rate) defAmt = (Number(preRec.amount) * S.rate).toFixed(2);
-      else if (defCur === 'USD' && S.rate) defAmt = (Number(preRec.amount) / S.rate).toFixed(2);
-    }
-    const defDesc = preRec ? `${preRec.name} (${curYm})` : '';
-    openSheet(preRec ? 'Pagar gasto fijo: ' + esc(preRec.name) : 'Nuevo gasto', `<form id="gF" class="stack">
-      <label>Tipo de gasto<select name="type">${types.map(t => `<option value="${t.id}" ${preRec && String(t.id) === String(preRec.expense_type_id) ? 'selected' : ''}>${esc(t.name)}${t.is_fixed ? ' (fijo)' : ''}</option>`).join('')}</select></label>
-      <label>Descripción<input name="desc" value="${esc(defDesc)}" placeholder="Ej: pago de alquiler de octubre"></label>
-      <label>Pagado desde<select name="acc">${acctOpts(accs, defAcc?.id)}</select></label>
-      <small id="gAccBal" style="display:block;margin-top:-.45rem"></small>
-      <label>Monto (en la moneda de la cuenta)<input name="amount" type="number" step="0.01" min="0.01" value="${esc(defAmt)}" required></label>
-      <label>Fecha<input name="date" type="date" value="${hoy}"></label>
-      <button class="btn" type="submit">${preRec ? 'Registrar pago del mes' : 'Registrar gasto'}</button></form>`);
-    const el = $('#gF').elements; let pc = defCur;
-    const paintGBal = () => {
-      const a = accs.find(x => String(x.id) === el.acc.value);
-      $('#gAccBal').innerHTML = accBalanceLine(a, num(el.amount.value) || 0, true);
-    };
-    paintGBal();
-    el.amount.oninput = paintGBal;
-    el.acc.onchange = () => {
-      const nc = accs.find(a => String(a.id) === el.acc.value)?.currency, v = num(el.amount.value);
-      if (v && nc !== pc) el.amount.value = (nc === 'VES' ? v * (S.rate || 0) : v / (S.rate || 1)).toFixed(2);
-      pc = nc;
-      paintGBal();
-    };
-    $('#gF').onsubmit = (e) => {
-      e.preventDefault();
-      run(async () => {
-        const payDate = el.date.value || hoy;
-        await q(db.rpc('registrar_gasto', {p_type_id: +el.type.value || null, p_desc: el.desc.value.trim() || null, p_account_id: +el.acc.value, p_amount: num(el.amount.value), p_date: payDate, p_rate: S.rate}));
-        if (preRec) {
-          try { await q(db.from('recurring_expenses').update({last_paid_ym: payDate.slice(0, 7), last_paid_at: payDate}).eq('id', preRec.id)); } catch (err) {}
-        }
-        closeSheet(); toast(preRec ? `Gasto fijo "${preRec.name}" pagado` : 'Gasto registrado'); render();
-      });
-    };
-  };
+  // Abre el formulario de gasto (nuevo, gasto fijo recurrente o edición)
+  const openExpenseSheet = (preRec = null, editExp = null) => openExpenseEditorSheet(editExp, {preRec, types, accs});
 
   // Formulario para crear o editar un gasto fijo recurrente
   const openRecForm = (rec = null) => {
@@ -1126,8 +1192,8 @@ async function viewGastos() {
     );
     const tot = list.filter(g => g.status !== 'anulado').reduce((s, g) => s + +g.amount_usd, 0);
     $('#gSum').innerHTML = `Mostrando <b>${list.length}</b> gastos | Total activo: <b>${fmtCur(tot)}</b>${S.rate ? ' (' + fmt(tot * S.rate) + ' Bs)' : ''}`;
-    $('#gL').innerHTML = list.map(g => `<button class="item" data-id="${g.id}"><span><b>${esc(g.description || g.expense_types?.name || 'Gasto')}</b>
-      <small>${g.expense_date} | ${esc(g.expense_types?.name || 'Sin tipo')} | ${g.expense_types?.is_fixed ? 'Fijo' : 'Variable'}</small><small>${esc(g.accounts?.name || 'Sin cuenta')}</small></span>
+    $('#gL').innerHTML = list.map(g => `<button class="item" data-id="${g.id}"><span><b>${esc(g.description || g.expense_types?.name || 'Gasto')}</b>${g.updated_at && g.status !== 'anulado' ? ' <span class="badge" style="font-size:.66rem;vertical-align:middle">Editado</span>' : ''}
+      <small>${dmy(g.expense_date)} | ${esc(g.expense_types?.name || 'Sin tipo')} | ${g.expense_types?.is_fixed ? 'Fijo' : 'Variable'}</small><small>${esc(g.accounts?.name || 'Sin cuenta')}</small></span>
       <span class="n ${g.status === 'anulado' ? 'mut' : ''}"><b>${fmtCur(g.amount_usd)}</b>${g.status === 'anulado' ? '<small>Anulado</small>' : ''}</span></button>`).join('') || '<p class="mut">No hay gastos con ese filtro.</p>';
   };
   drawG();
@@ -1149,13 +1215,24 @@ async function viewGastos() {
   $('#gL').onclick = (e) => {
     const b = e.target.closest('[data-id]'); if (!b) return;
     const g = rows.find(x => String(x.id) === b.dataset.id);
+    if (!g) return;
     const fromLoan = !!g.loan_payment_id;
-    openSheet('Gasto #' + g.id, `<p><b>${esc(g.description || g.expense_types?.name)}</b><br>${g.expense_date} | ${esc(g.accounts?.name || (fromLoan ? 'Registrado en Préstamos' : 'Sin cuenta'))}<br>${money(g.amount, g.currency)} (${fmtCur(g.amount_usd)})</p>
-      ${g.status === 'anulado' ? '<p class="warn">Gasto anulado</p>' : fromLoan ? '<p class="mut">Este gasto corresponde a intereses de una cuota de préstamo. Para revertirlo, anula la cuota en <b>Finanzas &gt; Préstamos</b>.</p>' : '<div class="row"><button class="btn ghost" id="gAnu">Anular gasto</button></div>'}`);
-    if (g.status !== 'anulado' && !fromLoan && $('#gAnu')) $('#gAnu').onclick = () => run(async () => {
-      if (!confirm('¿Anular este gasto? El dinero vuelve a la cuenta.')) return;
-      await q(db.rpc('anular_gasto', {p_id: g.id})); closeSheet(); toast('Gasto anulado'); render();
-    });
+    const fromAdj = g.ref_type === 'ajuste_masivo';
+    openSheet('Gasto #' + g.id, `<p><b>${esc(g.description || g.expense_types?.name || 'Gasto')}</b><br>${dmy(g.expense_date)} | ${esc(g.expense_types?.name || 'Sin tipo')} | ${esc(g.accounts?.name || (fromLoan ? 'Registrado en Préstamos' : 'Sin cuenta'))}<br><b>${money(g.amount, g.currency)}</b>${g.currency === 'VES' ? ` (${fmtCur(g.amount_usd)})` : ''}${g.updated_at && g.status !== 'anulado' ? `<br><small class="mut">Editado el ${fdate(g.updated_at)}</small>` : ''}</p>
+      ${g.status === 'anulado'
+        ? '<p class="warn">Gasto anulado</p>'
+        : fromLoan
+          ? '<p class="mut">Este gasto corresponde a intereses de una cuota de préstamo. Para revertirlo, anula la cuota en <b>Finanzas &gt; Préstamos</b>.</p>'
+          : fromAdj
+            ? '<p class="mut">Este gasto proviene de una pérdida registrada en un ajuste de inventario. Para editarlo o anularlo ve a <b>Inventario &gt; Ajustes &gt; Historial</b>.</p>'
+            : '<div class="row"><button type="button" class="btn" id="gEdit" data-nodelay="1">Editar gasto</button><button type="button" class="btn ghost" id="gAnu" style="color:var(--bad)">Anular gasto</button></div>'}`);
+    if (g.status !== 'anulado' && !fromLoan && !fromAdj) {
+      if ($('#gEdit')) $('#gEdit').onclick = () => run(() => openExpenseSheet(null, g));
+      if ($('#gAnu')) $('#gAnu').onclick = () => run(async () => {
+        if (!confirm('¿Anular este gasto? El dinero vuelve a la cuenta.')) return;
+        await q(db.rpc('anular_gasto', {p_id: g.id})); closeSheet(); toast('Gasto anulado'); render();
+      });
+    }
   };
 }
 

@@ -60,7 +60,7 @@ async function calcHistoricalBs(from, to) {
       q(db.from('expenses').select('expense_type_id,currency,amount,amount_usd,exchange_rate,status').gte('expense_date', from).lte('expense_date', to).neq('status', 'anulado')),
       q(db.from('expense_types').select('id,in_sales_cost')),
       db.from('payroll_runs').select('net_usd,exchange_rate,status').gte('pay_date', from).lte('pay_date', to).neq('status', 'anulada').then(r => r.error ? [] : (r.data || [])),
-      db.from('employee_advances').select('amount_usd').gte('advance_date', from).lte('advance_date', to).then(r => r.error ? [] : (r.data || []))
+      db.from('employee_advances').select('amount_usd,status').gte('advance_date', from).lte('advance_date', to).then(r => r.error ? [] : (r.data || []).filter(x => x.status !== 'anulado'))
     ]);
 
     const saleRate = new Map();

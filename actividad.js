@@ -462,23 +462,31 @@ async function paymentBatchSheet(payIds) {
 async function openExpenseDetailSheet(expId) {
   const g = await q(db.from('expenses').select('*, expense_types(name,is_fixed), accounts(name)').eq('id', expId).single());
   const fromLoan = !!g.loan_payment_id;
+  const fromAdj = g.ref_type === 'ajuste_masivo';
   openSheet('Gasto #' + g.id, `
     <p><b>${esc(g.description || g.expense_types?.name || 'Gasto')}</b><br>
-      ${dmy(g.expense_date)} | ${esc(g.accounts?.name || (fromLoan ? 'Registrado en Préstamos' : 'Sin cuenta'))}<br>
-      <b>${money(g.amount, g.currency)}</b>${g.currency === 'VES' ? ` (${fmtCur(g.amount_usd)})` : ''}</p>
+      ${dmy(g.expense_date)} | ${esc(g.expense_types?.name || 'Sin tipo')} | ${esc(g.accounts?.name || (fromLoan ? 'Registrado en Préstamos' : 'Sin cuenta'))}<br>
+      <b>${money(g.amount, g.currency)}</b>${g.currency === 'VES' ? ` (${fmtCur(g.amount_usd)})` : ''}${g.updated_at && g.status !== 'anulado' ? `<br><small class="mut">Editado el ${fdate(g.updated_at)}</small>` : ''}</p>
     ${g.status === 'anulado'
       ? '<p class="warn">Gasto anulado</p>'
       : fromLoan
         ? '<p class="mut">Este gasto corresponde a intereses de una cuota de préstamo. Para revertirlo, anula la cuota en <b>Finanzas &gt; Préstamos</b>.</p>'
-        : '<div class="row"><button class="btn ghost" id="actExpAnu" style="color:var(--bad)">Anular gasto</button></div>'}`);
-  if (g.status !== 'anulado' && !fromLoan && $('#actExpAnu')) {
-    $('#actExpAnu').onclick = () => run(async () => {
-      if (!confirm('¿Anular este gasto? El dinero vuelve a la cuenta.')) return;
-      await q(db.rpc('anular_gasto', {p_id: g.id}));
-      closeSheet();
-      toast('Gasto anulado');
-      render();
-    });
+        : fromAdj
+          ? '<p class="mut">Este gasto proviene de un ajuste de inventario. Edítalo o anúlalo desde <b>Inventario &gt; Ajustes &gt; Historial</b>.</p>'
+          : '<div class="row"><button type="button" class="btn" id="actExpEdit" data-nodelay="1">Editar gasto</button><button type="button" class="btn ghost" id="actExpAnu" style="color:var(--bad)">Anular gasto</button></div>'}`);
+  if (g.status !== 'anulado' && !fromLoan && !fromAdj) {
+    if ($('#actExpEdit') && typeof openExpenseEditorSheet === 'function') {
+      $('#actExpEdit').onclick = () => run(() => openExpenseEditorSheet(g));
+    }
+    if ($('#actExpAnu')) {
+      $('#actExpAnu').onclick = () => run(async () => {
+        if (!confirm('¿Anular este gasto? El dinero vuelve a la cuenta.')) return;
+        await q(db.rpc('anular_gasto', {p_id: g.id}));
+        closeSheet();
+        toast('Gasto anulado');
+        render();
+      });
+    }
   }
 }
 
@@ -498,7 +506,7 @@ async function viewActividad() {
     safeQ(db.from('expenses').select('id,expense_type_id,description,account_id,currency,amount,amount_usd,expense_date,status,loan_payment_id,created_at,expense_types(name),accounts(name)').order('created_at', {ascending: false}).limit(200)),
     safeQ(db.from('sale_returns').select('id,sale_id,return_date,total_usd,refund_usd,status,notes,created_at').order('created_at', {ascending: false}).limit(100)),
     safeQ(db.from('account_movements').select('id,account_id,kind,amount,note,created_at,accounts(name,currency)').order('created_at', {ascending: false}).limit(250)),
-    payOn ? safeQ(db.from('payroll_runs').select('id,period_label,pay_date,total_usd,status,created_at,accounts(name)').order('created_at', {ascending: false}).limit(80)) : Promise.resolve([]),
+    payOn ? safeQ(db.from('payroll_runs').select('id,period_start,period_end,pay_type,pay_date,net_usd,total_usd,status,created_at,accounts(name)').order('created_at', {ascending: false}).limit(80)) : Promise.resolve([]),
     loanOn ? safeQ(db.from('loans').select('id,direction,lender_name,principal_amount,principal_usd,debt_currency,start_date,status,created_at').order('created_at', {ascending: false}).limit(80)) : Promise.resolve([]),
     loanOn ? safeQ(db.from('loan_payments').select('id,loan_id,payment_date,currency,amount,amount_usd,principal_usd,interest_usd,status,created_at,accounts(name)').order('created_at', {ascending: false}).limit(120)) : Promise.resolve([])
   ]);
@@ -924,6 +932,8 @@ async function viewActividad() {
   // 8. Nómina
   payrolls.forEach(pr => {
     const anul = pr.status === 'anulada';
+    const prAmt = Number(pr.net_usd ?? pr.total_usd ?? 0);
+    const prLbl = pr.period_start && pr.period_end ? `${dmy(pr.period_start)} – ${dmy(pr.period_end)}` : ('#' + pr.id);
     txAll.push({
       uid: 'payr_' + pr.id,
       type: 'nomina',
@@ -933,16 +943,16 @@ async function viewActividad() {
       ts: toMs(pr.created_at, pr.pay_date),
       day: toDay(pr.created_at, pr.pay_date),
       time: toTime(pr.created_at),
-      title: `Nómina · ${pr.period_label || ('#' + pr.id)}`,
-      sub: [pr.accounts?.name || '', dmy(pr.pay_date)].filter(Boolean).join(' · '),
-      amtTxt: '-' + fmtCur(pr.total_usd),
+      title: `Nómina #${pr.id}`,
+      sub: [prLbl, pr.accounts?.name || ''].filter(Boolean).join(' · '),
+      amtTxt: '-' + fmtCur(prAmt),
       amtCls: anul ? 'mut' : 'outq',
-      flow: anul ? 0 : Number(pr.total_usd || 0),
+      flow: anul ? 0 : prAmt,
       flowDir: 'out',
       statusTag: anul ? 'Anulada' : '',
       statusCls: 'out',
-      search: `nomina sueldo #${pr.id} ${pr.period_label || ''} ${pr.accounts?.name || ''}`,
-      open: () => { SUB.nom = 'historial'; go('nomina'); }
+      search: `nomina sueldo #${pr.id} ${prLbl} ${pr.accounts?.name || ''}`,
+      open: () => { if (typeof runSheet === 'function') run(() => runSheet(pr.id)); else { SUB.nom = 'historial'; go('nomina'); } }
     });
   });
 

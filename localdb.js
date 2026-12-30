@@ -418,6 +418,7 @@ const LDB = {
       (p.p_payments || []).forEach(y => add('accounts', y.account_id));
     }
     else if (fnName === 'registrar_gasto') { add('accounts', p.p_account_id); add('expense_types', p.p_type_id); }
+    else if (fnName === 'actualizar_gasto') { add('expenses', p.p_id); add('accounts', p.p_account_id); add('expense_types', p.p_type_id); }
     else if (fnName === 'anular_gasto') { add('expenses', p.p_id); }
     else if (fnName === 'registrar_transferencia') { add('accounts', p.p_from_id); add('accounts', p.p_to_id); }
     else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital'].includes(fnName)) { add('accounts', p.p_account_id); }
@@ -438,7 +439,14 @@ const LDB = {
     else if (fnName === 'actualizar_orden_produccion') { add('production_orders', p.p_id); (p.p_items || []).forEach(i => add('products', i.product_id)); }
     else if (['finalizar_produccion', 'anular_produccion'].includes(fnName)) { add('production_orders', p.p_id); }
     else if (fnName === 'registrar_adelanto') { add('employees', p.p_employee_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_adelanto') { add('employee_advances', p.p_id); add('employees', p.p_employee_id); add('accounts', p.p_account_id); }
+    else if (fnName === 'anular_adelanto') { add('employee_advances', p.p_id); }
     else if (fnName === 'registrar_nomina') {
+      add('accounts', p.p_account_id);
+      (p.p_items || []).forEach(i => { add('employees', i.employee_id); (i.advance_ids || []).forEach(aid => add('employee_advances', aid)); });
+    }
+    else if (fnName === 'actualizar_nomina') {
+      add('payroll_runs', p.p_id);
       add('accounts', p.p_account_id);
       (p.p_items || []).forEach(i => { add('employees', i.employee_id); (i.advance_ids || []).forEach(aid => add('employee_advances', aid)); });
     }
@@ -498,6 +506,11 @@ const LDB = {
       (p.p_payments || []).forEach(y => { if (y.account_id != null) y.account_id = mapId('accounts', y.account_id); });
     }
     else if (fnName === 'registrar_gasto') { p.p_account_id = mapId('accounts', p.p_account_id); if (p.p_type_id != null) p.p_type_id = mapId('expense_types', p.p_type_id); }
+    else if (fnName === 'actualizar_gasto') {
+      p.p_id = mapId('expenses', p.p_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+      if (p.p_type_id != null) p.p_type_id = mapId('expense_types', p.p_type_id);
+    }
     else if (fnName === 'anular_gasto') { p.p_id = mapId('expenses', p.p_id); }
     else if (fnName === 'registrar_transferencia') { p.p_from_id = mapId('accounts', p.p_from_id); p.p_to_id = mapId('accounts', p.p_to_id); }
     else if (['registrar_ajuste_cuenta', 'registrar_movimiento_capital'].includes(fnName)) { p.p_account_id = mapId('accounts', p.p_account_id); }
@@ -546,8 +559,22 @@ const LDB = {
     }
     else if (['finalizar_produccion', 'anular_produccion'].includes(fnName)) { p.p_id = mapId('production_orders', p.p_id); }
     else if (fnName === 'registrar_adelanto') { p.p_employee_id = mapId('employees', p.p_employee_id); p.p_account_id = mapId('accounts', p.p_account_id); }
+    else if (fnName === 'actualizar_adelanto') {
+      p.p_id = mapId('employee_advances', p.p_id);
+      if (p.p_employee_id != null) p.p_employee_id = mapId('employees', p.p_employee_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
+    }
+    else if (fnName === 'anular_adelanto') { p.p_id = mapId('employee_advances', p.p_id); }
     else if (fnName === 'registrar_nomina') {
       p.p_account_id = mapId('accounts', p.p_account_id);
+      (p.p_items || []).forEach(i => {
+        if (i.employee_id != null) i.employee_id = mapId('employees', i.employee_id);
+        if (Array.isArray(i.advance_ids)) i.advance_ids = i.advance_ids.map(aid => mapId('employee_advances', aid));
+      });
+    }
+    else if (fnName === 'actualizar_nomina') {
+      p.p_id = mapId('payroll_runs', p.p_id);
+      if (p.p_account_id != null) p.p_account_id = mapId('accounts', p.p_account_id);
       (p.p_items || []).forEach(i => {
         if (i.employee_id != null) i.employee_id = mapId('employees', i.employee_id);
         if (Array.isArray(i.advance_ids)) i.advance_ids = i.advance_ids.map(aid => mapId('employee_advances', aid));
@@ -2172,7 +2199,7 @@ const LDB = {
     const payRuns = (this.mem.payroll_runs || [])
       .filter(r => r.status !== 'anulada' && r.pay_date >= from && r.pay_date <= to);
     const payAdvs = (this.mem.employee_advances || [])
-      .filter(a => a.advance_date >= from && a.advance_date <= to);
+      .filter(a => a.status !== 'anulado' && a.advance_date >= from && a.advance_date <= to);
     const sueldos = payRuns.reduce((a, r) => a + Number(r.net_usd || 0), 0)
       + payAdvs.reduce((a, x) => a + Number(x.amount_usd || 0), 0);
 
@@ -2823,16 +2850,66 @@ const LDB = {
       const exps = this.mem.expenses || [];
       exps.unshift({id: gid, expense_type_id: P.p_type_id || null, description: P.p_desc || null, account_id: Number(P.p_account_id), currency: cur, amount: amt, amount_usd: usd, exchange_rate: rate, expense_date: P.p_date || today, status: 'registrado', created_at: now});
       await this.saveTable('expenses', exps);
-      await this.addAccMove(P.p_account_id, -amt, 'gasto', P.p_desc || 'Gasto');
+      await this.addAccMove(P.p_account_id, -amt, 'gasto', P.p_desc || 'Gasto', {ref_type: 'expense', ref_id: gid});
       return {data: gid, error: null};
+    }
+
+    if (fnName === 'actualizar_gasto') {
+      const gid = Number(P.p_id);
+      const exps = this.mem.expenses || [];
+      const g = exps.find(x => Number(x.id) === gid);
+      if (!g) return {data: null, error: new Error('Gasto no encontrado')};
+      if (g.status === 'anulado') return {data: null, error: new Error('No se puede editar un gasto anulado')};
+      if (g.loan_payment_id) return {data: null, error: new Error('Este gasto pertenece a una cuota de préstamo. Edítalo o anúlalo desde Finanzas > Préstamos.')};
+      if (g.ref_type === 'ajuste_masivo') return {data: null, error: new Error('Este gasto proviene de un ajuste de inventario. Edítalo desde Inventario > Ajustes > Historial.')};
+
+      const newAccId = Number(P.p_account_id ?? g.account_id);
+      const newAcc = accById(newAccId);
+      if (!newAcc) return {data: null, error: new Error('Cuenta no encontrada')};
+      const newCur = newAcc.currency || 'USD';
+      const newAmt = this.r2(P.p_amount);
+      if (!(newAmt > 0)) return {data: null, error: new Error('El monto debe ser mayor que cero')};
+      const newRate = Number(P.p_rate || g.exchange_rate || rate || 1);
+      if (newCur === 'VES' && !(newRate > 0)) return {data: null, error: new Error('Indica una tasa de cambio válida')};
+      const newUsd = this.r2(this.toUsdLocal(newAmt, newCur, newRate));
+
+      const oldSnap = {...g};
+      const oldAccId = Number(g.account_id || 0);
+      const oldAmt = this.r2(g.amount || 0);
+
+      if (oldAccId === newAccId) {
+        const diff = this.r2(-(newAmt - oldAmt));
+        if (Math.abs(diff) >= 0.005) {
+          await this.addAccMove(newAccId, diff, 'ajuste', `Corrección gasto #${gid}`, {ref_type: 'expense', ref_id: gid});
+        }
+      } else {
+        if (oldAccId && oldAmt > 0) {
+          await this.addAccMove(oldAccId, oldAmt, 'anulacion', `Cambio de cuenta (gasto #${gid})`, {ref_type: 'expense', ref_id: gid});
+        }
+        await this.addAccMove(newAccId, -newAmt, 'gasto', P.p_desc || `Corrección gasto #${gid}`, {ref_type: 'expense', ref_id: gid});
+      }
+
+      g.expense_type_id = P.p_type_id != null && P.p_type_id !== '' ? Number(P.p_type_id) : null;
+      g.description = P.p_desc != null ? (String(P.p_desc).trim() || null) : g.description;
+      g.account_id = newAccId;
+      g.currency = newCur;
+      g.amount = newAmt;
+      g.amount_usd = newUsd;
+      g.exchange_rate = newRate;
+      g.expense_date = P.p_date || g.expense_date || today;
+      g.updated_at = now;
+      await this.saveTable('expenses', exps);
+      await this.addAudit('UPDATE', 'expenses', gid, oldSnap, {account_id: newAccId, amount: newAmt, amount_usd: newUsd, expense_date: g.expense_date});
+      return {data: {ok: true, id: gid}, error: null};
     }
 
     if (fnName === 'anular_gasto') {
       const id = Number(P.p_id), g = (this.mem.expenses || []).find(x => Number(x.id) === id);
       if (g && g.status !== 'anulado') {
         g.status = 'anulado';
+        g.voided_at = now;
         await this.saveTable('expenses', this.mem.expenses);
-        if (g.account_id) await this.addAccMove(g.account_id, Number(g.amount), 'anulacion', 'Anulación gasto #' + id);
+        if (g.account_id) await this.addAccMove(g.account_id, Number(g.amount), 'anulacion', 'Anulación gasto #' + id, {ref_type: 'expense', ref_id: id});
       }
       return {data: true, error: null};
     }
@@ -3408,14 +3485,117 @@ const LDB = {
     }
 
     // ---- NÓMINA ----
+    const findLegacyAdvanceMove = (adv) => {
+      if (!adv) return null;
+      const ams = this.mem.account_movements || [];
+      const direct = ams.find(m => m.ref_type === 'advance' && Number(m.ref_id) === Number(adv.id));
+      if (direct) return direct;
+      const ts = adv.created_at ? new Date(adv.created_at).getTime() : 0;
+      if (!ts) return null;
+      return ams.find(m => m.kind === 'adelanto' && Number(m.amount) < 0 && m.created_at && Math.abs(new Date(m.created_at).getTime() - ts) <= 6000) || null;
+    };
+
     if (fnName === 'registrar_adelanto') {
       const aid = this.nextId('employee_advances'), acc = accById(P.p_account_id), usd = this.r2(P.p_amount_usd);
-      const amt = acc?.currency === 'USD' ? usd : this.r2(usd * rate);
+      if (!(usd > 0)) return {data: null, error: new Error('El monto del adelanto debe ser mayor que cero')};
+      const cur = acc?.currency || 'USD';
+      const amt = cur === 'USD' ? usd : this.r2(usd * rate);
       const advs = this.mem.employee_advances || [];
-      advs.unshift({id: aid, employee_id: Number(P.p_employee_id), advance_date: today, amount_usd: usd, note: P.p_note || null, discounted_run_id: null, created_at: now});
+      advs.unshift({
+        id: aid,
+        employee_id: Number(P.p_employee_id),
+        advance_date: P.p_date || today,
+        amount_usd: usd,
+        account_id: Number(P.p_account_id),
+        currency: cur,
+        amount_paid: amt,
+        exchange_rate: rate,
+        note: P.p_note || null,
+        status: 'activo',
+        discounted_run_id: null,
+        created_at: now
+      });
       await this.saveTable('employee_advances', advs);
-      await this.addAccMove(P.p_account_id, -amt, 'adelanto', P.p_note || 'Adelanto de nómina');
+      await this.addAccMove(P.p_account_id, -amt, 'adelanto', P.p_note || 'Adelanto de nómina', {ref_type: 'advance', ref_id: aid});
       return {data: aid, error: null};
+    }
+
+    if (fnName === 'actualizar_adelanto') {
+      const aid = Number(P.p_id);
+      const advs = this.mem.employee_advances || [];
+      const a = advs.find(x => Number(x.id) === aid);
+      if (!a) return {data: null, error: new Error('Adelanto no encontrado')};
+      if (a.status === 'anulado') return {data: null, error: new Error('No se puede editar un adelanto anulado')};
+      if (a.discounted_run_id != null) return {data: null, error: new Error('Este adelanto ya fue descontado en la nómina #' + a.discounted_run_id + '. Edita o anula esa nómina primero.')};
+
+      const newUsd = this.r2(P.p_amount_usd);
+      if (!(newUsd > 0)) return {data: null, error: new Error('El monto debe ser mayor que cero')};
+      const legMv = findLegacyAdvanceMove(a);
+      const oldAccId = Number(a.account_id || legMv?.account_id || 0);
+      const oldAcc = accById(oldAccId);
+      const oldRate = Number(a.exchange_rate || rate || 1);
+      const oldAmtPaid = a.amount_paid != null
+        ? this.r2(a.amount_paid)
+        : (legMv ? this.r2(Math.abs(Number(legMv.amount || 0))) : (oldAcc?.currency === 'VES' ? this.r2(Number(a.amount_usd || 0) * oldRate) : this.r2(a.amount_usd || 0)));
+
+      const newAccId = Number(P.p_account_id || oldAccId);
+      const newAcc = accById(newAccId);
+      if (!newAcc) return {data: null, error: new Error('Cuenta no encontrada')};
+      const newCur = newAcc.currency || 'USD';
+      const newRate = Number(P.p_rate || a.exchange_rate || rate || 1);
+      const newAmtPaid = newCur === 'USD' ? newUsd : this.r2(newUsd * newRate);
+
+      if (oldAccId === newAccId) {
+        const diff = this.r2(-(newAmtPaid - oldAmtPaid));
+        if (Math.abs(diff) >= 0.005) {
+          await this.addAccMove(newAccId, diff, 'ajuste', `Corrección adelanto #${aid}`, {ref_type: 'advance', ref_id: aid});
+        }
+      } else {
+        if (oldAccId && oldAmtPaid > 0) {
+          await this.addAccMove(oldAccId, oldAmtPaid, 'anulacion', `Cambio de cuenta (adelanto #${aid})`, {ref_type: 'advance', ref_id: aid});
+        }
+        await this.addAccMove(newAccId, -newAmtPaid, 'adelanto', P.p_note || `Corrección adelanto #${aid}`, {ref_type: 'advance', ref_id: aid});
+      }
+
+      const oldSnap = {...a};
+      if (P.p_employee_id != null) a.employee_id = Number(P.p_employee_id);
+      a.advance_date = P.p_date || a.advance_date || today;
+      a.amount_usd = newUsd;
+      a.account_id = newAccId;
+      a.currency = newCur;
+      a.amount_paid = newAmtPaid;
+      a.exchange_rate = newRate;
+      a.note = P.p_note !== undefined ? (String(P.p_note || '').trim() || null) : a.note;
+      a.updated_at = now;
+      await this.saveTable('employee_advances', advs);
+      await this.addAudit('UPDATE', 'employee_advances', aid, oldSnap, {employee_id: a.employee_id, amount_usd: newUsd, account_id: newAccId});
+      return {data: {ok: true, id: aid}, error: null};
+    }
+
+    if (fnName === 'anular_adelanto') {
+      const aid = Number(P.p_id);
+      const advs = this.mem.employee_advances || [];
+      const a = advs.find(x => Number(x.id) === aid);
+      if (!a) return {data: null, error: new Error('Adelanto no encontrado')};
+      if (a.status === 'anulado') return {data: {ok: true, id: aid}, error: null};
+      if (a.discounted_run_id != null) return {data: null, error: new Error('Este adelanto ya fue descontado en la nómina #' + a.discounted_run_id + '. Edita o anula esa nómina primero.')};
+
+      const legMv = findLegacyAdvanceMove(a);
+      const oldAccId = Number(a.account_id || legMv?.account_id || 0);
+      const oldAcc = accById(oldAccId);
+      const oldRate = Number(a.exchange_rate || rate || 1);
+      const oldAmtPaid = a.amount_paid != null
+        ? this.r2(a.amount_paid)
+        : (legMv ? this.r2(Math.abs(Number(legMv.amount || 0))) : (oldAcc?.currency === 'VES' ? this.r2(Number(a.amount_usd || 0) * oldRate) : this.r2(a.amount_usd || 0)));
+
+      a.status = 'anulado';
+      a.voided_at = now;
+      await this.saveTable('employee_advances', advs);
+      if (oldAccId && oldAmtPaid > 0) {
+        await this.addAccMove(oldAccId, oldAmtPaid, 'anulacion', `Anulación adelanto #${aid}`, {ref_type: 'advance', ref_id: aid});
+      }
+      await this.addAudit('UPDATE', 'employee_advances', aid, {status: 'activo'}, {status: 'anulado'});
+      return {data: {ok: true, id: aid}, error: null};
     }
 
     if (fnName === 'registrar_nomina') {
@@ -3425,34 +3605,141 @@ const LDB = {
       for (const it of (P.p_items || [])) {
         let advSum = 0;
         for (const adId of (it.advance_ids || [])) {
-          const a = (this.mem.employee_advances || []).find(x => Number(x.id) === Number(adId));
-          if (a) { advSum += Number(a.amount_usd || 0); a.discounted_run_id = rid; }
+          const a = (this.mem.employee_advances || []).find(x => Number(x.id) === Number(adId) && x.status !== 'anulado');
+          if (a && (a.discounted_run_id == null || Number(a.discounted_run_id) === rid)) {
+            advSum += Number(a.amount_usd || 0);
+            a.discounted_run_id = rid;
+          }
         }
         const net = this.r2(Number(it.base || 0) + Number(it.bonus || 0) - Number(it.deduction || 0) - advSum);
         netUsd += net;
         pItems.push({id: this.nextId('payroll_items'), run_id: rid, employee_id: Number(it.employee_id), base_usd: Number(it.base || 0), bonus_usd: Number(it.bonus || 0), deduction_usd: Number(it.deduction || 0), advance_usd: this.r2(advSum), net_usd: net, note: it.note || null});
       }
       netUsd = this.r2(netUsd);
+      const cur = acc?.currency || 'USD';
+      const amt = cur === 'USD' ? netUsd : this.r2(netUsd * rate);
       const runs = this.mem.payroll_runs || [];
-      runs.unshift({id: rid, period_start: P.p_start, period_end: P.p_end, pay_date: P.p_pay_date || today, pay_type: P.p_pay_type, account_id: Number(P.p_account_id), exchange_rate: rate, net_usd: netUsd, status: 'pagada', notes: P.p_notes || null, created_at: now});
+      runs.unshift({
+        id: rid,
+        period_start: P.p_start,
+        period_end: P.p_end,
+        pay_date: P.p_pay_date || today,
+        pay_type: P.p_pay_type,
+        account_id: Number(P.p_account_id),
+        account_currency: cur,
+        amount_paid: amt,
+        exchange_rate: rate,
+        net_usd: netUsd,
+        status: 'pagada',
+        notes: P.p_notes || null,
+        created_at: now
+      });
       await this.saveTable('payroll_runs', runs);
       await this.saveTable('payroll_items', [...(this.mem.payroll_items || []), ...pItems], false);
       await this.saveTable('employee_advances', this.mem.employee_advances || [], false);
-      const amt = acc?.currency === 'USD' ? netUsd : this.r2(netUsd * rate);
-      await this.addAccMove(P.p_account_id, -amt, 'nomina', 'Nómina #' + rid);
+      await this.addAccMove(P.p_account_id, -amt, 'nomina', 'Nómina #' + rid, {ref_type: 'payroll', ref_id: rid});
       return {data: rid, error: null};
+    }
+
+    if (fnName === 'actualizar_nomina') {
+      const rid = Number(P.p_id);
+      const runs = this.mem.payroll_runs || [];
+      const r = runs.find(x => Number(x.id) === rid);
+      if (!r) return {data: null, error: new Error('Nómina no encontrada')};
+      if (r.status !== 'pagada') return {data: null, error: new Error('No se puede editar una nómina anulada')};
+      const itemsIn = Array.isArray(P.p_items) ? P.p_items : [];
+      if (!itemsIn.length) return {data: null, error: new Error('Debe quedar al menos un empleado en la nómina')};
+
+      const newAccId = Number(P.p_account_id ?? r.account_id);
+      const newAcc = accById(newAccId);
+      if (!newAcc) return {data: null, error: new Error('Cuenta no encontrada')};
+      const newRate = Number(P.p_rate || r.exchange_rate || rate || 1);
+      if (newAcc.currency === 'VES' && !(newRate > 0)) return {data: null, error: new Error('Indica una tasa de cambio válida')};
+
+      const oldSnap = {...r};
+      const oldAccId = Number(r.account_id || 0);
+      const oldAcc = accById(oldAccId);
+      const oldAmtPaid = r.amount_paid != null
+        ? this.r2(r.amount_paid)
+        : (oldAcc?.currency === 'VES' ? this.r2(Number(r.net_usd || 0) * Number(r.exchange_rate || rate || 1)) : this.r2(r.net_usd || 0));
+
+      for (const a of (this.mem.employee_advances || [])) {
+        if (Number(a.discounted_run_id) === rid) a.discounted_run_id = null;
+      }
+
+      let newNetUsd = 0;
+      const newItems = [];
+      for (const it of itemsIn) {
+        let advSum = 0;
+        for (const adId of (it.advance_ids || [])) {
+          const a = (this.mem.employee_advances || []).find(x => Number(x.id) === Number(adId) && x.status !== 'anulado');
+          if (a && (a.discounted_run_id == null || Number(a.discounted_run_id) === rid)) {
+            advSum += Number(a.amount_usd || 0);
+            a.discounted_run_id = rid;
+          }
+        }
+        const net = this.r2(Number(it.base || 0) + Number(it.bonus || 0) - Number(it.deduction || 0) - advSum);
+        newNetUsd += net;
+        newItems.push({
+          id: this.nextId('payroll_items'),
+          run_id: rid,
+          employee_id: Number(it.employee_id),
+          base_usd: Number(it.base || 0),
+          bonus_usd: Number(it.bonus || 0),
+          deduction_usd: Number(it.deduction || 0),
+          advance_usd: this.r2(advSum),
+          net_usd: net,
+          note: it.note || null
+        });
+      }
+      newNetUsd = this.r2(newNetUsd);
+      const newCur = newAcc.currency || 'USD';
+      const newAmtPaid = newCur === 'USD' ? newNetUsd : this.r2(newNetUsd * newRate);
+
+      if (oldAccId === newAccId) {
+        const diff = this.r2(-(newAmtPaid - oldAmtPaid));
+        if (Math.abs(diff) >= 0.005) {
+          await this.addAccMove(newAccId, diff, 'ajuste', `Corrección nómina #${rid}`, {ref_type: 'payroll', ref_id: rid});
+        }
+      } else {
+        if (oldAccId && Math.abs(oldAmtPaid) >= 0.005) {
+          await this.addAccMove(oldAccId, oldAmtPaid, 'anulacion', `Cambio de cuenta (nómina #${rid})`, {ref_type: 'payroll', ref_id: rid});
+        }
+        await this.addAccMove(newAccId, -newAmtPaid, 'nomina', `Corrección nómina #${rid}`, {ref_type: 'payroll', ref_id: rid});
+      }
+
+      r.period_start = P.p_start || r.period_start;
+      r.period_end = P.p_end || r.period_end;
+      r.pay_date = P.p_pay_date || r.pay_date || today;
+      r.pay_type = P.p_pay_type || r.pay_type;
+      r.account_id = newAccId;
+      r.account_currency = newCur;
+      r.amount_paid = newAmtPaid;
+      r.exchange_rate = newRate;
+      r.net_usd = newNetUsd;
+      r.notes = P.p_notes !== undefined ? (String(P.p_notes || '').trim() || null) : r.notes;
+      r.updated_at = now;
+
+      await this.saveTable('payroll_runs', runs);
+      await this.saveTable('payroll_items', [...(this.mem.payroll_items || []).filter(i => Number(i.run_id) !== rid), ...newItems], false);
+      await this.saveTable('employee_advances', this.mem.employee_advances || [], false);
+      await this.addAudit('UPDATE', 'payroll_runs', rid, oldSnap, {net_usd: newNetUsd, account_id: newAccId, items: newItems.length});
+      return {data: {ok: true, id: rid, net_usd: newNetUsd}, error: null};
     }
 
     if (fnName === 'anular_nomina') {
       const rid = Number(P.p_id), r = (this.mem.payroll_runs || []).find(x => Number(x.id) === rid);
       if (r && r.status === 'pagada') {
         r.status = 'anulada';
+        r.voided_at = now;
         await this.saveTable('payroll_runs', this.mem.payroll_runs);
         for (const a of (this.mem.employee_advances || [])) if (Number(a.discounted_run_id) === rid) a.discounted_run_id = null;
         await this.saveTable('employee_advances', this.mem.employee_advances || [], false);
         const acc = accById(r.account_id);
-        const amt = acc?.currency === 'USD' ? Number(r.net_usd) : this.r2(Number(r.net_usd) * Number(r.exchange_rate || rate));
-        await this.addAccMove(r.account_id, amt, 'anulacion', 'Anulación nómina #' + rid);
+        const amt = r.amount_paid != null
+          ? this.r2(r.amount_paid)
+          : (acc?.currency === 'USD' ? Number(r.net_usd) : this.r2(Number(r.net_usd) * Number(r.exchange_rate || rate)));
+        await this.addAccMove(r.account_id, amt, 'anulacion', 'Anulación nómina #' + rid, {ref_type: 'payroll', ref_id: rid});
       }
       return {data: true, error: null};
     }
