@@ -121,61 +121,46 @@ async function calcHistoricalBs(from, to) {
   }
 }
 
-async function viewReportes() {
-  const [from, to] = rpRange();
-  const toCaracasDay = (v) => {
-    if (!v) return '';
-    const s = String(v);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-    const d = new Date(s);
-    return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', {timeZone: 'America/Caracas'});
-  };
+const repToCaracasDay = (v) => {
+  if (!v) return '';
+  const s = String(v);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? s.slice(0, 10) : d.toLocaleDateString('en-CA', {timeZone: 'America/Caracas'});
+};
 
+const repIco = (d) => `<svg class="ic" viewBox="0 0 24 24">${d}</svg>`;
+const repRow = (a, b, c = '') => `<div class="rl ${c}"><span>${a}</span><b>${b}</b></div>`;
+const repBar = (lab, val, max, right) => `<div class="bl"><div class="rl" style="border:0;padding:.2rem 0"><span>${esc(lab)}</span><b>${right}</b></div><div class="bar w"><i style="width:${max > 0 ? Math.max(2, val / max * 100) : 0}%"></i></div></div>`;
+
+function rpPeriodBarHtml(from, to) {
+  return `<div class="chips sub" id="rpR">${Object.entries(RANGES).map(([k, v]) => `<button type="button" data-k="${k}" class="${k === RP.k ? 'on' : ''}">${v}</button>`).join('')}</div>
+  ${RP.k === 'rango' ? `<div class="card"><div class="grid"><label>Desde<input id="rpF" type="date" value="${from}"></label><label>Hasta<input id="rpT" type="date" value="${to}"></label><button type="button" class="btn" id="rpGo">Ver</button></div></div>` : ''}`;
+}
+
+function bindRpPeriodBar() {
+  if ($('#rpR')) $('#rpR').onclick = (e) => { const b = e.target.closest('button'); if (b) { RP.k = b.dataset.k; render(); } };
+  if ($('#rpGo')) $('#rpGo').onclick = () => { RP.from = $('#rpF').value; RP.to = $('#rpT').value; render(); };
+}
+
+async function loadLoansBalances() {
   const loansOn = typeof hasMod === 'function' && hasMod('loans');
-  const [r, histBs, accs, stock, mv, allPays, set, catSales, prodsCat, catsList, loansList, actRets] = await Promise.all([
-    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
-    calcHistoricalBs(from, to),
-    q(db.from('cuentas_saldo').select('name,balance,currency').eq('active', true).order('id')),
-    q(db.from('stock_actual').select('valor_usd')),
-    q(db.from('account_movements').select('kind,amount,accounts(name,currency)').gte('created_at', from + 'T00:00:00-04:00').lte('created_at', to + 'T23:59:59-04:00')),
-    db.from('payments').select('*').order('id', {ascending: false}).limit(2000).then(x => x.error ? [] : (x.data || [])),
-    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({})),
+  if (!loansOn) return {loansPayUsd: 0, loansRecUsd: 0};
+  const list = await db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || []));
+  const rem = (l) => typeof loanRemainingUsd === 'function' ? loanRemainingUsd(l) : Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0));
+  return {
+    loansPayUsd: list.filter(l => l.kind === 'recibido').reduce((s, l) => s + rem(l), 0),
+    loansRecUsd: list.filter(l => l.kind === 'otorgado').reduce((s, l) => s + rem(l), 0)
+  };
+}
+
+async function loadCobranzaData(from, to) {
+  const [catSales, allPays, actRets] = await Promise.all([
     q(db.from('sales').select('id,subtotal_usd,discount_usd,total_usd,sale_date,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
-    q(db.from('products').select('id,category_id,avg_cost_usd,manual_cost_usd')),
-    q(db.from('product_categories').select('id,name')),
-    loansOn ? db.from('loans').select('kind,debt_currency,principal_amount,paid_principal_amount,principal_usd,paid_principal_usd,exchange_rate,status').eq('status', 'activo').then(x => x.error ? [] : (x.data || [])) : Promise.resolve([]),
+    db.from('payments').select('*').order('id', {ascending: false}).limit(2000).then(x => x.error ? [] : (x.data || [])),
     db.from('sale_returns').select('sale_id,total_usd,refund_usd,status').eq('status', 'activa').then(x => x.error ? [] : (x.data || []))
   ]);
-  const _lRemR = (l) => typeof loanRemainingUsd === 'function' ? loanRemainingUsd(l) : Math.max(0, Number(l.principal_usd || 0) - Number(l.paid_principal_usd || 0));
-  const loansPayUsd = (loansList || []).filter(l => l.kind === 'recibido').reduce((s, l) => s + _lRemR(l), 0);
-  const loansRecUsd = (loansList || []).filter(l => l.kind === 'otorgado').reduce((s, l) => s + _lRemR(l), 0);
-
-  // Calcular ventas y utilidad agrupadas por categoría de producto
-  const catNameById = new Map(catsList.map(c => [Number(c.id), c.name]));
-  const prodMetaMap = new Map(prodsCat.map(p => [Number(p.id), p]));
   const catSaleMap = new Map(catSales.map(s => [Number(s.id), s]));
-  const byCatMap = {};
-  const catSaleIds = catSales.map(s => s.id);
-  for (let i = 0; i < catSaleIds.length; i += 150) {
-    const chunk = catSaleIds.slice(i, i + 150);
-    const its = await q(db.from('sale_items').select('sale_id,product_id,quantity,unit_price_usd,unit_cost_usd').in('sale_id', chunk));
-    its.forEach(it => {
-      const s = catSaleMap.get(Number(it.sale_id));
-      const ratio = Number(s?.subtotal_usd || 0) > 0 ? Math.max(0, 1 - Number(s.discount_usd || 0) / Number(s.subtotal_usd || 1)) : 1;
-      const p = prodMetaMap.get(Number(it.product_id));
-      const cname = (p?.category_id != null && catNameById.get(Number(p.category_id))) || 'Sin categoría';
-      const qn = Number(it.quantity || 0);
-      const rev = qn * Number(it.unit_price_usd || 0) * ratio;
-      const cost = qn * Number(it.unit_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
-      const bucket = byCatMap[cname] || (byCatMap[cname] = {name: cname, rev: 0, gain: 0});
-      bucket.rev += rev;
-      bucket.gain += (rev - cost);
-    });
-  }
-  const byCat = Object.values(byCatMap).sort((a, b) => b.rev - a.rev);
-  const maxCat = Math.max(0, ...byCat.map(x => x.rev));
-
-  // Agrupar cobros de ventas del período por método de pago (sin depender de created_at en payments)
   const rawSaleIds = [...new Set(allPays.filter(p => p.sale_id).map(p => p.sale_id))];
   const salesMeta = [];
   for (let i = 0; i < rawSaleIds.length; i += 150) {
@@ -191,7 +176,7 @@ async function viewReportes() {
     if (!p.sale_id || !(+p.amount > 0)) return;
     const si = saleInfo.get(p.sale_id);
     if (si && si.status === 'anulada') return;
-    const pDay = toCaracasDay(p.paid_at || p.payment_date || p.created_at || si?.sale_date);
+    const pDay = repToCaracasDay(p.paid_at || p.payment_date || p.created_at || si?.sale_date);
     if (!pDay) return;
     const amtUsd = +p.amount_usd || 0;
     const sidNum = Number(p.sale_id);
@@ -207,14 +192,13 @@ async function viewReportes() {
     if (p.currency === 'USD') m.origUsd += +p.amount || 0;
     else m.origVes += +p.amount || 0;
     cobrosPerUsd += amtUsd;
-    const sDay = toCaracasDay(si?.sale_date || pDay);
+    const sDay = repToCaracasDay(si?.sale_date || pDay);
     if (catSaleMap.has(sidNum) || (sDay >= from && sDay <= to)) cobroMismoPerUsd += amtUsd;
     else cobroPrevPerUsd += amtUsd;
   });
   const byMethod = Object.values(byMethodMap).sort((a, b) => b.usd - a.usd);
   const maxMet = Math.max(0, ...byMethod.map(x => x.usd));
 
-  // Ventas facturadas vs. cobranza efectiva del período
   const retCredBySale = {};
   (actRets || []).forEach(rt => {
     const sidNum = Number(rt.sale_id);
@@ -234,7 +218,18 @@ async function viewReportes() {
   const cobradoDespuesUsd = Math.max(0, creditoGenPerUsd - creditoPendHoyUsd);
   const pctCobroMismo = vendidoPerUsd > 0.01 ? Math.min(100, Math.round((cobroMismoPerUsd / vendidoPerUsd) * 100)) : 0;
   const pctEfectividad = vendidoPerUsd > 0.01 ? Math.round((cobrosPerUsd / vendidoPerUsd) * 100) : 0;
+  return {byMethod, maxMet, cobrosPerUsd, cobroMismoPerUsd, cobroPrevPerUsd, vendidoPerUsd, creditoGenPerUsd, creditoPendHoyUsd, cobradoDespuesUsd, pctCobroMismo, pctEfectividad};
+}
 
+async function shareFullReportWhatsApp(from, to) {
+  const [r, histBs, accs, stock, set, loans] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    calcHistoricalBs(from, to),
+    q(db.from('cuentas_saldo').select('name,balance,currency').eq('active', true).order('id')),
+    q(db.from('stock_actual').select('valor_usd')),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({})),
+    loadLoansBalances()
+  ]);
   const sueldos = Number(r.sueldos || 0), showSueldos = sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
   const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos - sueldos, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
   const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
@@ -242,98 +237,409 @@ async function viewReportes() {
   const cajaVesInUsd = S.rate ? cajaVesReal / S.rate : 0;
   const caja = cajaUsdReal + cajaVesInUsd;
   const inv = stock.reduce((a, x) => a + +x.valor_usd, 0);
-  const fijos = r.gastos_por_tipo.filter(x => x.fijo).reduce((a, x) => a + +x.total, 0), pe = mb > 0 && fijos > 0 ? fijos / (mb / 100) : 0;
+  const posUsd = Math.max(0, cajaUsdReal), posVesUsd = Math.max(0, cajaVesInUsd), posTot = posUsd + posVesUsd;
+  const pctUsd = posTot > 0 ? Math.round(posUsd / posTot * 100) : 0, pctVes = posTot > 0 ? 100 - pctUsd : 0;
+  const U = (n) => fmtCur(n);
+  const lines = [
+    `*ESTADO DE RESULTADOS — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+    `Período: ${dmy(from)} al ${dmy(to)}${S.rate ? ' | Tasa hoy: ' + fmt(S.rate, 4) + ' ' + secSym() + '/' + curLabel() : ''}`,
+    '',
+    `• Ingresos (sin IVA): ${U(r.ingresos)}${histBs.ok ? ` (${fmt(histBs.ingresosBs)} Bs hist.)` : ''}`,
+    `• Costo vendido: -${U(r.costo_ventas)}`,
+    `• Utilidad bruta: ${U(bruta)} (${fmt(mb, 0)}%)`,
+    `• Gastos: -${U(r.gastos)}`,
+    showSueldos ? `• Sueldos / Nómina: -${U(sueldos)}` : '',
+    `*• Utilidad neta: ${U(neta)}*${histBs.ok ? ` (${fmt(histBs.netaBs)} Bs hist.)` : ''}`,
+    '',
+    '*POSICIÓN HOY*',
+    S.bimoneda !== false ? `• En ${curLabel()}: ${fmtCur(cajaUsdReal)} | En ${secSym()}: ${fmtSec(cajaVesReal)} (${pctUsd}% ${curLabel()} / ${pctVes}% ${secSym()})` : `• En caja/bancos: ${fmtCur(caja)}`,
+    `• Inventario: ${U(inv)} | Por cobrar: ${U(r.por_cobrar)} | Por pagar: ${U(r.por_pagar)}`,
+    loans.loansPayUsd > 0.01 ? `• Préstamos por pagar: -${U(loans.loansPayUsd)}` : '',
+    loans.loansRecUsd > 0.01 ? `• Préstamos por cobrar: ${U(loans.loansRecUsd)}` : '',
+    `• Capital del negocio: ${U(caja + inv + r.por_cobrar + loans.loansRecUsd - r.por_pagar - loans.loansPayUsd)}`
+  ];
+  window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.filter(Boolean).join('\n'))}`, '_blank');
+}
+
+async function exportFullReportXlsx(from, to) {
+  const [r, accs, stock, set, loans, salesRows, expRows, cxcRows] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    q(db.from('cuentas_saldo').select('name,balance,currency').eq('active', true).order('id')),
+    q(db.from('stock_actual').select('valor_usd')),
+    q(db.from('settings').select('business_name').eq('id', 1).single()).catch(() => ({})),
+    loadLoansBalances(),
+    q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd,due_date').gte('sale_date', from).lte('sale_date', to).order('id')),
+    q(db.from('expenses').select('expense_date,description,amount,currency,amount_usd,status,expense_types(name),accounts(name)').gte('expense_date', from).lte('expense_date', to).neq('status', 'anulado').order('expense_date')),
+    q(db.from('ventas_resumen').select('id,sale_date,due_date,customer,total_usd,paid_usd').eq('status', 'pendiente').order('sale_date'))
+  ]);
+  const sueldos = Number(r.sueldos || 0), showSueldos = sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
+  const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos - sueldos;
+  const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesReal = accs.filter(a => a.currency !== 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const caja = cajaUsdReal + (S.rate ? cajaVesReal / S.rate : 0);
+  const inv = stock.reduce((a, x) => a + +x.valor_usd, 0);
+  const cc = curCode(), sc = secSym();
+  const resumenRows = [
+    ['ESTADO DE RESULTADOS Y POSICIÓN', set?.business_name || 'Mi negocio'],
+    ['Período', `${from} al ${to}`],
+    ['Tasa actual', S.bimoneda !== false && S.rate ? Number(S.rate) : 'Moneda única'],
+    [],
+    ['Concepto', `Monto (${cc})`],
+    ['Ingresos por ventas (sin IVA)', Number(r.ingresos || 0)],
+    ['Costo de lo vendido', Number(r.costo_ventas || 0)],
+    ['Utilidad bruta', Number(bruta || 0)],
+    ['Gastos operativos', Number(r.gastos || 0)],
+    ...(showSueldos ? [['Sueldos / Nómina', Number(sueldos || 0)]] : []),
+    ['Utilidad neta', Number(neta || 0)],
+    ['IVA cobrado', Number(r.iva || 0)],
+    ['Compras del período', Number(r.compras || 0)],
+    [],
+    ['POSICIÓN HOY', `Monto (${cc})`],
+    ['Dinero en cuentas', Number(caja || 0)],
+    ['Inventario (a costo)', Number(inv || 0)],
+    ['Por cobrar a clientes', Number(r.por_cobrar || 0)],
+    ...(loans.loansRecUsd > 0.01 ? [['Préstamos otorgados (por cobrar)', Number(loans.loansRecUsd)]] : []),
+    ['Por pagar a proveedores', -Number(r.por_pagar || 0)],
+    ...(loans.loansPayUsd > 0.01 ? [['Préstamos bancarios / por pagar', -Number(loans.loansPayUsd)]] : []),
+    ['Capital del negocio', Number(caja + inv + r.por_cobrar + loans.loansRecUsd - r.por_pagar - loans.loansPayUsd)]
+  ];
+  const ventasSheet = [
+    ['Nro', 'Fecha', 'Documento', 'Estado', 'Cliente', `Total ${cc}`, 'Tasa', `Total ${sc} Hist.`, `Pagado ${cc}`, `Pendiente ${cc}`],
+    ...salesRows.map(x => {
+      const tot = Number(x.total_usd || 0), pd = Number(x.paid_usd || 0), rt = Number(x.exchange_rate || 0);
+      return [x.id, x.sale_date, x.doc_type, x.status, x.customer || 'Cliente general', tot, rt, Math.round(tot * rt * 100) / 100, pd, Math.max(0, Math.round((tot - pd) * 100) / 100)];
+    })
+  ];
+  const prodsSheet = [
+    ['Producto', `Ingreso ${cc}`, `Utilidad ${cc}`, 'Margen %'],
+    ...(r.top_productos || []).map(x => {
+      const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0);
+      return [x.name || '', Math.round(ing * 100) / 100, Math.round(ut * 100) / 100, ing > 0 ? Math.round((ut / ing) * 1000) / 10 : 0];
+    })
+  ];
+  const gastosSheet = [
+    ['Fecha', 'Tipo', 'Descripción', 'Cuenta', 'Moneda', 'Monto original', `Monto ${cc}`],
+    ...expRows.map(e => [e.expense_date, e.expense_types?.name || 'General', e.description || '', e.accounts?.name || '', e.currency || cc, Number(e.amount || 0), Number(e.amount_usd || 0)])
+  ];
+  const cxcSheet = [
+    ['Venta #', 'Fecha', 'Vence', 'Cliente', `Total ${cc}`, `Pagado ${cc}`, `Por cobrar ${cc}`],
+    ...cxcRows.map(x => [x.id, x.sale_date, x.due_date || '', x.customer || 'Cliente general', Number(x.total_usd || 0), Number(x.paid_usd || 0), Math.max(0, Math.round((Number(x.total_usd || 0) - Number(x.paid_usd || 0)) * 100) / 100)])
+  ];
+  await exportExcelSheets(`reporte_${from}_${to}.xlsx`, [
+    {name: 'Resumen', rows: resumenRows},
+    {name: 'Ventas', rows: ventasSheet},
+    {name: 'Productos', rows: prodsSheet},
+    {name: 'Gastos', rows: gastosSheet},
+    {name: 'Por cobrar', rows: cxcSheet}
+  ]);
+}
+
+async function exportVentasCsv(from, to) {
+  const rows = await q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd').gte('sale_date', from).lte('sale_date', to).order('id'));
+  const csv = [`Nro,Fecha,Documento,Estado,Cliente,Total ${curCode()},Tasa,Total ${secSym()} Historico,Pagado ${curCode()}`, ...rows.map(x => [x.id, x.sale_date, x.doc_type, x.status, '"' + (x.customer || 'Cliente general').replace(/"/g, '""') + '"', x.total_usd, x.exchange_rate, (x.total_usd * x.exchange_rate).toFixed(2), x.paid_usd].join(','))].join('\n');
+  downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `ventas_${from}_${to}.csv`);
+}
+
+async function exportProductosCsv(from, to, topProds = null) {
+  const rows = topProds || (await q(db.rpc('reporte_resumen', {p_from: from, p_to: to}))).top_productos || [];
+  if (!rows.length) return toast('No hay productos vendidos en este período', true);
+  const csv = [`Producto,Ingreso ${curCode()},Utilidad ${curCode()},Margen %`, ...rows.map(x => {
+    const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0), mg = ing > 0 ? (ut / ing * 100) : 0;
+    return ['"' + String(x.name || '').replace(/"/g, '""') + '"', ing.toFixed(2), ut.toFixed(2), mg.toFixed(1)].join(',');
+  })].join('\n');
+  downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `rentabilidad_productos_${from}_${to}.csv`);
+}
+
+// ---------- Vistas individuales de reportes ----------
+async function viewRepResultados() {
+  const [from, to] = rpRange();
+  const [r, histBs] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    calcHistoricalBs(from, to)
+  ]);
+  const sueldos = Number(r.sueldos || 0), showSueldos = sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
+  const bruta = r.ingresos - r.costo_ventas, neta = bruta - r.gastos - sueldos, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
+  const mn = r.ingresos > 0 ? neta / r.ingresos * 100 : 0;
   const U = (n) => fmtCur(n), sg = (n) => n >= 0 ? 'pos' : 'neg';
-  const L = (a, b, c = '') => `<div class="rl ${c}"><span>${a}</span><b>${b}</b></div>`;
   const LB = (a, usdStr, bsVal, c = '') => `<div class="rl ${c}"><span>${a}</span><b>${usdStr}${histBs.ok ? `<small class="mut" style="display:block;font-weight:600">${fmt(bsVal)} Bs hist.</small>` : ''}</b></div>`;
 
-  // Exposición cambiaria (qué porcentaje de la caja positiva está en USD vs Bs)
-  const posUsd = Math.max(0, cajaUsdReal), posVesUsd = Math.max(0, cajaVesInUsd), posTot = posUsd + posVesUsd;
-  const pctUsd = posTot > 0 ? Math.round(posUsd / posTot * 100) : 0;
-  const pctVes = posTot > 0 ? 100 - pctUsd : 0;
-  const loss5 = posVesUsd > 0 ? posVesUsd - (posVesUsd / 1.05) : 0;
-  const loss10 = posVesUsd > 0 ? posVesUsd - (posVesUsd / 1.10) : 0;
-
-  const MV = {cobro: 'Cobros', anulacion: 'Anulaciones', pago: 'Pagos de compras', gasto: 'Gastos', transferencia: 'Transferencias', ajuste: 'Ajustes', aporte: 'Aportes de capital', retiro: 'Retiros del dueño', nomina: 'Nómina', adelanto: 'Adelantos', reembolso: 'Reembolsos', prestamo: 'Préstamos'}, mvA = {};
-  mv.forEach(m => { const n = m.accounts?.name || '?', a = mvA[n] || (mvA[n] = {cur: m.accounts?.currency, k: {}, net: 0}), k = MV[m.kind] || m.kind; a.k[k] = (a.k[k] || 0) + +m.amount; a.net += +m.amount; });
-  const cajaMov = `<div class="card"><h2>Movimiento de caja del período</h2>${Object.entries(mvA).map(([n, a]) => `<div class="mvb"><b>${esc(n)}</b>${Object.entries(a.k).map(([k, v]) => L(k, (v >= 0 ? '+' : '') + money(v, a.cur))).join('')}${L('Variación', money(a.net, a.cur), 'tot ' + sg(a.net))}</div>`).join('') || '<p class="mut">Sin movimientos de dinero en este período.</p>'}</div>`;
-  const B = (lab, val, max, right) => `<div class="bl"><div class="rl" style="border:0;padding:.2rem 0"><span>${esc(lab)}</span><b>${right}</b></div><div class="bar w"><i style="width:${max > 0 ? Math.max(2, val / max * 100) : 0}%"></i></div></div>`;
-  const maxG = Math.max(0, ...r.gastos_por_tipo.map(x => +x.total)), maxP = Math.max(0, ...r.top_productos.map(x => +x.ingreso)), maxD = Math.max(0, ...r.por_dia.map(x => +x.total));
-
-  $('#view').innerHTML = `<div class="chips sub" id="rpR">${Object.entries(RANGES).map(([k, v]) => `<button data-k="${k}" class="${k === RP.k ? 'on' : ''}">${v}</button>`).join('')}</div>
-  ${RP.k === 'rango' ? `<div class="card"><div class="grid"><label>Desde<input id="rpF" type="date" value="${from}"></label><label>Hasta<input id="rpT" type="date" value="${to}"></label><button class="btn" id="rpGo">Ver</button></div></div>` : ''}
-  <div class="card stack" style="padding:.8rem 1rem">
-    <div class="title-row">
-      <span class="mut">Período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b></span>
-      <button class="lnk" id="rpWa">Compartir por WhatsApp</button>
-    </div>
-    <div class="row" style="margin:0">
-      <button class="btn" id="rpXlsx">Exportar Excel (.xlsx)</button>
-      <button class="btn ghost" id="rpCsv">Ventas (CSV)</button>
-      <button class="btn ghost" id="rpProdCsv">Productos (CSV)</button>
-    </div>
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat"><span>Ventas (sin IVA)</span><b>${U(r.ingresos)}</b><span>${r.num_ventas} ${r.num_ventas === 1 ? 'venta' : 'ventas'}</span></div>
+    <div class="stat ${neta < 0 ? 'bad' : ''}"><span>Utilidad neta</span><b class="${sg(neta)}">${U(neta)}</b><span>Margen neto ${fmt(mn, 0)}%</span></div>
   </div>
-
-  <div class="card"><h2>Resultado del período</h2>
+  <div class="card">
+    <div class="title-row" style="margin-bottom:.35rem">
+      <h2 style="margin:0">Resultado del período</h2>
+      <small class="mut">${dmy(from)} – ${dmy(to)}</small>
+    </div>
     ${LB('Ingresos por ventas (sin IVA)', U(r.ingresos), histBs.ingresosBs)}
     ${LB('Costo de lo vendido', '-' + U(r.costo_ventas), -histBs.costoBs)}
     ${LB('Utilidad bruta', U(bruta) + ' (' + fmt(mb, 0) + '%)', histBs.brutaBs, sg(bruta))}
     ${LB('Gastos operativos', '-' + U(r.gastos), -histBs.gastosBs)}
     ${showSueldos ? LB('Sueldos / Nómina', '-' + U(sueldos), -histBs.sueldosBs) : ''}
     ${LB('Utilidad neta', U(neta), histBs.netaBs, 'tot ' + sg(neta))}
-    <p class="mut" style="margin-bottom:0">${r.num_ventas} ventas | Ticket promedio ${U(r.num_ventas ? r.ingresos / r.num_ventas : 0)}<br>
+    <p class="mut" style="margin-bottom:0">Ticket promedio: <b>${U(r.num_ventas ? r.ingresos / r.num_ventas : 0)}</b><br>
       IVA cobrado (no es ganancia): ${U(r.iva)} | Compras del período: ${U(r.compras)}
       ${histBs.ok ? '<br><small>Los <b>Bs hist.</b> usan la tasa exacta del día de cada operación (no cambian si sube el dólar mañana).</small>' : ''}</p>
   </div>
+  <div class="row">
+    <button type="button" class="btn" id="rpResXlsx">Exportar Excel (.xlsx)</button>
+    <button type="button" class="btn ghost" id="rpResWa" data-nodelay="1">Compartir WhatsApp</button>
+  </div>`;
+  bindRpPeriodBar();
+  $('#rpResXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
+  $('#rpResWa').onclick = () => run(() => shareFullReportWhatsApp(from, to));
+}
 
-  <div class="card"><h2>Ventas vs. Cobranza efectiva</h2>
-    ${L('Vendido en el período (total)', U(vendidoPerUsd))}
-    ${L(`Ya cobrado de estas ventas${vendidoPerUsd > 0.01 ? ` (${pctCobroMismo}%)` : ''}`, U(cobroMismoPerUsd), cobroMismoPerUsd > 0.01 ? 'pos' : '')}
-    ${L('Quedó a crédito de este período', U(creditoGenPerUsd), creditoGenPerUsd > 0.01 ? 'neg' : '')}
-    ${cobroPrevPerUsd > 0.01 ? L('Cobrado de fechas anteriores', '+' + U(cobroPrevPerUsd), 'pos') : ''}
-    ${L('Total cobrado efectivo en el período', U(cobrosPerUsd), 'tot ' + (cobrosPerUsd > 0.01 ? 'pos' : ''))}
-    ${vendidoPerUsd > 0.01 ? `<div class="bar w" style="margin:.45rem 0 .25rem"><i style="width:${pctCobroMismo}%"></i></div>` : ''}
+async function viewRepCobranza() {
+  const [from, to] = rpRange();
+  const c = await loadCobranzaData(from, to);
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat"><span>Vendido (período)</span><b>${U(c.vendidoPerUsd)}</b><span>${dmy(from)} – ${dmy(to)}</span></div>
+    <div class="stat"><span>Cobro efectivo</span><b class="pos">${U(c.cobrosPerUsd)}</b><span>Efectividad: ${c.pctEfectividad}%</span></div>
+  </div>
+  <div class="card">
+    <h2>Ventas vs. Cobranza efectiva</h2>
+    ${repRow('Vendido en el período (total)', U(c.vendidoPerUsd))}
+    ${repRow(`Ya cobrado de estas ventas${c.vendidoPerUsd > 0.01 ? ` (${c.pctCobroMismo}%)` : ''}`, U(c.cobroMismoPerUsd), c.cobroMismoPerUsd > 0.01 ? 'pos' : '')}
+    ${repRow('Quedó a crédito de este período', U(c.creditoGenPerUsd), c.creditoGenPerUsd > 0.01 ? 'neg' : '')}
+    ${c.cobroPrevPerUsd > 0.01 ? repRow('Cobrado de fechas anteriores', '+' + U(c.cobroPrevPerUsd), 'pos') : ''}
+    ${repRow('Total cobrado efectivo en el período', U(c.cobrosPerUsd), 'tot ' + (c.cobrosPerUsd > 0.01 ? 'pos' : ''))}
+    ${c.vendidoPerUsd > 0.01 ? `<div class="bar w" style="margin:.45rem 0 .25rem"><i style="width:${c.pctCobroMismo}%"></i></div>` : ''}
     <p class="mut" style="margin:.35rem 0 0;font-size:.84rem">
-      ${vendidoPerUsd > 0.01
-        ? `Efectividad de cobro del período: <b>${pctEfectividad}%</b> (${pctCobroMismo}% de las ventas de este período ya entró a tus cuentas${cobroPrevPerUsd > 0.01 ? ` más ${U(cobroPrevPerUsd)} recuperados de fechas anteriores` : ''}).`
-        : (cobroPrevPerUsd > 0.01 ? `Todo el ingreso efectivo del período corresponde a cobranza de ventas de fechas anteriores.` : 'Sin ventas ni cobros registrados en este período.')}
-      ${cobradoDespuesUsd > 0.01 ? `<br>De lo fiado en este período, ya cobraste <b>${U(cobradoDespuesUsd)}</b> en fechas posteriores y aún quedan <b>${U(creditoPendHoyUsd)}</b> pendientes hoy.` : ''}
+      ${c.vendidoPerUsd > 0.01
+        ? `Efectividad de cobro del período: <b>${c.pctEfectividad}%</b> (${c.pctCobroMismo}% de las ventas de este período ya entró a tus cuentas${c.cobroPrevPerUsd > 0.01 ? ` más ${U(c.cobroPrevPerUsd)} recuperados de fechas anteriores` : ''}).`
+        : (c.cobroPrevPerUsd > 0.01 ? 'Todo el ingreso efectivo del período corresponde a cobranza de ventas de fechas anteriores.' : 'Sin ventas ni cobros registrados en este período.')}
+      ${c.cobradoDespuesUsd > 0.01 ? `<br>De lo fiado en este período, ya cobraste <b>${U(c.cobradoDespuesUsd)}</b> en fechas posteriores y aún quedan <b>${U(c.creditoPendHoyUsd)}</b> pendientes hoy.` : ''}
     </p>
   </div>
+  ${c.creditoPendHoyUsd > 0.01 ? '<div class="row"><button type="button" class="btn ghost" id="rpGoCxc" data-nodelay="1">Ver cuentas por cobrar &rsaquo;</button></div>' : ''}`;
+  bindRpPeriodBar();
+  if ($('#rpGoCxc')) $('#rpGoCxc').onclick = () => { SUB.ven = 'cobrar'; go('ventas'); };
+}
 
-  <div class="card"><h2>Cobros del período por método</h2>
-    ${byMethod.length ? byMethod.map(m => B(
+async function viewRepMetodos() {
+  const [from, to] = rpRange();
+  const c = await loadCobranzaData(from, to);
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="card">
+    <div class="title-row" style="margin-bottom:.35rem">
+      <h2 style="margin:0">Cobros del período por método</h2>
+      <small class="mut">${dmy(from)} – ${dmy(to)}</small>
+    </div>
+    ${c.byMethod.length ? c.byMethod.map(m => repBar(
       `${m.name} (${m.count})`,
-      m.usd, maxMet,
+      m.usd, c.maxMet,
       U(m.usd) + (m.origVes ? ` · ${fmt(m.origVes)} Bs` : '')
-    )).join('') + L('Total cobrado en el período', U(cobrosPerUsd), 'tot') : '<p class="mut">Sin cobros de ventas registrados en este período.</p>'}
-  </div>
+    )).join('') + repRow('Total cobrado en el período', U(c.cobrosPerUsd), 'tot') : '<p class="mut">Sin cobros de ventas registrados en este período.</p>'}
+  </div>`;
+  bindRpPeriodBar();
+}
 
-  <div class="card"><h2>Dinero disponible${S.bimoneda !== false ? ' y exposición cambiaria' : ''}</h2>
-    ${L('Total consolidado hoy', U(caja), 'tot')}
-    ${S.bimoneda !== false ? `${L(`En cuentas ${esc(curLabel())} (protegido)`, fmtCur(cajaUsdReal))}
-    ${L(`En cuentas ${esc(secSym())} (expuesto)`, fmtSec(cajaVesReal) + (S.rate ? ` (≈ ${fmtCur(cajaVesInUsd)} hoy)` : ''))}
+async function viewRepDinero() {
+  const accs = await q(db.from('cuentas_saldo').select('name,balance,currency').eq('active', true).order('id'));
+  const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesReal = accs.filter(a => a.currency !== 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesInUsd = S.rate ? cajaVesReal / S.rate : 0;
+  const caja = cajaUsdReal + cajaVesInUsd;
+  const posUsd = Math.max(0, cajaUsdReal), posVesUsd = Math.max(0, cajaVesInUsd), posTot = posUsd + posVesUsd;
+  const pctUsd = posTot > 0 ? Math.round(posUsd / posTot * 100) : 0, pctVes = posTot > 0 ? 100 - pctUsd : 0;
+  const loss5 = posVesUsd > 0 ? posVesUsd - (posVesUsd / 1.05) : 0;
+  const loss10 = posVesUsd > 0 ? posVesUsd - (posVesUsd / 1.10) : 0;
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `
+  <div class="card">
+    <h2>Dinero disponible${S.bimoneda !== false ? ' y exposición cambiaria' : ''}</h2>
+    ${repRow('Total consolidado hoy', U(caja), 'tot')}
+    ${S.bimoneda !== false ? `${repRow(`En cuentas ${esc(curLabel())} (protegido)`, fmtCur(cajaUsdReal))}
+    ${repRow(`En cuentas ${esc(secSym())} (expuesto)`, fmtSec(cajaVesReal) + (S.rate ? ` (≈ ${fmtCur(cajaVesInUsd)} hoy)` : ''))}
     ${posTot > 0 ? `<div class="fx-bar" title="${pctUsd}% ${esc(curLabel())} / ${pctVes}% ${esc(secSym())}"><i style="width:${pctUsd}%"></i></div>
       <div class="title-row" style="margin:.25rem 0 .6rem"><small class="pos"><b>${pctUsd}% en ${esc(curLabel())}</b></small><small class="${pctVes >= 50 ? 'warn' : 'mut'}"><b>${pctVes}% en ${esc(secSym())}</b></small></div>` : ''}` : ''}
     ${loss10 > 0.5 ? `<p class="mut" style="margin:0 0 .6rem">Si la tasa sube <b>+5%</b> tus Bs pierden <b>${U(loss5)}</b> de poder de compra; si sube <b>+10%</b> pierden <b>${U(loss10)}</b>.</p>` : ''}
-    ${accs.map(a => L(esc(a.name), money(a.balance, a.currency))).join('')}
+    ${accs.map(a => repRow(esc(a.name), money(a.balance, a.currency))).join('') || '<p class="mut">No hay cuentas activas.</p>'}
   </div>
+  <div class="row"><button type="button" class="btn ghost" id="rpGoAccs" data-nodelay="1">Administrar cuentas &rsaquo;</button></div>`;
+  $('#rpGoAccs').onclick = () => { SUB.fin = 'cuentas'; go('finanzas'); };
+}
 
-  ${cajaMov}
+async function viewRepFlujo() {
+  const [from, to] = rpRange();
+  const mv = await q(db.from('account_movements').select('kind,amount,accounts(name,currency)').gte('created_at', from + 'T00:00:00-04:00').lte('created_at', to + 'T23:59:59-04:00'));
+  const MV = {cobro: 'Cobros', anulacion: 'Anulaciones', pago: 'Pagos de compras', gasto: 'Gastos', transferencia: 'Transferencias', ajuste: 'Ajustes', aporte: 'Aportes de capital', retiro: 'Retiros del dueño', nomina: 'Nómina', adelanto: 'Adelantos', reembolso: 'Reembolsos', prestamo: 'Préstamos'};
+  const mvA = {};
+  mv.forEach(m => {
+    const n = m.accounts?.name || '?', a = mvA[n] || (mvA[n] = {cur: m.accounts?.currency, k: {}, net: 0}), k = MV[m.kind] || m.kind;
+    a.k[k] = (a.k[k] || 0) + +m.amount; a.net += +m.amount;
+  });
+  const sg = (n) => n >= 0 ? 'pos' : 'neg';
 
-  <div class="card"><h2>Posición del negocio</h2>${L('Dinero en cuentas', U(caja))}${L('Inventario (a costo)', U(inv))}${L('Por cobrar a clientes', U(r.por_cobrar))}${loansRecUsd > 0.01 ? L('Préstamos otorgados (por cobrar)', U(loansRecUsd)) : ''}${L('Por pagar a proveedores', '-' + U(r.por_pagar))}${loansPayUsd > 0.01 ? L('Préstamos bancarios / por pagar', '-' + U(loansPayUsd)) : ''}
-    ${L('Capital del negocio', U(caja + inv + r.por_cobrar + loansRecUsd - r.por_pagar - loansPayUsd), 'tot ' + sg(caja + inv + r.por_cobrar + loansRecUsd - r.por_pagar - loansPayUsd))}</div>
-  <div class="card"><h2>Gastos por tipo</h2>${r.gastos_por_tipo.map(x => B(x.tipo + (x.fijo ? ' (fijo)' : ''), +x.total, maxG, U(+x.total))).join('') || '<p class="mut">Sin gastos en este período.</p>'}
-    ${pe ? `<p class="mut">Punto de equilibrio: para cubrir tus gastos fijos (${U(fijos)}) con tu margen de ${fmt(mb, 0)}% necesitas vender unos <b>${U(pe)}</b> en este período.</p>` : ''}</div>
-  <div class="card"><h2>Rentabilidad por categoría</h2>${byCat.map(x => {
-    const mgC = x.rev > 0 ? Math.round(x.gain / x.rev * 100) : 0;
-    return B(x.name, x.rev, maxCat, `${U(x.rev)} · gana ${U(x.gain)} (${mgC}%)`);
-  }).join('') || '<p class="mut">Sin ventas en este período.</p>'}</div>
-  <div class="card"><h2>Más vendidos</h2>${r.top_productos.map(x => B(x.name, +x.ingreso, maxP, U(+x.ingreso) + ' | gana ' + U(x.utilidad))).join('') || '<p class="mut">Sin ventas en este período.</p>'}</div>
-  <div class="card"><h2>Ventas por día</h2>${r.por_dia.length ? `<div class="dayb" id="rpDayChart">${r.por_dia.map(x => `<i data-day="${x.dia}" data-val="${x.total}" style="height:${Math.max(3, +x.total / maxD * 100)}%" title="${dmy(x.dia)}: ${fmtCur(x.total)}"></i>`).join('')}</div>
-    <p class="mut" id="rpDayInfo">${dmy(r.por_dia[0].dia)} a ${dmy(r.por_dia[r.por_dia.length - 1].dia)} · Toca una barra para ver el detalle.</p>` : '<p class="mut">Sin ventas en este período.</p>'}</div>`;
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="card">
+    <div class="title-row" style="margin-bottom:.35rem">
+      <h2 style="margin:0">Movimiento de caja del período</h2>
+      <small class="mut">${dmy(from)} – ${dmy(to)}</small>
+    </div>
+    ${Object.entries(mvA).map(([n, a]) => `<div class="mvb"><b>${esc(n)}</b>${Object.entries(a.k).map(([k, v]) => repRow(k, (v >= 0 ? '+' : '') + money(v, a.cur))).join('')}${repRow('Variación', money(a.net, a.cur), 'tot ' + sg(a.net))}</div>`).join('') || '<p class="mut">Sin movimientos de dinero en este período.</p>'}
+  </div>`;
+  bindRpPeriodBar();
+}
 
-  $('#rpR').onclick = (e) => { const b = e.target.closest('button'); if (b) { RP.k = b.dataset.k; render(); } };
+async function viewRepPosicion() {
+  const [from, to] = rpRange();
+  const [r, accs, stock, loans] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    q(db.from('cuentas_saldo').select('balance,currency').eq('active', true)),
+    q(db.from('stock_actual').select('valor_usd')),
+    loadLoansBalances()
+  ]);
+  const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesReal = accs.filter(a => a.currency !== 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const caja = cajaUsdReal + (S.rate ? cajaVesReal / S.rate : 0);
+  const inv = stock.reduce((a, x) => a + +x.valor_usd, 0);
+  const cap = caja + inv + r.por_cobrar + loans.loansRecUsd - r.por_pagar - loans.loansPayUsd;
+  const U = (n) => fmtCur(n), sg = (n) => n >= 0 ? 'pos' : 'neg';
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+
+  $('#view').innerHTML = `
+  <div class="stats">
+    <div class="stat"><span>Activos totales</span><b>${U(caja + inv + r.por_cobrar + loans.loansRecUsd)}</b><span>Caja + inventario + por cobrar</span></div>
+    <div class="stat ${cap < 0 ? 'bad' : ''}"><span>Capital del negocio</span><b class="${sg(cap)}">${U(cap)}</b><span>${showBs ? fmtSec(cap * S.rate) : 'Patrimonio neto hoy'}</span></div>
+  </div>
+  <div class="card">
+    <h2>Posición del negocio (hoy)</h2>
+    ${repRow('Dinero en cuentas', U(caja))}
+    ${repRow('Inventario (a costo)', U(inv))}
+    ${repRow('Por cobrar a clientes', U(r.por_cobrar))}
+    ${loans.loansRecUsd > 0.01 ? repRow('Préstamos otorgados (por cobrar)', U(loans.loansRecUsd)) : ''}
+    ${repRow('Por pagar a proveedores', '-' + U(r.por_pagar))}
+    ${loans.loansPayUsd > 0.01 ? repRow('Préstamos bancarios / por pagar', '-' + U(loans.loansPayUsd)) : ''}
+    ${repRow('Capital del negocio', U(cap), 'tot ' + sg(cap))}
+  </div>
+  <div class="row">
+    <button type="button" class="btn ghost" id="rpPosWa" data-nodelay="1">Compartir WhatsApp</button>
+    <button type="button" class="btn ghost" id="rpPosXlsx">Exportar Excel (.xlsx)</button>
+  </div>`;
+  $('#rpPosWa').onclick = () => run(() => shareFullReportWhatsApp(from, to));
+  $('#rpPosXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
+}
+
+async function viewRepGastos() {
+  const [from, to] = rpRange();
+  const r = await q(db.rpc('reporte_resumen', {p_from: from, p_to: to}));
+  const list = r.gastos_por_tipo || [];
+  const maxG = Math.max(0, ...list.map(x => +x.total));
+  const fijos = list.filter(x => x.fijo).reduce((a, x) => a + +x.total, 0);
+  const vars = list.filter(x => !x.fijo).reduce((a, x) => a + +x.total, 0);
+  const bruta = r.ingresos - r.costo_ventas, mb = r.ingresos > 0 ? bruta / r.ingresos * 100 : 0;
+  const pe = mb > 0 && fijos > 0 ? fijos / (mb / 100) : 0;
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat bad"><span>Total gastos</span><b>${U(r.gastos)}</b><span>${dmy(from)} – ${dmy(to)}</span></div>
+    <div class="stat"><span>Fijos vs. Variables</span><b>${U(fijos)}</b><span>Variables: ${U(vars)}</span></div>
+  </div>
+  <div class="card">
+    <h2>Gastos por tipo</h2>
+    ${list.map(x => repBar(x.tipo + (x.fijo ? ' (fijo)' : ''), +x.total, maxG, U(+x.total))).join('') || '<p class="mut">Sin gastos en este período.</p>'}
+    ${pe ? `<p class="mut" style="margin-bottom:0">Equilibrio del período (gastos fijos pagados): necesitas vender unos <b>${U(pe)}</b> con tu margen de ${fmt(mb, 0)}%.</p>` : ''}
+  </div>
+  <div class="row">
+    <button type="button" class="btn ghost" id="rpGGoEq" data-nodelay="1">Ir a Libro de equilibrio &rsaquo;</button>
+    <button type="button" class="btn ghost" id="rpGGoFin" data-nodelay="1">Ver gastos en Finanzas &rsaquo;</button>
+  </div>`;
+  bindRpPeriodBar();
+  $('#rpGGoEq').onclick = () => { SUB.rep = 'equilibrio'; render(); };
+  $('#rpGGoFin').onclick = () => { SUB.fin = 'gastos'; go('finanzas'); };
+}
+
+async function viewRepProductos() {
+  const [from, to] = rpRange();
+  const [r, catSales, prodsCat, catsList] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    q(db.from('sales').select('id,subtotal_usd,discount_usd,total_usd,sale_date,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
+    q(db.from('products').select('id,category_id,avg_cost_usd,manual_cost_usd')),
+    q(db.from('product_categories').select('id,name'))
+  ]);
+  const catNameById = new Map(catsList.map(c => [Number(c.id), c.name]));
+  const prodMetaMap = new Map(prodsCat.map(p => [Number(p.id), p]));
+  const catSaleMap = new Map(catSales.map(s => [Number(s.id), s]));
+  const byCatMap = {};
+  const catSaleIds = catSales.map(s => s.id);
+  for (let i = 0; i < catSaleIds.length; i += 150) {
+    const chunk = catSaleIds.slice(i, i + 150);
+    const its = await q(db.from('sale_items').select('sale_id,product_id,quantity,unit_price_usd,unit_cost_usd').in('sale_id', chunk));
+    its.forEach(it => {
+      const s = catSaleMap.get(Number(it.sale_id));
+      const ratio = Number(s?.subtotal_usd || 0) > 0 ? Math.max(0, 1 - Number(s.discount_usd || 0) / Number(s.subtotal_usd || 1)) : 1;
+      const p = prodMetaMap.get(Number(it.product_id));
+      const cname = (p?.category_id != null && catNameById.get(Number(p.category_id))) || 'Sin categoría';
+      const qn = Number(it.quantity || 0);
+      const rev = qn * Number(it.unit_price_usd || 0) * ratio;
+      const cost = qn * Number(it.unit_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
+      const bucket = byCatMap[cname] || (byCatMap[cname] = {name: cname, rev: 0, gain: 0});
+      bucket.rev += rev; bucket.gain += (rev - cost);
+    });
+  }
+  const byCat = Object.values(byCatMap).sort((a, b) => b.rev - a.rev);
+  const maxCat = Math.max(0, ...byCat.map(x => x.rev));
+  const topP = r.top_productos || [];
+  const maxP = Math.max(0, ...topP.map(x => +x.ingreso));
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="card">
+    <h2>Más vendidos</h2>
+    ${topP.map(x => repBar(x.name, +x.ingreso, maxP, U(+x.ingreso) + ' | gana ' + U(x.utilidad))).join('') || '<p class="mut">Sin ventas en este período.</p>'}
+  </div>
+  <div class="card">
+    <h2>Rentabilidad por categoría</h2>
+    ${byCat.map(x => {
+      const mgC = x.rev > 0 ? Math.round(x.gain / x.rev * 100) : 0;
+      return repBar(x.name, x.rev, maxCat, `${U(x.rev)} · gana ${U(x.gain)} (${mgC}%)`);
+    }).join('') || '<p class="mut">Sin ventas en este período.</p>'}
+  </div>
+  <div class="row">
+    <button type="button" class="btn ghost" id="rpPrCsv">Productos (CSV)</button>
+    <button type="button" class="btn ghost" id="rpPrXlsx">Exportar Excel (.xlsx)</button>
+  </div>`;
+  bindRpPeriodBar();
+  $('#rpPrCsv').onclick = () => run(() => exportProductosCsv(from, to, topP));
+  $('#rpPrXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
+}
+
+async function viewRepDiario() {
+  const [from, to] = rpRange();
+  const r = await q(db.rpc('reporte_resumen', {p_from: from, p_to: to}));
+  const days = r.por_dia || [];
+  const maxD = Math.max(0, ...days.map(x => +x.total));
+  const totD = days.reduce((s, x) => s + Number(x.total || 0), 0);
+  const avgD = days.length ? totD / days.length : 0;
+  const bestD = days.reduce((b, x) => (!b || Number(x.total) > Number(b.total)) ? x : b, null);
+  const U = (n) => fmtCur(n);
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat"><span>Promedio diario</span><b>${U(avgD)}</b><span>${days.length} ${days.length === 1 ? 'día con ventas' : 'días con ventas'}</span></div>
+    <div class="stat"><span>Mejor día</span><b class="pos">${bestD ? U(bestD.total) : U(0)}</b><span>${bestD ? dmy(bestD.dia) : 'Sin ventas'}</span></div>
+  </div>
+  <div class="card">
+    <h2>Ventas por día</h2>
+    ${days.length ? `<div class="dayb" id="rpDayChart">${days.map(x => `<i data-day="${x.dia}" data-val="${x.total}" style="height:${Math.max(3, +x.total / (maxD || 1) * 100)}%" title="${dmy(x.dia)}: ${fmtCur(x.total)}"></i>`).join('')}</div>
+      <p class="mut" id="rpDayInfo">${dmy(days[0].dia)} a ${dmy(days[days.length - 1].dia)} · Toca una barra para ver el detalle.</p>` : '<p class="mut">Sin ventas en este período.</p>'}
+  </div>
+  ${days.length ? `<div class="card"><h2>Detalle diario</h2><div class="scroll"><table><thead><tr><th>Fecha</th><th class="n">Vendido (${esc(curLabel())})</th>${S.bimoneda !== false && S.rate ? `<th class="n">Equiv. (${esc(secSym())})</th>` : ''}</tr></thead><tbody>
+    ${days.slice().reverse().map(x => `<tr><td>${dmy(x.dia)}</td><td class="n"><b>${U(x.total)}</b></td>${S.bimoneda !== false && S.rate ? `<td class="n mut">${fmtSec(Number(x.total || 0) * S.rate)}</td>` : ''}</tr>`).join('')}
+  </tbody></table></div></div>` : ''}
+  <div class="row"><button type="button" class="btn ghost" id="rpDayCsv">Exportar Ventas (CSV)</button></div>`;
+  bindRpPeriodBar();
   if ($('#rpDayChart')) {
     $('#rpDayChart').onclick = (e) => {
       const b = e.target.closest('i[data-day]'); if (!b) return;
@@ -342,105 +648,225 @@ async function viewReportes() {
       $('#rpDayInfo').innerHTML = `<b>${dmy(b.dataset.day)}</b>: <b>${U(v)}</b>${S.bimoneda !== false && S.rate ? ' (' + fmtSec(v * S.rate) + ')' : ''}`;
     };
   }
-  $('#rpWa').onclick = () => {
-    const lines = [
-      `*ESTADO DE RESULTADOS — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
-      `Período: ${dmy(from)} al ${dmy(to)}${S.rate ? ' | Tasa hoy: ' + fmt(S.rate, 4) + ' ' + secSym() + '/' + curLabel() : ''}`,
-      '',
-      `• Ingresos (sin IVA): ${U(r.ingresos)}${histBs.ok ? ` (${fmt(histBs.ingresosBs)} Bs hist.)` : ''}`,
-      `• Costo vendido: -${U(r.costo_ventas)}`,
-      `• Utilidad bruta: ${U(bruta)} (${fmt(mb, 0)}%)`,
-      `• Gastos: -${U(r.gastos)}`,
-      showSueldos ? `• Sueldos / Nómina: -${U(sueldos)}` : '',
-      `*• Utilidad neta: ${U(neta)}*${histBs.ok ? ` (${fmt(histBs.netaBs)} Bs hist.)` : ''}`,
-      '',
-      '*POSICIÓN HOY*',
-      S.bimoneda !== false ? `• En ${curLabel()}: ${fmtCur(cajaUsdReal)} | En ${secSym()}: ${fmtSec(cajaVesReal)} (${pctUsd}% ${curLabel()} / ${pctVes}% ${secSym()})` : `• En caja/bancos: ${fmtCur(caja)}`,
-      `• Inventario: ${U(inv)} | Por cobrar: ${U(r.por_cobrar)} | Por pagar: ${U(r.por_pagar)}`,
-      loansPayUsd > 0.01 ? `• Préstamos por pagar: -${U(loansPayUsd)}` : '',
-      loansRecUsd > 0.01 ? `• Préstamos por cobrar: ${U(loansRecUsd)}` : '',
-      `• Capital del negocio: ${U(caja + inv + r.por_cobrar + loansRecUsd - r.por_pagar - loansPayUsd)}`
-    ];
-    window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.filter(Boolean).join('\n'))}`, '_blank');
-  };
-  $('#rpXlsx').onclick = () => run(async () => {
-    const [salesRows, expRows, cxcRows] = await Promise.all([
-      q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd,due_date').gte('sale_date', from).lte('sale_date', to).order('id')),
-      q(db.from('expenses').select('expense_date,description,amount,currency,amount_usd,status,expense_types(name),accounts(name)').gte('expense_date', from).lte('expense_date', to).neq('status', 'anulado').order('expense_date')),
-      q(db.from('ventas_resumen').select('id,sale_date,due_date,customer,total_usd,paid_usd').eq('status', 'pendiente').order('sale_date'))
-    ]);
-    const cc = curCode(), sc = secSym();
-    const resumenRows = [
-      ['ESTADO DE RESULTADOS Y POSICIÓN', set?.business_name || 'Mi negocio'],
-      ['Período', `${from} al ${to}`],
-      ['Tasa actual', S.bimoneda !== false && S.rate ? Number(S.rate) : 'Moneda única'],
-      [],
-      ['Concepto', `Monto (${cc})`],
-      ['Ingresos por ventas (sin IVA)', Number(r.ingresos || 0)],
-      ['Costo de lo vendido', Number(r.costo_ventas || 0)],
-      ['Utilidad bruta', Number(bruta || 0)],
-      ['Gastos operativos', Number(r.gastos || 0)],
-      ...(showSueldos ? [['Sueldos / Nómina', Number(sueldos || 0)]] : []),
-      ['Utilidad neta', Number(neta || 0)],
-      ['IVA cobrado', Number(r.iva || 0)],
-      ['Compras del período', Number(r.compras || 0)],
-      [],
-      ['POSICIÓN HOY', `Monto (${cc})`],
-      ['Dinero en cuentas', Number(caja || 0)],
-      ['Inventario (a costo)', Number(inv || 0)],
-      ['Por cobrar a clientes', Number(r.por_cobrar || 0)],
-      ...(loansRecUsd > 0.01 ? [['Préstamos otorgados (por cobrar)', Number(loansRecUsd)]] : []),
-      ['Por pagar a proveedores', -Number(r.por_pagar || 0)],
-      ...(loansPayUsd > 0.01 ? [['Préstamos bancarios / por pagar', -Number(loansPayUsd)]] : []),
-      ['Capital del negocio', Number(caja + inv + r.por_cobrar + loansRecUsd - r.por_pagar - loansPayUsd)]
-    ];
-    const ventasSheet = [
-      ['Nro', 'Fecha', 'Documento', 'Estado', 'Cliente', `Total ${cc}`, 'Tasa', `Total ${sc} Hist.`, `Pagado ${cc}`, `Pendiente ${cc}`],
-      ...salesRows.map(x => {
-        const tot = Number(x.total_usd || 0), pd = Number(x.paid_usd || 0), rt = Number(x.exchange_rate || 0);
-        return [x.id, x.sale_date, x.doc_type, x.status, x.customer || 'Cliente general', tot, rt, Math.round(tot * rt * 100) / 100, pd, Math.max(0, Math.round((tot - pd) * 100) / 100)];
-      })
-    ];
-    const prodsSheet = [
-      ['Producto', `Ingreso ${cc}`, `Utilidad ${cc}`, 'Margen %'],
-      ...(r.top_productos || []).map(x => {
-        const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0);
-        return [x.name || '', Math.round(ing * 100) / 100, Math.round(ut * 100) / 100, ing > 0 ? Math.round((ut / ing) * 1000) / 10 : 0];
-      })
-    ];
-    const gastosSheet = [
-      ['Fecha', 'Tipo', 'Descripción', 'Cuenta', 'Moneda', 'Monto original', `Monto ${cc}`],
-      ...expRows.map(e => [e.expense_date, e.expense_types?.name || 'General', e.description || '', e.accounts?.name || '', e.currency || cc, Number(e.amount || 0), Number(e.amount_usd || 0)])
-    ];
-    const cxcSheet = [
-      ['Venta #', 'Fecha', 'Vence', 'Cliente', `Total ${cc}`, `Pagado ${cc}`, `Por cobrar ${cc}`],
-      ...cxcRows.map(x => [x.id, x.sale_date, x.due_date || '', x.customer || 'Cliente general', Number(x.total_usd || 0), Number(x.paid_usd || 0), Math.max(0, Math.round((Number(x.total_usd || 0) - Number(x.paid_usd || 0)) * 100) / 100)])
-    ];
-    await exportExcelSheets(`reporte_${from}_${to}.xlsx`, [
-      {name: 'Resumen', rows: resumenRows},
-      {name: 'Ventas', rows: ventasSheet},
-      {name: 'Productos', rows: prodsSheet},
-      {name: 'Gastos', rows: gastosSheet},
-      {name: 'Por cobrar', rows: cxcSheet}
-    ]);
-  });
-  $('#rpCsv').onclick = () => run(async () => {
-    const rows = await q(db.from('ventas_resumen').select('id,sale_date,doc_type,status,customer,total_usd,exchange_rate,paid_usd').gte('sale_date', from).lte('sale_date', to).order('id'));
-    const csv = [`Nro,Fecha,Documento,Estado,Cliente,Total ${curCode()},Tasa,Total ${secSym()} Historico,Pagado ${curCode()}`,  ...rows.map(x => [x.id, x.sale_date, x.doc_type, x.status, '"' + (x.customer || 'Cliente general').replace(/"/g, '""') + '"', x.total_usd, x.exchange_rate, (x.total_usd * x.exchange_rate).toFixed(2), x.paid_usd].join(','))].join('\n');
-    downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `ventas_${from}_${to}.csv`);
-  });
-  $('#rpProdCsv').onclick = () => {
-    const rows = r.top_productos || [];
-    if (!rows.length) return toast('No hay productos vendidos en este período', true);
-    const csv = [`Producto,Ingreso ${curCode()},Utilidad ${curCode()},Margen %`, ...rows.map(x => {
-      const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0), mg = ing > 0 ? (ut / ing * 100) : 0;
-      return ['"' + String(x.name || '').replace(/"/g, '""') + '"', ing.toFixed(2), ut.toFixed(2), mg.toFixed(1)].join(',');
-    })].join('\n');
-    downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `rentabilidad_productos_${from}_${to}.csv`);
-  };
-  if ($('#rpGo')) $('#rpGo').onclick = () => { RP.from = $('#rpF').value; RP.to = $('#rpT').value; render(); };
+  $('#rpDayCsv').onclick = () => run(() => exportVentasCsv(from, to));
 }
 
+// ---------- Hub de Reportes en Cuadrados (estilo Configuración) ----------
+const REP_MAP = {
+  resultados: {title: 'Estado de resultados', fn: viewRepResultados},
+  evolucion: {title: 'Evolución mensual', fn: viewEvolucionMensual},
+  equilibrio: {title: 'Libro de equilibrio', fn: viewEquilibrio},
+  gastos: {title: 'Gastos por tipo', fn: viewRepGastos},
+  cobranza: {title: 'Ventas vs. Cobranza', fn: viewRepCobranza},
+  metodos: {title: 'Cobros por método', fn: viewRepMetodos},
+  productos: {title: 'Productos y categorías', fn: viewRepProductos},
+  diario: {title: 'Ventas por día', fn: viewRepDiario},
+  dinero: {title: 'Dinero y divisas', fn: viewRepDinero},
+  flujo: {title: 'Movimiento de caja', fn: viewRepFlujo},
+  posicion: {title: 'Posición y capital', fn: viewRepPosicion}
+};
+
+async function viewReportesHub() {
+  if (SUB.rep === 'resumen') SUB.rep = 'resultados';
+  const cur = SUB.rep || 'menu';
+
+  if (cur !== 'menu' && REP_MAP[cur]) {
+    await REP_MAP[cur].fn();
+    $('#view').insertAdjacentHTML('afterbegin', `
+      <div class="title-row" style="margin-bottom:.75rem">
+        <h1 class="pt">${esc(REP_MAP[cur].title)}</h1>
+        <button type="button" class="lnk" id="repBack" data-nodelay="1">&lsaquo; Reportes</button>
+      </div>`);
+    $('#repBack').onclick = () => { SUB.rep = 'menu'; render(); };
+    return;
+  }
+
+  SUB.rep = 'menu';
+  const [from, to] = rpRange();
+  const [r, accs, stock, loans] = await Promise.all([
+    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
+    q(db.from('cuentas_saldo').select('balance,currency').eq('active', true)),
+    q(db.from('stock_actual').select('valor_usd')),
+    loadLoansBalances()
+  ]);
+  const sueldos = Number(r.sueldos || 0);
+  const bruta = r.ingresos - r.costo_ventas;
+  const neta = bruta - r.gastos - sueldos;
+  const mg = r.ingresos > 0 ? Math.round(neta / r.ingresos * 100) : 0;
+  const cajaUsdReal = accs.filter(a => a.currency === 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesReal = accs.filter(a => a.currency !== 'USD').reduce((s, a) => s + Number(a.balance || 0), 0);
+  const cajaVesInUsd = S.rate ? cajaVesReal / S.rate : 0;
+  const caja = cajaUsdReal + cajaVesInUsd;
+  const inv = stock.reduce((a, x) => a + +x.valor_usd, 0);
+  const cap = caja + inv + r.por_cobrar + loans.loansRecUsd - r.por_pagar - loans.loansPayUsd;
+  const posTot = Math.max(0, cajaUsdReal) + Math.max(0, cajaVesInUsd);
+  const pctUsd = posTot > 0 ? Math.round(Math.max(0, cajaUsdReal) / posTot * 100) : 0;
+  const U = (n) => fmtCur(n);
+
+  const GROUPS = [
+    {
+      title: 'Resultados y Tendencias',
+      items: [
+        {
+          k: 'resultados',
+          name: 'Estado de resultados',
+          desc: 'Ingresos, costo, gastos y utilidad neta',
+          val: U(neta),
+          valCls: neta < 0 ? 'neg' : 'pos',
+          tag: r.ingresos > 0 ? `${mg}% margen` : 'Período',
+          ico: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'
+        },
+        {
+          k: 'evolucion',
+          name: 'Evolución mensual',
+          desc: 'Comparativa de 3, 6 o 12 meses',
+          val: 'Mes a mes',
+          valCls: '',
+          tag: 'Gráficas',
+          ico: '<path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/>'
+        },
+        {
+          k: 'equilibrio',
+          name: 'Libro de equilibrio',
+          desc: 'Meta de ventas, histórico y simulador',
+          val: 'Punto eq.',
+          valCls: '',
+          tag: 'Simulador',
+          ico: '<path d="M12 3v18M4 7h16M6 7l-3 7h6l-3-7zm12 0l-3 7h6l-3-7z"/>'
+        },
+        {
+          k: 'gastos',
+          name: 'Gastos por tipo',
+          desc: 'Fijos y variables del período',
+          val: U(r.gastos),
+          valCls: r.gastos > 0 ? 'neg' : '',
+          tag: `${(r.gastos_por_tipo || []).length} tipos`,
+          ico: '<path d="M20.59 13.41l-7.17 7.17a2 2 0 01-2.83 0L2 12V2h10l8.59 8.59a2 2 0 010 2.82z"/><circle cx="7" cy="7" r="1.5"/>'
+        }
+      ]
+    },
+    {
+      title: 'Ventas y Cobranza',
+      items: [
+        {
+          k: 'cobranza',
+          name: 'Ventas vs. Cobranza',
+          desc: 'Facturado, fiado y cobro efectivo',
+          val: U(r.ingresos),
+          valCls: '',
+          tag: 'Flujo real',
+          ico: '<path d="M2 7h20v12H2z"/><path d="M2 11h20M16 15h2"/>'
+        },
+        {
+          k: 'metodos',
+          name: 'Cobros por método',
+          desc: 'Efectivo, Pago Móvil, Zelle y punto',
+          val: `${r.num_ventas} ${r.num_ventas === 1 ? 'venta' : 'ventas'}`,
+          valCls: '',
+          tag: 'Desglose',
+          ico: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>'
+        },
+        {
+          k: 'productos',
+          name: 'Productos y categorías',
+          desc: 'Más vendidos y margen por categoría',
+          val: `${(r.top_productos || []).length} prod.`,
+          valCls: '',
+          tag: 'Ranking',
+          ico: '<path d="M3 7l9-4 9 4v10l-9 4-9-4z"/><path d="M3 7l9 4 9-4M12 11v10"/>'
+        },
+        {
+          k: 'diario',
+          name: 'Ventas por día',
+          desc: 'Gráfica diaria interactiva',
+          val: `${(r.por_dia || []).length} ${(r.por_dia || []).length === 1 ? 'día' : 'días'}`,
+          valCls: '',
+          tag: 'Barras',
+          ico: '<path d="M4 19V5M4 19h16M8 15v-4M13 15V8M18 15v-6"/>'
+        }
+      ]
+    },
+    {
+      title: 'Dinero y Patrimonio',
+      items: [
+        {
+          k: 'dinero',
+          name: S.bimoneda !== false ? 'Dinero y divisas' : 'Dinero disponible',
+          desc: S.bimoneda !== false ? 'Saldos y exposición cambiaria' : 'Saldos actuales por cuenta',
+          val: U(caja),
+          valCls: '',
+          tag: S.bimoneda !== false && posTot > 0 ? `${pctUsd}% ${curLabel()}` : `${accs.length} ctas.`,
+          ico: '<path d="M3 10l9-6 9 6M4 10h16v9H4zM8 14v5M12 14v5M16 14v5"/>'
+        },
+        {
+          k: 'flujo',
+          name: 'Movimiento de caja',
+          desc: 'Entradas y salidas por cuenta',
+          val: RANGES[RP.k] || 'Período',
+          valCls: '',
+          tag: 'Por cuenta',
+          ico: '<path d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4"/>'
+        },
+        {
+          k: 'posicion',
+          name: 'Posición y capital',
+          desc: 'Activos, inventario, deudas y patrimonio neto hoy',
+          val: U(cap),
+          valCls: cap < 0 ? 'neg' : 'pos',
+          tag: 'Hoy',
+          ico: '<circle cx="12" cy="12" r="9"/><path d="M12 3v9l6 6"/>'
+        }
+      ]
+    }
+  ];
+
+  $('#view').innerHTML = `
+    <div style="margin-bottom:.65rem">
+      <h1 class="pt" style="margin:0 0 .15rem">Reportes</h1>
+      <p class="mut" style="margin:0;font-size:.86rem">Toca cualquier cuadro para abrir ese reporte sin tener que bajar.</p>
+    </div>
+    ${rpPeriodBarHtml(from, to)}
+    <div class="stack" style="gap:.95rem" id="repHub">
+      ${GROUPS.map(g => `<section class="stack" style="gap:.45rem">
+        <h2 class="sec" style="margin:.15rem 0 0">${esc(g.title)}</h2>
+        <div class="rep-grid">
+          ${g.items.map(it => `<button type="button" class="rep-tile" data-rep="${it.k}" data-nodelay="1">
+            <div class="rep-tile-top">
+              <span class="rep-ico">${repIco(it.ico)}</span>
+              <span class="badge" style="font-size:.66rem">${esc(it.tag)}</span>
+            </div>
+            <b class="rep-tile-name">${esc(it.name)}</b>
+            <small class="mut rep-tile-desc">${esc(it.desc)}</small>
+            <div class="rep-tile-val ${it.valCls || ''}">${esc(it.val)}</div>
+          </button>`).join('')}
+        </div>
+      </section>`).join('')}
+    </div>
+    <div class="card stack" style="margin-top:1rem;padding:.85rem 1rem;gap:.6rem">
+      <div class="title-row">
+        <span class="mut" style="font-size:.84rem">Exportar período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b></span>
+        <button type="button" class="lnk" id="rpHubWa" data-nodelay="1" style="font-size:.84rem">WhatsApp</button>
+      </div>
+      <div class="row" style="margin:0">
+        <button type="button" class="btn" id="rpHubXlsx">Excel completo (.xlsx)</button>
+        <button type="button" class="btn ghost" id="rpHubCsv">Ventas CSV</button>
+        <button type="button" class="btn ghost" id="rpHubProdCsv">Productos CSV</button>
+      </div>
+    </div>`;
+
+  bindRpPeriodBar();
+  $('#repHub').onclick = (e) => {
+    const b = e.target.closest('[data-rep]');
+    if (!b) return;
+    SUB.rep = b.dataset.rep;
+    render();
+  };
+  $('#rpHubWa').onclick = () => run(() => shareFullReportWhatsApp(from, to));
+  $('#rpHubXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
+  $('#rpHubCsv').onclick = () => run(() => exportVentasCsv(from, to));
+  $('#rpHubProdCsv').onclick = () => run(() => exportProductosCsv(from, to, r.top_productos || []));
+}
+const viewReportes = viewReportesHub;
 
 // ---------- Evolución mensual (Ventas - Costo - Gastos - Sueldos = Utilidad con gráficas individuales) ----------
 const EV = {months: 6};

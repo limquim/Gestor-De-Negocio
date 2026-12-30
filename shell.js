@@ -235,6 +235,7 @@ views.mas = async () => {
     const b = e.target.closest('[data-go]');
     if (!b) return;
     if (b.dataset.go === 'configuracion') SUB.cfg = 'menu';
+    if (b.dataset.go === 'contabilidad') SUB.rep = 'menu';
     if (b.dataset.go === 'directorios') { SUB.dir = 'menu'; if (typeof DIR_STATE !== 'undefined') DIR_STATE.hubQ = ''; }
   }, true);
   if ($('#mSrvProds')) $('#mSrvProds').onclick = () => { SUB.inv = 'productos'; go('inventario'); };
@@ -292,7 +293,7 @@ views.finanzas = page('Finanzas', async () => {
   }
   await withSubs('fin', subs, fns)();
 });
-views.contabilidad = page('Reportes', withSubs('rep', {resumen: 'Resumen', evolucion: 'Evolución mensual', equilibrio: 'Equilibrio'}, {resumen: viewReportes, evolucion: viewEvolucionMensual, equilibrio: viewEquilibrio}));
+views.contabilidad = viewReportesHub;
 views.directorios = viewDirectorios;
 views.configuracion = viewConfiguracion;
 
@@ -386,6 +387,12 @@ document.addEventListener('click', (e) => {
     if (tab === 'directorios' && SUB.dir && SUB.dir !== 'menu') {
       SUB.dir = 'menu';
       if (typeof DIR_STATE !== 'undefined') DIR_STATE.q = '';
+      armGuard();
+      render();
+      return;
+    }
+    if (tab === 'contabilidad' && SUB.rep && SUB.rep !== 'menu') {
+      SUB.rep = 'menu';
       armGuard();
       render();
       return;

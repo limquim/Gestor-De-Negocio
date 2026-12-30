@@ -284,7 +284,7 @@ async function viewInicio() {
         </div>
       </div>`);
 
-    $('#capGoRep').onclick = () => { closeSheet(); SUB.rep = 'resumen'; go('contabilidad'); };
+    $('#capGoRep').onclick = () => { closeSheet(); SUB.rep = 'posicion'; go('contabilidad'); };
     $('#capGoAp').onclick = () => { closeSheet(); go('apertura'); };
   };
 
