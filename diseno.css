@@ -450,3 +450,7 @@ button.rate-chip-btn:active{transform:scale(.985)}
 .rep-row-tap:active{background:color-mix(in srgb,var(--pri) 14%,var(--card))}
 .rep-tap-hint{display:block;font-size:.72rem;color:var(--pri);font-weight:600;margin-top:.06rem}
 .rep-tot-row td{border-top:2px solid var(--line);border-bottom:0;background:var(--bg);font-weight:800;font-size:.88rem;padding-top:.62rem;padding-bottom:.62rem}
+
+/* Creación rápida inline de productos/ingredientes en Producción (v4.40) */
+.qp-inline{padding:.75rem .85rem;border-radius:12px;background:color-mix(in srgb,var(--pri) 6%,var(--card));border:1px solid color-mix(in srgb,var(--pri) 34%,var(--line));gap:.55rem}
+.fp-create-opt{border-style:dashed;border-color:color-mix(in srgb,var(--pri) 45%,var(--line));background:color-mix(in srgb,var(--pri) 5%,var(--card))}

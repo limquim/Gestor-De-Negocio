@@ -9,18 +9,22 @@ const orderBatchTxt = (o) => (o && Number(o.batch_size) > 0)
   : '';
 
 async function prData() {
-  const [products, recipes, stock, units] = await Promise.all([
+  const [products, recipes, stock, units, cats, taxes] = await Promise.all([
     db.from('products').select('id,sku,name,unit,category_id,manual_cost_usd,auto_cost_usd,avg_cost_usd,sale_price_usd,min_stock,tax_id,is_service,is_combo,track_inventory,units_per_pack,pack_name,pack_price_usd,expiry_date,image_url,product_categories(name,sells_regularly)').eq('active', true).order('name')
       .then(r => r.error ? q(db.from('products').select('id,name,unit,avg_cost_usd,sale_price_usd,is_service').eq('active', true).order('name')) : r.data)
       .then(list => list.filter(p => !p.is_combo)),
     q(db.from('recipes').select('*, recipe_items(product_id, quantity)').eq('active', true).order('name')),
     q(db.from('stock_actual').select('product_id,stock')),
-    db.from('units').select('symbol,name,kind,factor_to_base').eq('active', true).order('factor_to_base', {ascending: false}).then(r => r.error ? [] : (r.data || []))
+    db.from('units').select('symbol,name,kind,factor_to_base').eq('active', true).order('factor_to_base', {ascending: false}).then(r => r.error ? [] : (r.data || [])),
+    db.from('product_categories').select('id,name,sells_regularly').eq('active', true).order('name').then(r => r.error ? [] : (r.data || [])),
+    db.from('taxes').select('id,name,percent,is_default').eq('active', true).order('id').then(r => r.error ? [] : (r.data || []))
   ]);
   return {
     products,
     recipes,
     units,
+    cats,
+    taxes,
     pm: Object.fromEntries(products.map(p => [p.id, p])),
     um: Object.fromEntries(units.map(u => [u.symbol, u])),
     st: Object.fromEntries(stock.map(s => [s.product_id, Number(s.stock)]))
@@ -60,8 +64,159 @@ function searchProdMatches(products, query, mode = 'manufacture', limit = 6) {
   return {shown: hits.slice(0, limit), total: hits.length};
 }
 
+// Creación rápida inline de producto terminado o ingrediente sin salir de Producción
+function hasExactProdName(products, query) {
+  const t = normTxt(String(query || '').trim());
+  if (!t) return false;
+  return (products || []).some(p => normTxt(p.name || '') === t);
+}
+
+function guessQuickUnit(name, mode, unitSyms) {
+  const has = (u) => unitSyms.includes(u);
+  const txt = normTxt(String(name || ''));
+  if (mode === 'material') {
+    if (/\b(ml|cc|mililitro)/.test(txt) && has('ml')) return 'ml';
+    if (/\b(litro|litros|lt|galon|\d+\s*l)\b/.test(txt) && has('L')) return 'L';
+    if (/\b(gramo|gramos|\d+\s*g)\b/.test(txt) && has('g')) return 'g';
+    if (/\b(kilo|kg|kilogramo)\b/.test(txt) && has('kg')) return 'kg';
+    if (/\b(envase|tapa|botella|etiqueta|caja|bolsa|frasco|pote|galonera)\b/.test(txt) && has('und')) return 'und';
+    return has('kg') ? 'kg' : has('L') ? 'L' : (has('und') ? 'und' : (unitSyms[0] || 'und'));
+  }
+  return has('und') ? 'und' : (has('L') ? 'L' : (unitSyms[0] || 'und'));
+}
+
+function openInlineQuickProduct({containerEl, mode = 'manufacture', prefill = '', D, onCreated, onCancel}) {
+  if (!containerEl || !D) return;
+  const isMat = mode === 'material';
+  const cats = D.cats || [];
+  const units = D.units || [];
+  const taxes = D.taxes || [];
+  const unitSyms = [...new Set([...units.map(u => u.symbol), 'und', 'L', 'ml', 'kg', 'g', 'paq'].filter(Boolean))];
+  const defUnit = guessQuickUnit(prefill, mode, unitSyms);
+
+  // Elegir categoría predeterminada según sea producto terminado (vendible) o insumo/materia prima
+  const defCat = isMat
+    ? (cats.find(c => c.sells_regularly === false && /materia|insumo/i.test(normTxt(c.name || '')))
+      || cats.find(c => c.sells_regularly === false)
+      || cats[0] || null)
+    : (cats.find(c => c.sells_regularly !== false && /terminad|venta|product/i.test(normTxt(c.name || '')))
+      || cats.find(c => c.sells_regularly !== false)
+      || cats[0] || null);
+  const defTax = taxes.find(t => t.is_default) || taxes[0] || null;
+  const sortedCats = [...cats].sort((a, b) => {
+    const aRaw = a.sells_regularly === false ? 1 : 0;
+    const bRaw = b.sells_regularly === false ? 1 : 0;
+    if (aRaw !== bRaw) return isMat ? (bRaw - aRaw) : (aRaw - bRaw);
+    return String(a.name || '').localeCompare(String(b.name || ''), 'es');
+  });
+
+  containerEl.innerHTML = `<div class="qp-inline stack">
+    <div class="title-row" style="gap:.4rem">
+      <b style="font-size:.88rem">${isMat ? 'Crear ingrediente / insumo en inventario' : 'Crear producto terminado en inventario'}</b>
+      <button type="button" class="lnk qp-cancel" data-nodelay="1" style="padding:0 .2rem;font-size:.82rem">Cancelar</button>
+    </div>
+    <label style="margin:0">Nombre<input type="text" class="qp-name" value="${esc(String(prefill || '').trim())}" placeholder="${isMat ? 'Ej: Fragancia Coco, Ácido cítrico' : 'Ej: Desinfectante Coco 1L'}" autocomplete="off"></label>
+    <div class="grid" style="gap:.5rem">
+      <label style="margin:0">Unidad<select class="qp-unit">${unitSyms.map(u => `<option value="${esc(u)}" ${u === defUnit ? 'selected' : ''}>${esc(u)}</option>`).join('')}</select></label>
+      ${sortedCats.length ? `<label style="margin:0">Categoría<select class="qp-cat">${sortedCats.map(c => `<option value="${c.id}" ${defCat && Number(c.id) === Number(defCat.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>` : ''}
+      ${isMat
+        ? `<label style="margin:0">Costo ref. (${esc(curLabel())})<input type="number" class="qp-cost" step="0.0001" min="0" placeholder="0.00 (opcional)"></label>`
+        : `<label style="margin:0">Precio venta (${esc(curLabel())})<input type="number" class="qp-price" step="0.01" min="0" placeholder="0.00 (opcional)"></label>`}
+    </div>
+    ${isMat
+      ? `<label class="chk" style="margin:0"><input type="checkbox" class="qp-track" checked> <span>Controlar stock en inventario <small class="mut">(desmárcalo para insumos como agua)</small></span></label>`
+      : `<small class="mut" style="display:block;line-height:1.3">Se guardará en Inventario. Puedes dejar el precio en 0 y definirlo luego al ver el costo de la fórmula.</small>`}
+    <div class="row0" style="gap:.45rem;justify-content:flex-end">
+      <button type="button" class="btn ghost qp-cancel-b" data-nodelay="1" style="min-height:38px;padding:.3rem .75rem;font-size:.84rem">Cancelar</button>
+      <button type="button" class="btn qp-save" data-nodelay="1" style="min-height:38px;padding:.3rem .85rem;font-size:.84rem">${isMat ? 'Crear y agregar' : 'Crear y usar'}</button>
+    </div>
+  </div>`;
+
+  const box = containerEl.querySelector('.qp-inline');
+  const nameInp = box.querySelector('.qp-name');
+  const unitSel = box.querySelector('.qp-unit');
+  const catSel = box.querySelector('.qp-cat');
+  const priceInp = box.querySelector('.qp-price');
+  const costInp = box.querySelector('.qp-cost');
+  const trackChk = box.querySelector('.qp-track');
+  const saveBtn = box.querySelector('.qp-save');
+
+  const closeBox = () => {
+    containerEl.innerHTML = '';
+    if (typeof onCancel === 'function') onCancel();
+  };
+  box.querySelectorAll('.qp-cancel,.qp-cancel-b').forEach(b => { b.onclick = closeBox; });
+
+  const doSave = () => run(async () => {
+    const nm = String(nameInp.value || '').trim();
+    if (!nm) { nameInp.focus(); throw new Error('Escribe el nombre para crear el producto'); }
+    const dup = (D.products || []).find(p => normTxt(p.name || '') === normTxt(nm));
+    if (dup) {
+      toast(`"${dup.name}" ya existe en inventario; lo seleccionamos automáticamente.`);
+      containerEl.innerHTML = '';
+      if (typeof onCreated === 'function') onCreated(dup);
+      return;
+    }
+    const unitVal = unitSel?.value || 'und';
+    const catId = catSel ? (+catSel.value || null) : (defCat ? Number(defCat.id) : null);
+    const trackInv = isMat ? (trackChk ? !!trackChk.checked : true) : true;
+    const manCost = isMat ? Math.max(0, Number(costInp?.value || 0)) : 0;
+    const salePrice = isMat ? 0 : Math.max(0, Number(priceInp?.value || 0));
+
+    const payload = {
+      sku: null,
+      name: nm,
+      category_id: catId,
+      unit: unitVal,
+      manual_cost_usd: manCost,
+      avg_cost_usd: manCost,
+      sale_price_usd: salePrice,
+      min_stock: 0,
+      is_service: false,
+      is_combo: false,
+      track_inventory: trackInv,
+      tax_id: defTax ? Number(defTax.id) : null,
+      active: true
+    };
+    const created = await q(db.from('products').insert(payload).select('*').single());
+    const catObj = cats.find(c => Number(c.id) === Number(created.category_id)) || null;
+    const enriched = {
+      ...created,
+      product_categories: catObj ? {name: catObj.name, sells_regularly: catObj.sells_regularly} : null
+    };
+    D.products.push(enriched);
+    D.products.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'es'));
+    D.pm[enriched.id] = enriched;
+    if (D.st) D.st[enriched.id] = 0;
+
+    containerEl.innerHTML = '';
+    toast(isMat ? `Ingrediente "${enriched.name}" creado en inventario` : `Producto "${enriched.name}" creado en inventario`);
+    if (typeof onCreated === 'function') onCreated(enriched);
+  });
+
+  saveBtn.onclick = doSave;
+  box.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      doSave();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeBox();
+    }
+  });
+  setTimeout(() => {
+    if (nameInp) {
+      nameInp.focus();
+      if (nameInp.value) nameInp.setSelectionRange(nameInp.value.length, nameInp.value.length);
+      if (typeof box.scrollIntoView === 'function') box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    }
+  }, 30);
+}
+
 // Buscador compacto (solo muestra coincidencias al escribir, sin listas desplegables largas)
-function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode = 'manufacture', initialId = null, placeholder = 'Escribe para buscar el producto...', onChange, extraActionHtml = ''}) {
+function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode = 'manufacture', initialId = null, placeholder = 'Escribe para buscar el producto...', onChange, extraActionHtml = '', quickCreateData = null}) {
   if (!wrapEl || !hiddenInput) return {setSelected() {}, refresh() {}, focus() {}};
   let openSearch = !initialId;
 
@@ -73,6 +228,22 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
     if (typeof onChange === 'function') onChange(valid ? pm[valid] : null);
   };
 
+  const openCreator = (prefillText = '') => {
+    if (!quickCreateData) return;
+    const resEl = wrapEl.querySelector('.fp-res');
+    const qcEl = wrapEl.querySelector('.fp-qc');
+    if (resEl) resEl.innerHTML = '';
+    if (!qcEl) return;
+    openInlineQuickProduct({
+      containerEl: qcEl,
+      mode,
+      prefill: prefillText,
+      D: quickCreateData,
+      onCreated: (newP) => setVal(newP.id),
+      onCancel: () => { wrapEl.querySelector('.fp-q')?.focus(); }
+    });
+  };
+
   const paintResults = (query = '') => {
     const resEl = wrapEl.querySelector('.fp-res');
     if (!resEl) return;
@@ -82,8 +253,15 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
       return;
     }
     const {shown, total} = searchProdMatches(products, t, mode, 6);
+    const exact = hasExactProdName(products, t);
+    const createBtnHtml = (quickCreateData && !exact)
+      ? `<button type="button" class="item fp-create-opt" data-fpcreate="1">
+          <span><b>+ Crear "${esc(t)}"</b><small>${mode === 'material' ? 'Guardar nuevo ingrediente en inventario' : 'Guardar nuevo producto terminado en inventario'}</small></span>
+          <span class="badge ok" style="font-size:.7rem">Nuevo</span>
+        </button>`
+      : '';
     if (!shown.length) {
-      resEl.innerHTML = `<small class="mut" style="display:block;padding:.35rem .2rem">Sin ${mode === 'material' ? 'materiales' : 'productos'} que coincidan con esa búsqueda.</small>`;
+      resEl.innerHTML = createBtnHtml || `<small class="mut" style="display:block;padding:.35rem .2rem">Sin ${mode === 'material' ? 'materiales' : 'productos'} que coincidan con esa búsqueda.</small>`;
       return;
     }
     resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-fpid="${p.id}">
@@ -91,7 +269,7 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
         <span class="mut">Elegir</span>
       </button>`).join('') + (total > shown.length
       ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${total - shown.length} más · escribe más letras para afinar</small>`
-      : '');
+      : '') + createBtnHtml;
   };
 
   const paint = () => {
@@ -121,24 +299,35 @@ function mountProductPicker({wrapEl, hiddenInput, products, pm, st = null, mode 
       wrapEl.innerHTML = `<div class="fp-box stack" style="gap:.4rem">
         <div class="row0" style="gap:.4rem">
           <input type="search" class="fp-q" placeholder="${esc(placeholder)}" autocomplete="off" style="flex:1;margin:0">
+          ${quickCreateData ? `<button type="button" class="btn ghost fp-new" data-nodelay="1" style="min-height:42px;padding:.25rem .65rem;font-size:.82rem;white-space:nowrap">+ Nuevo</button>` : ''}
           ${selP ? '<button type="button" class="lnk fp-cancel" style="padding:0 .25rem;font-size:.82rem;white-space:nowrap">Cancelar</button>' : ''}
         </div>
         <div class="list fp-res" style="gap:.35rem"></div>
+        <div class="fp-qc"></div>
       </div>`;
       const qInp = wrapEl.querySelector('.fp-q');
+      const newB = wrapEl.querySelector('.fp-new');
       const cancelB = wrapEl.querySelector('.fp-cancel');
       if (qInp) {
-        qInp.oninput = (e) => paintResults(e.target.value);
+        qInp.oninput = (e) => {
+          const qcEl = wrapEl.querySelector('.fp-qc');
+          if (qcEl && qcEl.innerHTML) qcEl.innerHTML = '';
+          paintResults(e.target.value);
+        };
         qInp.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
             const first = wrapEl.querySelector('.fp-opt');
-            if (first) setVal(+first.dataset.fpid);
+            if (first) { setVal(+first.dataset.fpid); return; }
+            const cr = wrapEl.querySelector('[data-fpcreate]');
+            if (cr) openCreator(qInp.value.trim());
           }
         });
       }
+      if (newB) newB.onclick = () => openCreator(qInp?.value.trim() || '');
       if (cancelB) cancelB.onclick = () => { openSearch = false; paint(); };
       wrapEl.querySelector('.fp-res').onclick = (e) => {
+        if (e.target.closest('[data-fpcreate]')) { openCreator(qInp?.value.trim() || ''); return; }
         const b = e.target.closest('.fp-opt');
         if (b) setVal(+b.dataset.fpid);
       };
@@ -436,8 +625,12 @@ function formulaForm(r, D, copyFrom = null) {
       <div id="fLines" class="stack" style="gap:.5rem"></div>
       <p id="fEmptyMat" class="mut" style="margin:.1rem 0;font-size:.86rem">Busca un material abajo y tócalo para agregarlo a la fórmula.</p>
       <div class="stack" id="fMatSearchW" style="gap:.35rem;padding-top:.15rem">
-        <input id="fMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="margin:0">
+        <div class="row0" style="gap:.4rem">
+          <input id="fMatQ" type="search" placeholder="Buscar material por nombre o código para agregar..." autocomplete="off" style="flex:1;margin:0">
+          <button type="button" class="btn ghost" id="fMatNewBtn" data-nodelay="1" style="min-height:42px;padding:.25rem .65rem;font-size:.82rem;white-space:nowrap">+ Nuevo</button>
+        </div>
         <div class="list fp-res" id="fMatRes" style="gap:.35rem"></div>
+        <div id="fMatQc"></div>
         <small class="mut" style="display:block;line-height:1.35">Acepta subunidades compatibles (<b>g</b>/<b>kg</b>, <b>ml</b>/<b>L</b>). Al escribir la cantidad, pulsa <b>Enter</b> para añadir el siguiente.</small>
       </div>
       <div id="fCost" class="pf-auto-cost" style="display:block;line-height:1.45"></div>
@@ -567,24 +760,11 @@ function formulaForm(r, D, copyFrom = null) {
         <input type="search" class="fm-swap-q" placeholder="Buscar material de reemplazo (ej: otra fragancia o color)..." autocomplete="off" style="flex:1;margin:0">
         <button type="button" class="lnk fm-swap-cancel" style="padding:0 .25rem;font-size:.82rem">Cancelar</button>
       </div>
-      <div class="list fp-res fm-swap-res" style="gap:.3rem"></div>`;
+      <div class="list fp-res fm-swap-res" style="gap:.3rem"></div>
+      <div class="fm-swap-qc"></div>`;
     const qInp = box.querySelector('.fm-swap-q');
     const resEl = box.querySelector('.fm-swap-res');
-    const paintSwap = (query) => {
-      const t = String(query || '').trim();
-      if (!t) { resEl.innerHTML = ''; return; }
-      const {shown, total} = searchProdMatches(products, t, 'material', 6);
-      if (!shown.length) {
-        resEl.innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
-        return;
-      }
-      resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-swpid="${p.id}">
-          <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
-          <span class="mut">Usar</span>
-        </button>`).join('') + (total > shown.length
-        ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>`
-        : '');
-    };
+    const qcEl = box.querySelector('.fm-swap-qc');
     const applySwap = (newPid) => {
       const mp = rowEl.querySelector('[name=mp]');
       if (!mp || !pm[newPid]) return;
@@ -596,12 +776,45 @@ function formulaForm(r, D, copyFrom = null) {
       upd();
       toast(`Material cambiado a "${pm[newPid].name}"`);
     };
-    qInp.oninput = (e) => paintSwap(e.target.value);
+    const openSwapCreate = (prefillTxt) => {
+      resEl.innerHTML = '';
+      openInlineQuickProduct({
+        containerEl: qcEl,
+        mode: 'material',
+        prefill: prefillTxt,
+        D,
+        onCreated: (newP) => applySwap(newP.id),
+        onCancel: () => qInp.focus()
+      });
+    };
+    const paintSwap = (query) => {
+      const t = String(query || '').trim();
+      if (!t) { resEl.innerHTML = ''; return; }
+      const {shown, total} = searchProdMatches(products, t, 'material', 6);
+      const createHtml = !hasExactProdName(products, t)
+        ? `<button type="button" class="item fp-create-opt" data-swcreate="1">
+            <span><b>+ Crear "${esc(t)}"</b><small>Guardar ingrediente nuevo y usarlo aquí</small></span>
+            <span class="badge ok" style="font-size:.7rem">Nuevo</span>
+          </button>`
+        : '';
+      if (!shown.length) {
+        resEl.innerHTML = createHtml || '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+        return;
+      }
+      resEl.innerHTML = shown.map(p => `<button type="button" class="item fp-opt" data-swpid="${p.id}">
+          <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
+          <span class="mut">Usar</span>
+        </button>`).join('') + (total > shown.length
+        ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>`
+        : '') + createHtml;
+    };
+    qInp.oninput = (e) => { if (qcEl.innerHTML) qcEl.innerHTML = ''; paintSwap(e.target.value); };
     qInp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
         const first = resEl.querySelector('[data-swpid]');
-        if (first) applySwap(+first.dataset.swpid);
+        if (first) { applySwap(+first.dataset.swpid); return; }
+        if (resEl.querySelector('[data-swcreate]')) openSwapCreate(qInp.value.trim());
       } else if (e.key === 'Escape') {
         e.preventDefault();
         closeSwapBox(rowEl);
@@ -609,6 +822,7 @@ function formulaForm(r, D, copyFrom = null) {
     });
     box.querySelector('.fm-swap-cancel').onclick = () => closeSwapBox(rowEl);
     resEl.onclick = (e) => {
+      if (e.target.closest('[data-swcreate]')) { openSwapCreate(qInp.value.trim()); return; }
       const b = e.target.closest('[data-swpid]');
       if (b) applySwap(+b.dataset.swpid);
     };
@@ -653,14 +867,32 @@ function formulaForm(r, D, copyFrom = null) {
     return d;
   };
 
+  const openMatQuickCreate = (prefillTxt = '') => {
+    $('#fMatRes').innerHTML = '';
+    openInlineQuickProduct({
+      containerEl: $('#fMatQc'),
+      mode: 'material',
+      prefill: prefillTxt,
+      D,
+      onCreated: (newP) => pickMaterialFromSearch(newP.id),
+      onCancel: () => $('#fMatQ')?.focus()
+    });
+  };
+
   const paintMatSearch = (query = '') => {
     const resEl = $('#fMatRes');
     if (!resEl) return;
     const t = String(query || '').trim();
     if (!t) { resEl.innerHTML = ''; return; }
     const {shown, total} = searchProdMatches(products, t, 'material', 6);
+    const createHtml = !hasExactProdName(products, t)
+      ? `<button type="button" class="item fp-create-opt" data-fcreatem="1">
+          <span><b>+ Crear "${esc(t)}"</b><small>Guardar ingrediente nuevo en inventario y agregarlo</small></span>
+          <span class="badge ok" style="font-size:.7rem">Nuevo</span>
+        </button>`
+      : '';
     if (!shown.length) {
-      resEl.innerHTML = '<small class="mut" style="display:block;padding:.35rem .2rem">Sin materiales que coincidan con esa búsqueda.</small>';
+      resEl.innerHTML = createHtml || '<small class="mut" style="display:block;padding:.35rem .2rem">Sin materiales que coincidan con esa búsqueda.</small>';
       return;
     }
     const existingIds = new Set(lines().map(x => Number(x.product_id)));
@@ -672,13 +904,14 @@ function formulaForm(r, D, copyFrom = null) {
       </button>`;
     }).join('') + (total > shown.length
       ? `<small class="mut" style="display:block;text-align:center;padding:.2rem 0">Hay ${total - shown.length} más · escribe más letras para afinar</small>`
-      : '');
+      : '') + createHtml;
   };
 
   const pickMaterialFromSearch = (pid) => {
     const existingRow = [...document.querySelectorAll('#fLines .fln')].find(l => +l.querySelector('[name=mp]').value === Number(pid));
     $('#fMatQ').value = '';
     $('#fMatRes').innerHTML = '';
+    if ($('#fMatQc')) $('#fMatQc').innerHTML = '';
     if (existingRow) {
       const inp = existingRow.querySelector('[name=mq]');
       if (inp) { inp.focus(); inp.select(); }
@@ -689,18 +922,24 @@ function formulaForm(r, D, copyFrom = null) {
     upd();
   };
 
-  $('#fMatQ').oninput = (e) => paintMatSearch(e.target.value);
+  $('#fMatQ').oninput = (e) => {
+    if ($('#fMatQc')?.innerHTML) $('#fMatQc').innerHTML = '';
+    paintMatSearch(e.target.value);
+  };
   $('#fMatQ').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       const first = $('#fMatRes')?.querySelector('[data-faddm]');
-      if (first) pickMaterialFromSearch(+first.dataset.faddm);
+      if (first) { pickMaterialFromSearch(+first.dataset.faddm); return; }
+      if ($('#fMatRes')?.querySelector('[data-fcreatem]')) openMatQuickCreate($('#fMatQ').value.trim());
     }
   });
   $('#fMatRes').onclick = (e) => {
+    if (e.target.closest('[data-fcreatem]')) { openMatQuickCreate($('#fMatQ').value.trim()); return; }
     const b = e.target.closest('[data-faddm]');
     if (b) pickMaterialFromSearch(+b.dataset.faddm);
   };
+  if ($('#fMatNewBtn')) $('#fMatNewBtn').onclick = () => openMatQuickCreate($('#fMatQ').value.trim());
 
   const checkSameProdWarn = (picked) => {
     const w = $('#fSameProdWarn');
@@ -721,6 +960,7 @@ function formulaForm(r, D, copyFrom = null) {
     pm,
     st,
     mode: 'manufacture',
+    quickCreateData: D,
     initialId: isCopy ? null : (src?.product_id || null),
     placeholder: isCopy ? 'Escribe para buscar el otro producto a fabricar...' : 'Escribe para buscar el producto que se fabrica...',
     onChange: (picked) => {
@@ -767,11 +1007,11 @@ function formulaForm(r, D, copyFrom = null) {
     }
   });
   $('#fForm').addEventListener('input', (e) => {
-    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q')) return;
+    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q') || e.target.closest('.qp-inline')) return;
     upd();
   });
   $('#fForm').addEventListener('change', (e) => {
-    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q')) return;
+    if (e.target.id === 'fMatQ' || e.target.classList.contains('fm-swap-q') || e.target.classList.contains('fp-q') || e.target.closest('.qp-inline')) return;
     upd();
   });
   $('#fForm').onsubmit = (e) => {
@@ -811,7 +1051,8 @@ function formulaForm(r, D, copyFrom = null) {
 
 // ---------- Producir (buscador de fórmulas + soporte para fórmulas por lote base / resultado separado + insumos flexibles) ----------
 async function viewProducir() {
-  const {products, recipes, units, pm, um, st} = await prData();
+  const D = await prData();
+  const {products, recipes, units, pm, um, st} = D;
   const hasRecipes = recipes.length > 0;
   const preRecId = PR_PRE_REC_ID;
   PR_PRE_REC_ID = null;
@@ -879,8 +1120,12 @@ async function viewProducir() {
       <div id="pLines" class="stack" style="gap:.5rem"></div>
 
       <div id="pMatSearchW" class="stack" style="gap:.35rem">
-        <input id="pMatQ" type="search" placeholder="+ Buscar material para agregar a este lote..." autocomplete="off" style="margin:0">
+        <div class="row0" style="gap:.4rem">
+          <input id="pMatQ" type="search" placeholder="+ Buscar material para agregar a este lote..." autocomplete="off" style="flex:1;margin:0">
+          <button type="button" class="btn ghost" id="pMatNewBtn" data-nodelay="1" style="min-height:42px;padding:.25rem .65rem;font-size:.82rem;white-space:nowrap">+ Nuevo</button>
+        </div>
         <div class="list fp-res" id="pMatRes" style="gap:.35rem"></div>
+        <div id="pMatQc"></div>
       </div>
       <div id="pResetW" class="hidden" style="text-align:right">
         <button type="button" class="lnk" id="pResetBtn" style="padding:0;font-size:.82rem">Restablecer insumos según la fórmula</button>
@@ -1319,6 +1564,7 @@ async function viewProducir() {
     pm,
     st,
     mode: 'manufacture',
+    quickCreateData: D,
     initialId: null,
     placeholder: 'Escribe para buscar el producto que se fabrica...',
     onChange: (picked) => {
@@ -1373,12 +1619,34 @@ async function viewProducir() {
     syncView({rescale: true});
   };
 
+  const openPMatCreate = (prefillTxt = '') => {
+    $('#pMatRes').innerHTML = '';
+    openInlineQuickProduct({
+      containerEl: $('#pMatQc'),
+      mode: 'material',
+      prefill: prefillTxt,
+      D,
+      onCreated: (newP) => {
+        $('#pMatQ').value = '';
+        $('#pMatRes').innerHTML = '';
+        addMatToBatch(newP.id);
+      },
+      onCancel: () => $('#pMatQ')?.focus()
+    });
+  };
   $('#pMatQ').oninput = (e) => {
+    if ($('#pMatQc')?.innerHTML) $('#pMatQc').innerHTML = '';
     const t = e.target.value.trim();
     if (!t) { $('#pMatRes').innerHTML = ''; return; }
     const {shown, total} = searchProdMatches(products, t, 'material', 6);
+    const createHtml = !hasExactProdName(products, t)
+      ? `<button type="button" class="item fp-create-opt" data-pcreatem="1">
+          <span><b>+ Crear "${esc(t)}"</b><small>Guardar ingrediente nuevo en inventario y agregarlo</small></span>
+          <span class="badge ok" style="font-size:.7rem">Nuevo</span>
+        </button>`
+      : '';
     if (!shown.length) {
-      $('#pMatRes').innerHTML = '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
+      $('#pMatRes').innerHTML = createHtml || '<small class="mut" style="display:block;padding:.3rem .15rem">Sin materiales con esa búsqueda.</small>';
       return;
     }
     const existingIds = new Set(rows.map(r => Number(r.pid)));
@@ -1388,19 +1656,22 @@ async function viewProducir() {
         <span><b>${esc(p.name)}</b><small>${esc(formatPickerSub(p, 'material', st))}</small></span>
         <span class="${added ? 'badge ok' : 'mut'}" style="${added ? 'font-size:.7rem' : ''}">${added ? 'En lote' : '+ Agregar'}</span>
       </button>`;
-    }).join('') + (total > shown.length ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>` : '');
+    }).join('') + (total > shown.length ? `<small class="mut" style="display:block;text-align:center;padding:.15rem 0">Hay ${total - shown.length} más · escribe más letras</small>` : '') + createHtml;
   };
   $('#pMatQ').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       const first = $('#pMatRes')?.querySelector('[data-paddm]');
-      if (first) { addMatToBatch(+first.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
+      if (first) { addMatToBatch(+first.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; return; }
+      if ($('#pMatRes')?.querySelector('[data-pcreatem]')) openPMatCreate($('#pMatQ').value.trim());
     }
   });
   $('#pMatRes').onclick = (e) => {
+    if (e.target.closest('[data-pcreatem]')) { openPMatCreate($('#pMatQ').value.trim()); return; }
     const b = e.target.closest('[data-paddm]');
     if (b) { addMatToBatch(+b.dataset.paddm); $('#pMatQ').value = ''; $('#pMatRes').innerHTML = ''; }
   };
+  if ($('#pMatNewBtn')) $('#pMatNewBtn').onclick = () => openPMatCreate($('#pMatQ').value.trim());
 
   $('#pLines').addEventListener('input', (e) => {
     if (e.target.name !== 'mq') return;
@@ -1852,6 +2123,7 @@ async function prDetail(o) {
     pm,
     st,
     mode: 'material',
+    quickCreateData: D,
     initialId: null,
     placeholder: 'Escribe para buscar el material...'
   });
