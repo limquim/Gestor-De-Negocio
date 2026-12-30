@@ -442,3 +442,11 @@ button.rate-chip-btn:active{transform:scale(.985)}
   .rep-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:.75rem}
   .rep-grid>.rep-tile:last-child:nth-child(odd){grid-column:auto}
 }
+
+/* Tablas analíticas interactivas con fila TOTAL (v4.39) */
+.rep-tbl th,.rep-tbl td{padding:.52rem .55rem;font-size:.86rem}
+.rep-row-tap{cursor:pointer;transition:background .12s ease}
+.rep-row-tap:hover{background:color-mix(in srgb,var(--pri) 8%,var(--card))}
+.rep-row-tap:active{background:color-mix(in srgb,var(--pri) 14%,var(--card))}
+.rep-tap-hint{display:block;font-size:.72rem;color:var(--pri);font-weight:600;margin-top:.06rem}
+.rep-tot-row td{border-top:2px solid var(--line);border-bottom:0;background:var(--bg);font-weight:800;font-size:.88rem;padding-top:.62rem;padding-bottom:.62rem}

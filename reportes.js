@@ -221,6 +221,311 @@ async function loadCobranzaData(from, to) {
   return {byMethod, maxMet, cobrosPerUsd, cobroMismoPerUsd, cobroPrevPerUsd, vendidoPerUsd, creditoGenPerUsd, creditoPendHoyUsd, cobradoDespuesUsd, pctCobroMismo, pctEfectividad};
 }
 
+function formatUnitSummary(unitMap) {
+  const entries = Object.entries(unitMap || {})
+    .filter(([, v]) => Math.abs(Number(v || 0)) > 0.0004)
+    .sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return '0';
+  if (entries.length === 1) return `${qty(entries[0][1])} ${entries[0][0]}`;
+  if (entries.length === 2) return `${qty(entries[0][1])} ${entries[0][0]} · ${qty(entries[1][1])} ${entries[1][0]}`;
+  return `${qty(entries[0][1])} ${entries[0][0]} · ${qty(entries[1][1])} ${entries[1][0]} +${entries.length - 2}`;
+}
+
+async function loadSalesProductClientAnalytics(from, to) {
+  const [sales, parties, prods, catsList, actRets] = await Promise.all([
+    q(db.from('sales').select('id,customer_id,subtotal_usd,discount_usd,total_usd,sale_date,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
+    db.from('parties').select('id,name,phone').then(r => r.error ? [] : (r.data || [])),
+    db.from('products').select('id,name,sku,unit,category_id,avg_cost_usd,auto_cost_usd,manual_cost_usd,sale_price_usd').then(r => r.error ? q(db.from('products').select('id,name,sku,unit,category_id,avg_cost_usd,manual_cost_usd,sale_price_usd')) : (r.data || [])),
+    db.from('product_categories').select('id,name').then(r => r.error ? [] : (r.data || [])),
+    db.from('sale_returns').select('id,sale_id,return_date,status').gte('return_date', from).lte('return_date', to).eq('status', 'activa').then(r => r.error ? [] : (r.data || []))
+  ]);
+
+  const partyMap = new Map((parties || []).map(p => [Number(p.id), p]));
+  const prodMap = new Map((prods || []).map(p => [Number(p.id), p]));
+  const catMap = new Map((catsList || []).map(c => [Number(c.id), c.name]));
+  const saleMap = new Map((sales || []).map(s => [Number(s.id), s]));
+
+  // Fetch sale_items in chunks of 150
+  const saleIds = sales.map(s => s.id);
+  const allSaleItems = [];
+  for (let i = 0; i < saleIds.length; i += 150) {
+    const chunk = saleIds.slice(i, i + 150);
+    const part = await q(db.from('sale_items').select('sale_id,product_id,custom_name,quantity,unit_price_usd,unit_cost_usd').in('sale_id', chunk));
+    allSaleItems.push(...part);
+  }
+
+  // Fetch active return items in the period and parent sales if outside period
+  const retIds = (actRets || []).map(r => r.id);
+  const retSaleMap = new Map();
+  const retById = new Map((actRets || []).map(r => [Number(r.id), r]));
+  const missingSaleIds = [...new Set((actRets || []).map(r => r.sale_id).filter(id => id != null && !saleMap.has(Number(id))))];
+  if (missingSaleIds.length) {
+    for (let i = 0; i < missingSaleIds.length; i += 150) {
+      const part = await q(db.from('sales').select('id,customer_id,subtotal_usd,discount_usd,total_usd,sale_date').in('id', missingSaleIds.slice(i, i + 150)));
+      part.forEach(s => retSaleMap.set(Number(s.id), s));
+    }
+  }
+  const allRetItems = [];
+  for (let i = 0; i < retIds.length; i += 150) {
+    const part = await db.from('sale_return_items').select('return_id,product_id,quantity,unit_price_usd,unit_cost_usd,restock').in('return_id', retIds.slice(i, i + 150)).then(r => r.error ? [] : (r.data || []));
+    allRetItems.push(...part);
+  }
+
+  const byProd = {};
+  const byClient = {};
+  const byCat = {};
+
+  const getClientMeta = (cid) => {
+    const hasC = cid != null && Number(cid) > 0;
+    const key = hasC ? 'c_' + Number(cid) : 'c_general';
+    const pt = hasC ? partyMap.get(Number(cid)) : null;
+    return {
+      key,
+      customer_id: hasC ? Number(cid) : null,
+      name: pt?.name || (hasC ? ('Cliente #' + cid) : 'Cliente general'),
+      phone: pt?.phone || ''
+    };
+  };
+
+  const ensureClient = (cid) => {
+    const meta = getClientMeta(cid);
+    if (!byClient[meta.key]) {
+      byClient[meta.key] = {
+        ...meta,
+        saleIds: new Set(),
+        unitMap: {},
+        rev: 0,
+        cost: 0,
+        facturado: 0,
+        products: {}
+      };
+    }
+    return byClient[meta.key];
+  };
+
+  // Register every sale under its client (even if a sale had zero items)
+  sales.forEach(s => {
+    const cl = ensureClient(s.customer_id);
+    cl.saleIds.add(Number(s.id));
+    cl.facturado += Number(s.total_usd || 0);
+  });
+
+  const ensureProd = (pid, customName) => {
+    const hasPid = pid != null && Number(pid) > 0;
+    const p = hasPid ? prodMap.get(Number(pid)) : null;
+    const nm = customName || p?.name || (hasPid ? ('Producto #' + pid) : 'Artículo libre');
+    const key = hasPid ? 'p_' + Number(pid) : 'x_' + String(nm).toLowerCase();
+    if (!byProd[key]) {
+      const catId = p?.category_id != null ? String(p.category_id) : 'none';
+      const catName = (p?.category_id != null && catMap.get(Number(p.category_id))) || 'Sin categoría';
+      byProd[key] = {
+        key,
+        product_id: hasPid ? Number(pid) : null,
+        name: nm,
+        sku: p?.sku || '',
+        unit: p?.unit || 'und',
+        category_id: catId,
+        category: catName,
+        qty: 0,
+        rev: 0,
+        cost: 0,
+        saleIds: new Set(),
+        clients: {}
+      };
+    }
+    return byProd[key];
+  };
+
+  const ensureCat = (catId, catName) => {
+    const k = String(catId || 'none');
+    if (!byCat[k]) byCat[k] = {id: k, name: catName || 'Sin categoría', prodKeys: new Set(), unitMap: {}, rev: 0, cost: 0};
+    return byCat[k];
+  };
+
+  const applyLine = ({saleId, customerId, productId, customName, qtyDelta, revDelta, costDelta}) => {
+    const pr = ensureProd(productId, customName);
+    const cl = ensureClient(customerId);
+    const ct = ensureCat(pr.category_id, pr.category);
+
+    pr.qty += qtyDelta;
+    pr.rev += revDelta;
+    pr.cost += costDelta;
+    if (saleId && qtyDelta > 0) pr.saleIds.add(Number(saleId));
+
+    // Product -> Client breakdown
+    if (!pr.clients[cl.key]) {
+      pr.clients[cl.key] = {key: cl.key, customer_id: cl.customer_id, name: cl.name, phone: cl.phone, qty: 0, rev: 0, cost: 0, saleIds: new Set()};
+    }
+    const pc = pr.clients[cl.key];
+    pc.qty += qtyDelta;
+    pc.rev += revDelta;
+    pc.cost += costDelta;
+    if (saleId && qtyDelta > 0) pc.saleIds.add(Number(saleId));
+
+    // Client totals & Client -> Product breakdown
+    cl.rev += revDelta;
+    cl.cost += costDelta;
+    cl.unitMap[pr.unit] = (cl.unitMap[pr.unit] || 0) + qtyDelta;
+    if (!cl.products[pr.key]) {
+      cl.products[pr.key] = {key: pr.key, product_id: pr.product_id, name: pr.name, sku: pr.sku, unit: pr.unit, category: pr.category, qty: 0, rev: 0, cost: 0, saleIds: new Set()};
+    }
+    const cp = cl.products[pr.key];
+    cp.qty += qtyDelta;
+    cp.rev += revDelta;
+    cp.cost += costDelta;
+    if (saleId && qtyDelta > 0) cp.saleIds.add(Number(saleId));
+
+    // Category totals
+    ct.prodKeys.add(pr.key);
+    ct.unitMap[pr.unit] = (ct.unitMap[pr.unit] || 0) + qtyDelta;
+    ct.rev += revDelta;
+    ct.cost += costDelta;
+  };
+
+  allSaleItems.forEach(it => {
+    const s = saleMap.get(Number(it.sale_id));
+    if (!s) return;
+    const ratio = Number(s.subtotal_usd || 0) > 0 ? Math.max(0, 1 - Number(s.discount_usd || 0) / Number(s.subtotal_usd || 1)) : 1;
+    const p = it.product_id != null ? prodMap.get(Number(it.product_id)) : null;
+    const qn = Number(it.quantity || 0);
+    if (!(qn > 0)) return;
+    const rev = qn * Number(it.unit_price_usd || 0) * ratio;
+    const ucost = Number(it.unit_cost_usd ?? p?.auto_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
+    const cost = qn * ucost;
+    applyLine({
+      saleId: s.id,
+      customerId: s.customer_id,
+      productId: it.product_id,
+      customName: it.custom_name,
+      qtyDelta: qn,
+      revDelta: rev,
+      costDelta: cost
+    });
+  });
+
+  // Deduct active returns in the period (exact match with reporte_resumen)
+  allRetItems.forEach(ri => {
+    const ret = retById.get(Number(ri.return_id));
+    const s = ret ? (saleMap.get(Number(ret.sale_id)) || retSaleMap.get(Number(ret.sale_id))) : null;
+    const qn = Number(ri.quantity || 0);
+    if (!(qn > 0)) return;
+    const rev = qn * Number(ri.unit_price_usd || 0);
+    const cost = ri.restock ? (qn * Number(ri.unit_cost_usd || 0)) : 0;
+    applyLine({
+      saleId: null,
+      customerId: s ? s.customer_id : null,
+      productId: ri.product_id,
+      customName: null,
+      qtyDelta: -qn,
+      revDelta: -rev,
+      costDelta: -cost
+    });
+  });
+
+  const r2n = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const r3n = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+  const r4n = (n) => Math.round(Number(n || 0) * 10000) / 10000;
+
+  const productsArr = Object.values(byProd)
+    .filter(p => Math.abs(p.qty) > 0.0004 || Math.abs(p.rev) > 0.005)
+    .map(p => {
+      const qv = r3n(p.qty), rv = r2n(p.rev), cs = r2n(p.cost), gn = r2n(rv - cs);
+      const clientsList = Object.values(p.clients)
+        .filter(c => Math.abs(c.qty) > 0.0004 || Math.abs(c.rev) > 0.005)
+        .map(c => {
+          const cq = r3n(c.qty), cr = r2n(c.rev), cc = r2n(c.cost), cg = r2n(cr - cc);
+          return {
+            key: c.key, customer_id: c.customer_id, name: c.name, phone: c.phone,
+            salesCount: c.saleIds.size,
+            qty: cq, rev: cr, cost: cc, gain: cg,
+            avgPrice: cq > 0 ? r4n(cr / cq) : 0,
+            margin: cr > 0.005 ? Math.round((cg / cr) * 1000) / 10 : 0
+          };
+        })
+        .sort((a, b) => b.qty - a.qty || b.rev - a.rev);
+      return {
+        key: p.key, product_id: p.product_id, name: p.name, sku: p.sku, unit: p.unit,
+        category_id: p.category_id, category: p.category,
+        salesCount: p.saleIds.size,
+        qty: qv, rev: rv, cost: cs, gain: gn,
+        avgPrice: qv > 0 ? r4n(rv / qv) : 0,
+        avgCost: qv > 0 ? r4n(cs / qv) : 0,
+        margin: rv > 0.005 ? Math.round((gn / rv) * 1000) / 10 : 0,
+        clients: clientsList
+      };
+    })
+    .sort((a, b) => b.gain - a.gain || b.rev - a.rev);
+
+  const clientsArr = Object.values(byClient)
+    .filter(c => c.saleIds.size > 0 || Math.abs(c.rev) > 0.005)
+    .map(c => {
+      const rv = r2n(c.rev), cs = r2n(c.cost), gn = r2n(rv - cs);
+      const prodsList = Object.values(c.products)
+        .filter(p => Math.abs(p.qty) > 0.0004 || Math.abs(p.rev) > 0.005)
+        .map(p => {
+          const pq = r3n(p.qty), pr = r2n(p.rev), pc = r2n(p.cost), pg = r2n(pr - pc);
+          return {
+            key: p.key, product_id: p.product_id, name: p.name, sku: p.sku, unit: p.unit, category: p.category,
+            salesCount: p.saleIds.size,
+            qty: pq, rev: pr, cost: pc, gain: pg,
+            avgPrice: pq > 0 ? r4n(pr / pq) : 0,
+            avgCost: pq > 0 ? r4n(pc / pq) : 0,
+            margin: pr > 0.005 ? Math.round((pg / pr) * 1000) / 10 : 0
+          };
+        })
+        .sort((a, b) => b.rev - a.rev || b.qty - a.qty);
+      return {
+        key: c.key, customer_id: c.customer_id, name: c.name, phone: c.phone,
+        salesCount: c.saleIds.size,
+        unitMap: c.unitMap,
+        unitSummary: formatUnitSummary(c.unitMap),
+        facturado: r2n(c.facturado),
+        rev: rv, cost: cs, gain: gn,
+        margin: rv > 0.005 ? Math.round((gn / rv) * 1000) / 10 : 0,
+        products: prodsList
+      };
+    })
+    .sort((a, b) => b.rev - a.rev || b.gain - a.gain);
+
+  const catsArr = Object.values(byCat)
+    .filter(ct => Math.abs(ct.rev) > 0.005 || ct.prodKeys.size > 0)
+    .map(ct => {
+      const rv = r2n(ct.rev), cs = r2n(ct.cost), gn = r2n(rv - cs);
+      return {
+        id: ct.id, name: ct.name,
+        prodCount: ct.prodKeys.size,
+        unitSummary: formatUnitSummary(ct.unitMap),
+        rev: rv, cost: cs, gain: gn,
+        margin: rv > 0.005 ? Math.round((gn / rv) * 1000) / 10 : 0
+      };
+    })
+    .sort((a, b) => b.rev - a.rev);
+
+  const totUnitMap = {};
+  productsArr.forEach(p => { totUnitMap[p.unit] = (totUnitMap[p.unit] || 0) + p.qty; });
+  const totRev = r2n(productsArr.reduce((s, p) => s + p.rev, 0));
+  const totCost = r2n(productsArr.reduce((s, p) => s + p.cost, 0));
+  const totGain = r2n(totRev - totCost);
+  const totMargin = totRev > 0.005 ? Math.round((totGain / totRev) * 1000) / 10 : 0;
+
+  return {
+    products: productsArr,
+    clients: clientsArr,
+    cats: catsArr,
+    tot: {
+      rev: totRev,
+      cost: totCost,
+      gain: totGain,
+      margin: totMargin,
+      salesCount: sales.length,
+      prodCount: productsArr.length,
+      clientCount: clientsArr.length,
+      unitSummary: formatUnitSummary(totUnitMap),
+      returnsCount: (actRets || []).length
+    }
+  };
+}
+
 async function shareFullReportWhatsApp(from, to) {
   const [r, histBs, accs, stock, set, loans] = await Promise.all([
     q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
@@ -340,13 +645,27 @@ async function exportVentasCsv(from, to) {
   downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `ventas_${from}_${to}.csv`);
 }
 
-async function exportProductosCsv(from, to, topProds = null) {
-  const rows = topProds || (await q(db.rpc('reporte_resumen', {p_from: from, p_to: to}))).top_productos || [];
-  if (!rows.length) return toast('No hay productos vendidos en este período', true);
-  const csv = [`Producto,Ingreso ${curCode()},Utilidad ${curCode()},Margen %`, ...rows.map(x => {
-    const ing = Number(x.ingreso || 0), ut = Number(x.utilidad || 0), mg = ing > 0 ? (ut / ing * 100) : 0;
-    return ['"' + String(x.name || '').replace(/"/g, '""') + '"', ing.toFixed(2), ut.toFixed(2), mg.toFixed(1)].join(',');
-  })].join('\n');
+async function exportProductosCsv(from, to, preList = null) {
+  const list = Array.isArray(preList) && preList.length && preList[0].unit !== undefined
+    ? preList
+    : (await loadSalesProductClientAnalytics(from, to)).products;
+  if (!list.length) return toast('No hay productos vendidos en este período', true);
+  const cc = curCode();
+  const q2 = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const totRev = list.reduce((s, x) => s + Number(x.rev || 0), 0);
+  const totCost = list.reduce((s, x) => s + Number(x.cost || 0), 0);
+  const totGain = totRev - totCost;
+  const totMg = totRev > 0.005 ? (totGain / totRev * 100) : 0;
+  const csv = [
+    `Producto,Categoría,Cantidad,Unidad,Precio prom. ${cc},Costo prom. ${cc},Venta ${cc},Costo ${cc},Ganancia ${cc},% Ganancia`,
+    ...list.map(x => [
+      q2(x.name), q2(x.category || ''), Number(x.qty || 0), q2(x.unit || 'und'),
+      Number(x.avgPrice || 0).toFixed(4), Number(x.avgCost || 0).toFixed(4),
+      Number(x.rev || 0).toFixed(2), Number(x.cost || 0).toFixed(2),
+      Number(x.gain || 0).toFixed(2), Number(x.margin || 0).toFixed(1)
+    ].join(',')),
+    [q2(`TOTAL (${list.length} productos)`), '""', '', '""', '', '', totRev.toFixed(2), totCost.toFixed(2), totGain.toFixed(2), totMg.toFixed(1)].join(',')
+  ].join('\n');
   downloadBlob(new Blob(['\ufeff' + csv], {type: 'text/csv;charset=utf-8'}), `rentabilidad_productos_${from}_${to}.csv`);
 }
 
@@ -560,59 +879,798 @@ async function viewRepGastos() {
   $('#rpGGoFin').onclick = () => { SUB.fin = 'gastos'; go('finanzas'); };
 }
 
+const RP_PR = {q: '', cat: 'all', sort: 'gain'};
+const RP_CL = {q: '', sort: 'rev'};
+const RP_PD = {qProd: '', qMat: '', sortProd: 'cost', sortMat: 'cost'};
+
 async function viewRepProductos() {
   const [from, to] = rpRange();
-  const [r, catSales, prodsCat, catsList] = await Promise.all([
-    q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
-    q(db.from('sales').select('id,subtotal_usd,discount_usd,total_usd,sale_date,status').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')),
-    q(db.from('products').select('id,category_id,avg_cost_usd,manual_cost_usd')),
-    q(db.from('product_categories').select('id,name'))
+  const [data, set] = await Promise.all([
+    loadSalesProductClientAnalytics(from, to),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
   ]);
-  const catNameById = new Map(catsList.map(c => [Number(c.id), c.name]));
-  const prodMetaMap = new Map(prodsCat.map(p => [Number(p.id), p]));
-  const catSaleMap = new Map(catSales.map(s => [Number(s.id), s]));
-  const byCatMap = {};
-  const catSaleIds = catSales.map(s => s.id);
-  for (let i = 0; i < catSaleIds.length; i += 150) {
-    const chunk = catSaleIds.slice(i, i + 150);
-    const its = await q(db.from('sale_items').select('sale_id,product_id,quantity,unit_price_usd,unit_cost_usd').in('sale_id', chunk));
-    its.forEach(it => {
-      const s = catSaleMap.get(Number(it.sale_id));
-      const ratio = Number(s?.subtotal_usd || 0) > 0 ? Math.max(0, 1 - Number(s.discount_usd || 0) / Number(s.subtotal_usd || 1)) : 1;
-      const p = prodMetaMap.get(Number(it.product_id));
-      const cname = (p?.category_id != null && catNameById.get(Number(p.category_id))) || 'Sin categoría';
-      const qn = Number(it.quantity || 0);
-      const rev = qn * Number(it.unit_price_usd || 0) * ratio;
-      const cost = qn * Number(it.unit_cost_usd ?? p?.avg_cost_usd ?? p?.manual_cost_usd ?? 0);
-      const bucket = byCatMap[cname] || (byCatMap[cname] = {name: cname, rev: 0, gain: 0});
-      bucket.rev += rev; bucket.gain += (rev - cost);
-    });
-  }
-  const byCat = Object.values(byCatMap).sort((a, b) => b.rev - a.rev);
-  const maxCat = Math.max(0, ...byCat.map(x => x.rev));
-  const topP = r.top_productos || [];
-  const maxP = Math.max(0, ...topP.map(x => +x.ingreso));
+  const {products, cats, tot} = data;
   const U = (n) => fmtCur(n);
+  const sg = (n) => n >= 0 ? 'pos' : 'neg';
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+  const maxCat = Math.max(0, ...cats.map(x => x.rev));
+
+  if (RP_PR.cat !== 'all' && !cats.some(c => c.id === RP_PR.cat)) RP_PR.cat = 'all';
 
   $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
-  <div class="card">
-    <h2>Más vendidos</h2>
-    ${topP.map(x => repBar(x.name, +x.ingreso, maxP, U(+x.ingreso) + ' | gana ' + U(x.utilidad))).join('') || '<p class="mut">Sin ventas en este período.</p>'}
+  <div class="stats">
+    <div class="stat"><span>Vendido (sin IVA)</span><b>${U(tot.rev)}</b><span>${tot.prodCount} ${tot.prodCount === 1 ? 'producto' : 'productos'} · ${esc(tot.unitSummary)}</span></div>
+    <div class="stat"><span>Costo vendido</span><b>${U(tot.cost)}</b><span>${dmy(from)} – ${dmy(to)}</span></div>
+    <div class="stat ${tot.gain < 0 ? 'bad' : ''}"><span>Ganancia bruta</span><b class="${sg(tot.gain)}">${U(tot.gain)}</b><span>Margen prom. ${fmt(tot.margin, 1)}%${showBs ? ' · ' + fmtSec(tot.gain * S.rate) : ''}</span></div>
   </div>
-  <div class="card">
-    <h2>Rentabilidad por categoría</h2>
-    ${byCat.map(x => {
-      const mgC = x.rev > 0 ? Math.round(x.gain / x.rev * 100) : 0;
-      return repBar(x.name, x.rev, maxCat, `${U(x.rev)} · gana ${U(x.gain)} (${mgC}%)`);
-    }).join('') || '<p class="mut">Sin ventas en este período.</p>'}
+
+  <div class="card stack" style="gap:.6rem">
+    <div class="title-row">
+      <div>
+        <h2 style="margin:0">Rentabilidad por producto</h2>
+        <small class="mut">Toca cualquier producto para ver qué clientes lo compraron y cuántas unidades llevó cada uno.</small>
+      </div>
+      <button type="button" class="lnk" id="rpPrGoCl" data-nodelay="1" style="font-size:.82rem;white-space:nowrap">Ver por cliente &rsaquo;</button>
+    </div>
+    ${products.length ? `
+      <input id="rpPrQ" type="search" placeholder="Buscar producto, categoría o cliente..." value="${esc(RP_PR.q)}" style="margin:0">
+      ${cats.length > 1 ? `<div class="chips" id="rpPrCat">
+        <button type="button" data-cat="all" class="${RP_PR.cat === 'all' ? 'on' : ''}">Todas (${products.length})</button>
+        ${cats.map(c => `<button type="button" data-cat="${esc(c.id)}" class="${RP_PR.cat === c.id ? 'on' : ''}">${esc(c.name)} (${c.prodCount})</button>`).join('')}
+      </div>` : ''}
+      <div class="chips" id="rpPrSort">
+        <button type="button" data-s="gain" class="${RP_PR.sort === 'gain' ? 'on' : ''}">Mayor ganancia</button>
+        <button type="button" data-s="rev" class="${RP_PR.sort === 'rev' ? 'on' : ''}">Mayor venta</button>
+        <button type="button" data-s="qty" class="${RP_PR.sort === 'qty' ? 'on' : ''}">Más unidades</button>
+        <button type="button" data-s="margin" class="${RP_PR.sort === 'margin' ? 'on' : ''}">Mayor % margen</button>
+      </div>
+      <div class="scroll" id="rpPrTbl"></div>
+      <small class="mut" style="display:block">Margen % = Ganancia &divide; Venta total. ${tot.returnsCount ? 'Incluye devoluciones activas del período.' : ''}</small>
+    ` : '<p class="mut" style="margin:0">Sin ventas de productos en este período.</p>'}
   </div>
+
+  <div class="card stack" style="gap:.5rem">
+    <h2 style="margin:0">Rentabilidad por categoría</h2>
+    ${cats.length ? cats.map(x => repBar(
+      `${x.name} (${x.unitSummary})`,
+      x.rev, maxCat,
+      `${U(x.rev)} · gana ${U(x.gain)} (${fmt(x.margin, 0)}%)`
+    )).join('') + repRow('Total utilidad bruta', `<span class="${sg(tot.gain)}">${U(tot.gain)} (${fmt(tot.margin, 1)}%)</span>`, 'tot') : '<p class="mut" style="margin:0">Sin ventas en este período.</p>'}
+  </div>
+
   <div class="row">
+    <button type="button" class="btn" id="rpPrXlsx">Exportar Excel (.xlsx)</button>
     <button type="button" class="btn ghost" id="rpPrCsv">Productos (CSV)</button>
-    <button type="button" class="btn ghost" id="rpPrXlsx">Exportar Excel (.xlsx)</button>
   </div>`;
+
+  const getFiltered = () => {
+    const t = typeof normTxt === 'function' ? normTxt(RP_PR.q.trim()) : RP_PR.q.trim().toLowerCase();
+    const list = products.filter(p => {
+      if (RP_PR.cat !== 'all' && p.category_id !== RP_PR.cat) return false;
+      if (!t) return true;
+      const clNames = (p.clients || []).map(c => c.name).join(' ');
+      const hay = `${p.name} ${p.sku || ''} ${p.category || ''} ${clNames}`;
+      return (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
+    });
+    const s = RP_PR.sort;
+    return list.sort((a, b) =>
+      s === 'rev' ? (b.rev - a.rev || b.gain - a.gain)
+      : s === 'qty' ? (b.qty - a.qty || b.rev - a.rev)
+      : s === 'margin' ? (b.margin - a.margin || b.gain - a.gain)
+      : (b.gain - a.gain || b.rev - a.rev)
+    );
+  };
+
+  const openProdClientsSheet = (p) => {
+    const cls = p.clients || [];
+    const cTotRev = cls.reduce((s, x) => s + x.rev, 0);
+    const cTotCost = cls.reduce((s, x) => s + x.cost, 0);
+    const cTotGain = cTotRev - cTotCost;
+    const cTotQty = cls.reduce((s, x) => s + x.qty, 0);
+    const cTotMg = cTotRev > 0.005 ? (cTotGain / cTotRev * 100) : 0;
+    openSheet(`${p.name}`, `
+      <p class="mut" style="margin:0 0 .6rem">Período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b> · ${esc(p.category)}</p>
+      <div class="stats" style="margin-bottom:.7rem">
+        <div class="stat"><span>Vendido</span><b>${qty(p.qty)} ${esc(p.unit)}</b><span>${cls.length} ${cls.length === 1 ? 'cliente' : 'clientes'}</span></div>
+        <div class="stat"><span>Precio / Costo prom.</span><b>${U(p.avgPrice)}</b><span>Costo: ${U(p.avgCost)}/${esc(p.unit)}</span></div>
+        <div class="stat ${p.gain < 0 ? 'bad' : ''}"><span>Ganancia</span><b class="${sg(p.gain)}">${U(p.gain)}</b><span>Margen ${fmt(p.margin, 1)}%</span></div>
+      </div>
+      <h2 style="margin:.2rem 0 .45rem">Clientes que compraron este producto</h2>
+      ${cls.length ? `<div class="scroll"><table class="rep-tbl">
+        <thead><tr><th>Cliente</th><th class="n">Compras</th><th class="n">Cantidad</th><th class="n">Precio prom.</th><th class="n">Venta</th><th class="n">Ganancia</th><th class="n">% Gan.</th></tr></thead>
+        <tbody>${cls.map(c => `<tr>
+          <td><b>${esc(c.name)}</b>${c.phone ? `<small style="display:block;color:var(--mut)">${esc(c.phone)}</small>` : ''}</td>
+          <td class="n">${c.salesCount}</td>
+          <td class="n"><b>${qty(c.qty)} ${esc(p.unit)}</b></td>
+          <td class="n">${U(c.avgPrice)}</td>
+          <td class="n">${U(c.rev)}</td>
+          <td class="n ${sg(c.gain)}"><b>${U(c.gain)}</b></td>
+          <td class="n">${fmt(c.margin, 1)}%</td>
+        </tr>`).join('')}</tbody>
+        <tfoot><tr class="rep-tot-row">
+          <td>TOTAL (${cls.length})</td>
+          <td class="n">${p.salesCount}</td>
+          <td class="n">${qty(cTotQty)} ${esc(p.unit)}</td>
+          <td class="n">${U(p.avgPrice)}</td>
+          <td class="n">${U(cTotRev)}</td>
+          <td class="n ${sg(cTotGain)}">${U(cTotGain)}</td>
+          <td class="n">${fmt(cTotMg, 1)}%</td>
+        </tr></tfoot>
+      </table></div>` : '<p class="mut">Sin detalle de clientes para este producto.</p>'}`);
+  };
+
+  const drawTbl = () => {
+    const el = $('#rpPrTbl');
+    if (!el) return;
+    const list = getFiltered();
+    if (!list.length) { el.innerHTML = '<p class="mut" style="margin:.2rem 0">Sin productos que coincidan con ese filtro.</p>'; return; }
+    const fRev = list.reduce((s, x) => s + x.rev, 0);
+    const fCost = list.reduce((s, x) => s + x.cost, 0);
+    const fGain = fRev - fCost;
+    const fMg = fRev > 0.005 ? (fGain / fRev * 100) : 0;
+    const fUMap = {};
+    list.forEach(x => { fUMap[x.unit] = (fUMap[x.unit] || 0) + x.qty; });
+    el.innerHTML = `<table class="rep-tbl">
+      <thead><tr><th>Producto</th><th class="n">Vendido</th><th class="n">Precio</th><th class="n">Costo</th><th class="n">Venta</th><th class="n">Costo tot.</th><th class="n">Ganancia</th><th class="n">% Gan.</th></tr></thead>
+      <tbody>${list.map(p => `<tr class="rep-row-tap" data-pk="${esc(p.key)}">
+        <td><b>${esc(p.name)}</b><small class="rep-tap-hint">${p.clients.length} ${p.clients.length === 1 ? 'cliente' : 'clientes'} · Ver detalle &rsaquo;</small></td>
+        <td class="n"><b>${qty(p.qty)} ${esc(p.unit)}</b></td>
+        <td class="n">${U(p.avgPrice)}</td>
+        <td class="n mut">${U(p.avgCost)}</td>
+        <td class="n">${U(p.rev)}</td>
+        <td class="n mut">${U(p.cost)}</td>
+        <td class="n ${sg(p.gain)}"><b>${U(p.gain)}</b></td>
+        <td class="n"><b>${fmt(p.margin, 1)}%</b></td>
+      </tr>`).join('')}</tbody>
+      <tfoot><tr class="rep-tot-row">
+        <td>TOTAL (${list.length})</td>
+        <td class="n">${esc(formatUnitSummary(fUMap))}</td>
+        <td class="n">—</td>
+        <td class="n">—</td>
+        <td class="n">${U(fRev)}</td>
+        <td class="n">${U(fCost)}</td>
+        <td class="n ${sg(fGain)}">${U(fGain)}</td>
+        <td class="n">${fmt(fMg, 1)}%</td>
+      </tr></tfoot>
+    </table>`;
+  };
+  drawTbl();
+
   bindRpPeriodBar();
-  $('#rpPrCsv').onclick = () => run(() => exportProductosCsv(from, to, topP));
-  $('#rpPrXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
+  if ($('#rpPrGoCl')) $('#rpPrGoCl').onclick = () => { SUB.rep = 'clientes'; render(); };
+  if ($('#rpPrQ')) $('#rpPrQ').oninput = (e) => { RP_PR.q = e.target.value; drawTbl(); };
+  if ($('#rpPrCat')) {
+    $('#rpPrCat').onclick = (e) => {
+      const b = e.target.closest('[data-cat]'); if (!b) return;
+      RP_PR.cat = b.dataset.cat;
+      document.querySelectorAll('#rpPrCat button').forEach(x => x.classList.toggle('on', x === b));
+      drawTbl();
+    };
+  }
+  if ($('#rpPrSort')) {
+    $('#rpPrSort').onclick = (e) => {
+      const b = e.target.closest('[data-s]'); if (!b) return;
+      RP_PR.sort = b.dataset.s;
+      document.querySelectorAll('#rpPrSort button').forEach(x => x.classList.toggle('on', x === b));
+      drawTbl();
+    };
+  }
+  if ($('#rpPrTbl')) {
+    $('#rpPrTbl').onclick = (e) => {
+      const tr = e.target.closest('[data-pk]'); if (!tr) return;
+      const p = products.find(x => x.key === tr.dataset.pk);
+      if (p) openProdClientsSheet(p);
+    };
+  }
+  $('#rpPrCsv').onclick = () => run(() => exportProductosCsv(from, to, getFiltered()));
+  $('#rpPrXlsx').onclick = () => run(async () => {
+    const list = getFiltered();
+    if (!list.length) return toast('No hay productos vendidos en este período', true);
+    const cc = curCode();
+    const fRev = list.reduce((s, x) => s + x.rev, 0);
+    const fCost = list.reduce((s, x) => s + x.cost, 0);
+    const fGain = fRev - fCost;
+    const fMg = fRev > 0.005 ? Math.round((fGain / fRev) * 1000) / 10 : 0;
+    const prodRows = [
+      ['REPORTE DE PRODUCTOS VENDIDOS', set?.business_name || 'Mi negocio'],
+      ['Período', `${from} al ${to}`],
+      [],
+      ['Producto', 'Categoría', 'Cantidad', 'Unidad', `Precio prom. (${cc})`, `Costo prom. (${cc})`, `Venta total (${cc})`, `Costo total (${cc})`, `Ganancia (${cc})`, '% Ganancia', 'Clientes'],
+      ...list.map(p => [p.name, p.category, p.qty, p.unit, p.avgPrice, p.avgCost, p.rev, p.cost, p.gain, p.margin, p.clients.length]),
+      [],
+      [`TOTAL (${list.length} productos)`, '', '', '', '', '', Math.round(fRev * 100) / 100, Math.round(fCost * 100) / 100, Math.round(fGain * 100) / 100, fMg, '']
+    ];
+    const catRows = [
+      ['Categoría', 'Productos', 'Volumen', `Venta (${cc})`, `Costo (${cc})`, `Ganancia (${cc})`, '% Ganancia'],
+      ...cats.map(c => [c.name, c.prodCount, c.unitSummary, c.rev, c.cost, c.gain, c.margin]),
+      [],
+      ['TOTAL', tot.prodCount, tot.unitSummary, tot.rev, tot.cost, tot.gain, tot.margin]
+    ];
+    const crossRows = [
+      ['Producto', 'Unidad', 'Cliente', 'Compras', 'Cantidad', `Precio prom. (${cc})`, `Venta (${cc})`, `Ganancia (${cc})`, '% Ganancia'],
+      ...list.flatMap(p => (p.clients || []).map(c => [p.name, p.unit, c.name, c.salesCount, c.qty, c.avgPrice, c.rev, c.gain, c.margin]))
+    ];
+    await exportExcelSheets(`productos_rentabilidad_${from}_${to}.xlsx`, [
+      {name: 'Por Producto', rows: prodRows},
+      {name: 'Por Categoria', rows: catRows},
+      {name: 'Producto x Cliente', rows: crossRows}
+    ]);
+  });
+}
+
+async function viewRepClientes() {
+  const [from, to] = rpRange();
+  const [data, set] = await Promise.all([
+    loadSalesProductClientAnalytics(from, to),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
+  ]);
+  const {clients, tot} = data;
+  const U = (n) => fmtCur(n);
+  const sg = (n) => n >= 0 ? 'pos' : 'neg';
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat"><span>Clientes atendidos</span><b>${tot.clientCount}</b><span>${tot.salesCount} ${tot.salesCount === 1 ? 'venta' : 'ventas'} · ${esc(tot.unitSummary)}</span></div>
+    <div class="stat"><span>Vendido (sin IVA)</span><b>${U(tot.rev)}</b><span>${dmy(from)} – ${dmy(to)}</span></div>
+    <div class="stat ${tot.gain < 0 ? 'bad' : ''}"><span>Ganancia bruta</span><b class="${sg(tot.gain)}">${U(tot.gain)}</b><span>Margen prom. ${fmt(tot.margin, 1)}%${showBs ? ' · ' + fmtSec(tot.gain * S.rate) : ''}</span></div>
+  </div>
+
+  <div class="card stack" style="gap:.6rem">
+    <div class="title-row">
+      <div>
+        <h2 style="margin:0">Ventas por cliente</h2>
+        <small class="mut">Toca un cliente para ver qué productos y cuántas unidades/litros compró en el período.</small>
+      </div>
+      <button type="button" class="lnk" id="rpClGoPr" data-nodelay="1" style="font-size:.82rem;white-space:nowrap">Ver por producto &rsaquo;</button>
+    </div>
+    ${clients.length ? `
+      <input id="rpClQ" type="search" placeholder="Buscar cliente, teléfono o producto comprado..." value="${esc(RP_CL.q)}" style="margin:0">
+      <div class="chips" id="rpClSort">
+        <button type="button" data-s="rev" class="${RP_CL.sort === 'rev' ? 'on' : ''}">Mayor venta</button>
+        <button type="button" data-s="gain" class="${RP_CL.sort === 'gain' ? 'on' : ''}">Mayor ganancia</button>
+        <button type="button" data-s="sales" class="${RP_CL.sort === 'sales' ? 'on' : ''}">Más compras</button>
+      </div>
+      <div class="scroll" id="rpClTbl"></div>
+    ` : '<p class="mut" style="margin:0">No hay ventas registradas en este período.</p>'}
+  </div>
+
+  <div class="row">
+    <button type="button" class="btn" id="rpClXlsx">Exportar Excel (.xlsx)</button>
+    <button type="button" class="btn ghost" id="rpClWa" data-nodelay="1">Compartir WhatsApp</button>
+  </div>`;
+
+  const getFiltered = () => {
+    const t = typeof normTxt === 'function' ? normTxt(RP_CL.q.trim()) : RP_CL.q.trim().toLowerCase();
+    const list = clients.filter(c => {
+      if (!t) return true;
+      const pNames = (c.products || []).map(p => p.name).join(' ');
+      const hay = `${c.name} ${c.phone || ''} ${pNames}`;
+      return (typeof normTxt === 'function' ? normTxt(hay) : hay.toLowerCase()).includes(t);
+    });
+    const s = RP_CL.sort;
+    return list.sort((a, b) =>
+      s === 'gain' ? (b.gain - a.gain || b.rev - a.rev)
+      : s === 'sales' ? (b.salesCount - a.salesCount || b.rev - a.rev)
+      : (b.rev - a.rev || b.gain - a.gain)
+    );
+  };
+
+  const openClientProdsSheet = (c) => {
+    const prs = c.products || [];
+    const pRev = prs.reduce((s, x) => s + x.rev, 0);
+    const pCost = prs.reduce((s, x) => s + x.cost, 0);
+    const pGain = pRev - pCost;
+    const pMg = pRev > 0.005 ? (pGain / pRev * 100) : 0;
+    openSheet(`${c.name}`, `
+      <p class="mut" style="margin:0 0 .6rem">Período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b>${c.phone ? ' · ' + esc(c.phone) : ''}</p>
+      <div class="stats" style="margin-bottom:.7rem">
+        <div class="stat"><span>Compras</span><b>${c.salesCount}</b><span>${esc(c.unitSummary)}</span></div>
+        <div class="stat"><span>Vendido (sin IVA)</span><b>${U(c.rev)}</b><span>Costo: ${U(c.cost)}</span></div>
+        <div class="stat ${c.gain < 0 ? 'bad' : ''}"><span>Ganancia</span><b class="${sg(c.gain)}">${U(c.gain)}</b><span>Margen ${fmt(c.margin, 1)}%</span></div>
+      </div>
+      <h2 style="margin:.2rem 0 .45rem">Productos comprados (${prs.length})</h2>
+      ${prs.length ? `<div class="scroll"><table class="rep-tbl">
+        <thead><tr><th>Producto</th><th class="n">Cantidad</th><th class="n">Precio</th><th class="n">Costo</th><th class="n">Venta</th><th class="n">Ganancia</th><th class="n">% Gan.</th></tr></thead>
+        <tbody>${prs.map(p => `<tr>
+          <td><b>${esc(p.name)}</b><small style="display:block;color:var(--mut)">${esc(p.category)}</small></td>
+          <td class="n"><b>${qty(p.qty)} ${esc(p.unit)}</b></td>
+          <td class="n">${U(p.avgPrice)}</td>
+          <td class="n mut">${U(p.avgCost)}</td>
+          <td class="n">${U(p.rev)}</td>
+          <td class="n ${sg(p.gain)}"><b>${U(p.gain)}</b></td>
+          <td class="n">${fmt(p.margin, 1)}%</td>
+        </tr>`).join('')}</tbody>
+        <tfoot><tr class="rep-tot-row">
+          <td>TOTAL (${prs.length})</td>
+          <td class="n">${esc(c.unitSummary)}</td>
+          <td class="n">—</td>
+          <td class="n">—</td>
+          <td class="n">${U(pRev)}</td>
+          <td class="n ${sg(pGain)}">${U(pGain)}</td>
+          <td class="n">${fmt(pMg, 1)}%</td>
+        </tr></tfoot>
+      </table></div>` : '<p class="mut">Sin detalle de productos para este cliente.</p>'}
+      <div class="row" style="margin-top:.8rem">
+        <button type="button" class="btn ghost" id="rpClShWa" data-nodelay="1">Compartir resumen por WhatsApp</button>
+      </div>`);
+    if ($('#rpClShWa')) {
+      $('#rpClShWa').onclick = () => {
+        const lines = [
+          `*COMPRAS DE ${c.name.toUpperCase()}*`,
+          `Período: ${dmy(from)} al ${dmy(to)}`,
+          `Compras: ${c.salesCount} | Volumen: ${c.unitSummary}`,
+          '',
+          ...prs.map(p => `• ${p.name}: ${qty(p.qty)} ${p.unit} · ${U(p.rev)}`),
+          '',
+          `*Total vendido:* ${U(pRev)}`
+        ];
+        window.open(`https://wa.me/${waDigits(c.phone || set?.business_phone || '')}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank');
+      };
+    }
+  };
+
+  const drawTbl = () => {
+    const el = $('#rpClTbl');
+    if (!el) return;
+    const list = getFiltered();
+    if (!list.length) { el.innerHTML = '<p class="mut" style="margin:.2rem 0">Sin clientes con esa búsqueda.</p>'; return; }
+    const fSales = list.reduce((s, x) => s + x.salesCount, 0);
+    const fRev = list.reduce((s, x) => s + x.rev, 0);
+    const fCost = list.reduce((s, x) => s + x.cost, 0);
+    const fGain = fRev - fCost;
+    const fMg = fRev > 0.005 ? (fGain / fRev * 100) : 0;
+    const fUMap = {};
+    list.forEach(c => Object.entries(c.unitMap || {}).forEach(([u, v]) => { fUMap[u] = (fUMap[u] || 0) + v; }));
+    el.innerHTML = `<table class="rep-tbl">
+      <thead><tr><th>Cliente</th><th class="n">Compras</th><th class="n">Volumen</th><th class="n">Venta</th><th class="n">Costo</th><th class="n">Ganancia</th><th class="n">% Gan.</th></tr></thead>
+      <tbody>${list.map(c => `<tr class="rep-row-tap" data-ck="${esc(c.key)}">
+        <td><b>${esc(c.name)}</b><small class="rep-tap-hint">${c.products.length} ${c.products.length === 1 ? 'producto' : 'productos'} · Ver detalle &rsaquo;</small></td>
+        <td class="n">${c.salesCount}</td>
+        <td class="n"><b>${esc(c.unitSummary)}</b></td>
+        <td class="n">${U(c.rev)}</td>
+        <td class="n mut">${U(c.cost)}</td>
+        <td class="n ${sg(c.gain)}"><b>${U(c.gain)}</b></td>
+        <td class="n"><b>${fmt(c.margin, 1)}%</b></td>
+      </tr>`).join('')}</tbody>
+      <tfoot><tr class="rep-tot-row">
+        <td>TOTAL (${list.length})</td>
+        <td class="n">${fSales}</td>
+        <td class="n">${esc(formatUnitSummary(fUMap))}</td>
+        <td class="n">${U(fRev)}</td>
+        <td class="n">${U(fCost)}</td>
+        <td class="n ${sg(fGain)}">${U(fGain)}</td>
+        <td class="n">${fmt(fMg, 1)}%</td>
+      </tr></tfoot>
+    </table>`;
+  };
+  drawTbl();
+
+  bindRpPeriodBar();
+  if ($('#rpClGoPr')) $('#rpClGoPr').onclick = () => { SUB.rep = 'productos'; render(); };
+  if ($('#rpClQ')) $('#rpClQ').oninput = (e) => { RP_CL.q = e.target.value; drawTbl(); };
+  if ($('#rpClSort')) {
+    $('#rpClSort').onclick = (e) => {
+      const b = e.target.closest('[data-s]'); if (!b) return;
+      RP_CL.sort = b.dataset.s;
+      document.querySelectorAll('#rpClSort button').forEach(x => x.classList.toggle('on', x === b));
+      drawTbl();
+    };
+  }
+  if ($('#rpClTbl')) {
+    $('#rpClTbl').onclick = (e) => {
+      const tr = e.target.closest('[data-ck]'); if (!tr) return;
+      const c = clients.find(x => x.key === tr.dataset.ck);
+      if (c) openClientProdsSheet(c);
+    };
+  }
+  $('#rpClWa').onclick = () => {
+    const list = getFiltered();
+    if (!list.length) return toast('No hay clientes en este período', true);
+    const fRev = list.reduce((s, x) => s + x.rev, 0), fGain = list.reduce((s, x) => s + x.gain, 0);
+    const lines = [
+      `*VENTAS POR CLIENTE — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+      `Período: ${dmy(from)} al ${dmy(to)}`,
+      '',
+      ...list.slice(0, 20).map(c => `• ${c.name}: ${c.unitSummary} | ${U(c.rev)} (gana ${U(c.gain)} · ${fmt(c.margin, 0)}%)`),
+      list.length > 20 ? `... y ${list.length - 20} clientes más.` : '',
+      '',
+      `*TOTAL:* Vendido ${U(fRev)} | Ganancia ${U(fGain)} (${fRev > 0 ? fmt(fGain / fRev * 100, 1) : '0'}%)`
+    ].filter(Boolean);
+    window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank');
+  };
+  $('#rpClXlsx').onclick = () => run(async () => {
+    const list = getFiltered();
+    if (!list.length) return toast('No hay clientes en este período', true);
+    const cc = curCode();
+    const fSales = list.reduce((s, x) => s + x.salesCount, 0);
+    const fRev = list.reduce((s, x) => s + x.rev, 0);
+    const fCost = list.reduce((s, x) => s + x.cost, 0);
+    const fGain = fRev - fCost;
+    const fMg = fRev > 0.005 ? Math.round((fGain / fRev) * 1000) / 10 : 0;
+    const clRows = [
+      ['VENTAS POR CLIENTE', set?.business_name || 'Mi negocio'],
+      ['Período', `${from} al ${to}`],
+      [],
+      ['Cliente', 'Teléfono', 'Compras', 'Volumen', `Venta (${cc})`, `Costo (${cc})`, `Ganancia (${cc})`, '% Ganancia'],
+      ...list.map(c => [c.name, c.phone || '', c.salesCount, c.unitSummary, c.rev, c.cost, c.gain, c.margin]),
+      [],
+      [`TOTAL (${list.length} clientes)`, '', fSales, '', Math.round(fRev * 100) / 100, Math.round(fCost * 100) / 100, Math.round(fGain * 100) / 100, fMg]
+    ];
+    const detRows = [
+      ['Cliente', 'Producto', 'Categoría', 'Cantidad', 'Unidad', `Precio prom. (${cc})`, `Costo prom. (${cc})`, `Venta (${cc})`, `Costo (${cc})`, `Ganancia (${cc})`, '% Ganancia'],
+      ...list.flatMap(c => (c.products || []).map(p => [c.name, p.name, p.category, p.qty, p.unit, p.avgPrice, p.avgCost, p.rev, p.cost, p.gain, p.margin]))
+    ];
+    await exportExcelSheets(`ventas_por_cliente_${from}_${to}.xlsx`, [
+      {name: 'Por Cliente', rows: clRows},
+      {name: 'Cliente x Producto', rows: detRows}
+    ]);
+  });
+}
+
+async function viewRepProduccion() {
+  if (typeof hasMod === 'function' && !hasMod('production')) {
+    SUB.rep = 'menu';
+    render();
+    return;
+  }
+  const [from, to] = rpRange();
+  const [allOrders, prods, prodMoves, set] = await Promise.all([
+    db.from('production_orders').select('id,recipe_id,product_id,qty_produced,batch_size,batch_unit,batch_label,status,total_cost_usd,notes,produced_at,created_at').order('id', {ascending: false}).then(r => r.error ? [] : (r.data || [])),
+    db.from('products').select('id,name,sku,unit,sale_price_usd,avg_cost_usd,auto_cost_usd,manual_cost_usd').then(r => r.error ? [] : (r.data || [])),
+    db.from('inventory_movements').select('product_id,movement_type,quantity,unit_cost_usd,ref_type,ref_id').eq('ref_type', 'production').then(r => r.error ? [] : (r.data || [])),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
+  ]);
+
+  const prodMap = new Map((prods || []).map(p => [Number(p.id), p]));
+  const inRange = (allOrders || []).filter(o => {
+    if (o.status === 'anulada') return false;
+    const d = repToCaracasDay(o.produced_at || o.created_at);
+    return d >= from && d <= to;
+  });
+  const doneOrders = inRange.filter(o => o.status === 'completada');
+  const openOrders = inRange.filter(o => o.status === 'en_proceso');
+  const doneIds = doneOrders.map(o => Number(o.id));
+  const doneSet = new Set(doneIds);
+
+  // Cargar ítems de las órdenes completadas del período
+  const allPItems = [];
+  for (let i = 0; i < doneIds.length; i += 150) {
+    const part = await db.from('production_items').select('production_id,product_id,planned_qty,actual_qty').in('production_id', doneIds.slice(i, i + 150)).then(r => r.error ? [] : (r.data || []));
+    allPItems.push(...part);
+  }
+
+  // Mapa de costos históricos exactos de consumo desde inventory_movements
+  const moveCostMap = {};
+  (prodMoves || []).forEach(m => {
+    if (m.movement_type !== 'produccion_consumo' || !doneSet.has(Number(m.ref_id))) return;
+    const k = `${m.ref_id}_${m.product_id}`;
+    const qAbs = Math.abs(Number(m.quantity || 0));
+    const uc = Number(m.unit_cost_usd || 0);
+    const b = moveCostMap[k] || (moveCostMap[k] = {qty: 0, cost: 0});
+    b.qty += qAbs;
+    b.cost += qAbs * uc;
+  });
+
+  const orderMap = new Map(doneOrders.map(o => [Number(o.id), o]));
+  const byFinished = {};
+  const finUnitMap = {};
+  let totalProdCost = 0;
+
+  doneOrders.forEach(o => {
+    const pid = Number(o.product_id || 0);
+    const pr = prodMap.get(pid);
+    const name = pr?.name || ('Producto #' + pid);
+    const unit = pr?.unit || 'und';
+    const qp = Number(o.qty_produced || 0);
+    const tc = Number(o.total_cost_usd || 0);
+    totalProdCost += tc;
+    finUnitMap[unit] = (finUnitMap[unit] || 0) + qp;
+    const key = 'f_' + pid;
+    if (!byFinished[key]) {
+      byFinished[key] = {
+        key, product_id: pid, name, unit,
+        salePrice: Number(pr?.sale_price_usd || 0),
+        batches: 0, qty: 0, totalCost: 0, orders: []
+      };
+    }
+    const b = byFinished[key];
+    b.batches++;
+    b.qty += qp;
+    b.totalCost += tc;
+    b.orders.push({
+      id: o.id,
+      date: repToCaracasDay(o.produced_at || o.created_at),
+      qty: qp,
+      totalCost: tc,
+      unitCost: qp > 0 ? tc / qp : 0,
+      notes: o.notes || ''
+    });
+  });
+
+  const byMat = {};
+  let totalMatCost = 0;
+  allPItems.forEach(it => {
+    const oid = Number(it.production_id);
+    if (!doneSet.has(oid)) return;
+    const aq = Number(it.actual_qty || 0);
+    if (!(aq > 0.000001)) return;
+    const pid = Number(it.product_id || 0);
+    const pr = prodMap.get(pid);
+    const name = pr?.name || ('Insumo #' + pid);
+    const unit = pr?.unit || 'und';
+    const mc = moveCostMap[`${oid}_${pid}`];
+    const fallbackUc = Number(pr?.auto_cost_usd ?? pr?.avg_cost_usd ?? pr?.manual_cost_usd ?? 0);
+    const cost = mc ? mc.cost : (aq * fallbackUc);
+    totalMatCost += cost;
+    const key = 'm_' + pid;
+    if (!byMat[key]) {
+      byMat[key] = {key, product_id: pid, name, unit, qty: 0, totalCost: 0, uses: {}};
+    }
+    const mb = byMat[key];
+    mb.qty += aq;
+    mb.totalCost += cost;
+    const ord = orderMap.get(oid);
+    const fPid = Number(ord?.product_id || 0);
+    const fPr = prodMap.get(fPid);
+    const fKey = 'f_' + fPid;
+    if (!mb.uses[fKey]) {
+      mb.uses[fKey] = {name: fPr?.name || ('Producto #' + fPid), batches: 0, qty: 0, cost: 0};
+    }
+    mb.uses[fKey].batches++;
+    mb.uses[fKey].qty += aq;
+    mb.uses[fKey].cost += cost;
+  });
+
+  const r2n = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const r3n = (n) => Math.round(Number(n || 0) * 1000) / 1000;
+  const r4n = (n) => Math.round(Number(n || 0) * 10000) / 10000;
+  totalProdCost = r2n(totalProdCost);
+  totalMatCost = r2n(totalMatCost);
+
+  const finArr = Object.values(byFinished).map(x => {
+    const qv = r3n(x.qty), tc = r2n(x.totalCost), uc = qv > 0 ? r4n(tc / qv) : 0;
+    const estMg = (x.salePrice > 0 && uc > 0) ? Math.round(((x.salePrice - uc) / x.salePrice) * 1000) / 10 : null;
+    return {...x, qty: qv, totalCost: tc, avgCost: uc, estMg};
+  });
+  const matArr = Object.values(byMat).map(x => {
+    const qv = r3n(x.qty), tc = r2n(x.totalCost), uc = qv > 0 ? r4n(tc / qv) : 0;
+    const pct = totalMatCost > 0.005 ? Math.round((tc / totalMatCost) * 1000) / 10 : 0;
+    const usesList = Object.values(x.uses).map(u => ({...u, qty: r3n(u.qty), cost: r2n(u.cost)})).sort((a, b) => b.cost - a.cost);
+    return {...x, qty: qv, totalCost: tc, avgCost: uc, pct, usesList};
+  });
+
+  const U = (n) => fmtCur(n);
+  const showBs = S.bimoneda !== false && Number(S.rate || 0) > 0;
+
+  $('#view').innerHTML = `${rpPeriodBarHtml(from, to)}
+  <div class="stats">
+    <div class="stat"><span>Lotes completados</span><b>${doneOrders.length}</b><span>${openOrders.length ? `${openOrders.length} en proceso` : `${dmy(from)} – ${dmy(to)}`}</span></div>
+    <div class="stat"><span>Costo producido</span><b>${U(totalProdCost)}</b><span>${showBs ? fmtSec(totalProdCost * S.rate) : esc(formatUnitSummary(finUnitMap))}</span></div>
+    <div class="stat"><span>Fabricados / Insumos</span><b>${finArr.length} / ${matArr.length}</b><span>${esc(formatUnitSummary(finUnitMap))}</span></div>
+  </div>
+
+  <div class="card stack" style="gap:.6rem">
+    <div class="title-row">
+      <div>
+        <h2 style="margin:0">Productos fabricados</h2>
+        <small class="mut">Toca un producto para ver los lotes individuales y la variación de su costo.</small>
+      </div>
+    </div>
+    ${finArr.length ? `
+      <input id="rpPdQF" type="search" placeholder="Buscar producto fabricado..." value="${esc(RP_PD.qProd)}" style="margin:0">
+      <div class="chips" id="rpPdSF">
+        <button type="button" data-s="cost" class="${RP_PD.sortProd === 'cost' ? 'on' : ''}">Mayor costo</button>
+        <button type="button" data-s="qty" class="${RP_PD.sortProd === 'qty' ? 'on' : ''}">Más producido</button>
+        <button type="button" data-s="batches" class="${RP_PD.sortProd === 'batches' ? 'on' : ''}">Más lotes</button>
+      </div>
+      <div class="scroll" id="rpPdTblF"></div>
+    ` : '<p class="mut" style="margin:0">No hay órdenes de producción completadas en este período.</p>'}
+  </div>
+
+  <div class="card stack" style="gap:.6rem">
+    <div>
+      <h2 style="margin:0">Materias primas e insumos consumidos</h2>
+      <small class="mut">Toca un insumo para ver en qué productos se utilizó durante el período.</small>
+    </div>
+    ${matArr.length ? `
+      <input id="rpPdQM" type="search" placeholder="Buscar insumo o materia prima..." value="${esc(RP_PD.qMat)}" style="margin:0">
+      <div class="chips" id="rpPdSM">
+        <button type="button" data-s="cost" class="${RP_PD.sortMat === 'cost' ? 'on' : ''}">Mayor costo</button>
+        <button type="button" data-s="qty" class="${RP_PD.sortMat === 'qty' ? 'on' : ''}">Mayor consumo</button>
+      </div>
+      <div class="scroll" id="rpPdTblM"></div>
+    ` : '<p class="mut" style="margin:0">Sin consumo de insumos en este período.</p>'}
+  </div>
+
+  <div class="row">
+    <button type="button" class="btn" id="rpPdXlsx">Exportar Excel (.xlsx)</button>
+    <button type="button" class="btn ghost" id="rpPdWa" data-nodelay="1">Compartir WhatsApp</button>
+  </div>`;
+
+  const getFiltFin = () => {
+    const t = typeof normTxt === 'function' ? normTxt(RP_PD.qProd.trim()) : RP_PD.qProd.trim().toLowerCase();
+    const list = finArr.filter(x => !t || (typeof normTxt === 'function' ? normTxt(x.name) : x.name.toLowerCase()).includes(t));
+    const s = RP_PD.sortProd;
+    return list.sort((a, b) => s === 'qty' ? (b.qty - a.qty) : s === 'batches' ? (b.batches - a.batches) : (b.totalCost - a.totalCost));
+  };
+  const getFiltMat = () => {
+    const t = typeof normTxt === 'function' ? normTxt(RP_PD.qMat.trim()) : RP_PD.qMat.trim().toLowerCase();
+    const list = matArr.filter(x => !t || (typeof normTxt === 'function' ? normTxt(x.name) : x.name.toLowerCase()).includes(t));
+    const s = RP_PD.sortMat;
+    return list.sort((a, b) => s === 'qty' ? (b.qty - a.qty) : (b.totalCost - a.totalCost));
+  };
+
+  const drawFinTbl = () => {
+    const el = $('#rpPdTblF'); if (!el) return;
+    const list = getFiltFin();
+    if (!list.length) { el.innerHTML = '<p class="mut" style="margin:.2rem 0">Sin productos con esa búsqueda.</p>'; return; }
+    const fBat = list.reduce((s, x) => s + x.batches, 0);
+    const fCost = list.reduce((s, x) => s + x.totalCost, 0);
+    const fUM = {}; list.forEach(x => { fUM[x.unit] = (fUM[x.unit] || 0) + x.qty; });
+    el.innerHTML = `<table class="rep-tbl">
+      <thead><tr><th>Producto</th><th class="n">Lotes</th><th class="n">Producido</th><th class="n">Costo prom.</th><th class="n">Costo total</th><th class="n">Margen est.</th></tr></thead>
+      <tbody>${list.map(x => `<tr class="rep-row-tap" data-fk="${esc(x.key)}">
+        <td><b>${esc(x.name)}</b><small class="rep-tap-hint">Ver ${x.batches} ${x.batches === 1 ? 'lote' : 'lotes'} &rsaquo;</small></td>
+        <td class="n">${x.batches}</td>
+        <td class="n"><b>${qty(x.qty)} ${esc(x.unit)}</b></td>
+        <td class="n">${fmtCur(x.avgCost, 4)}</td>
+        <td class="n"><b>${U(x.totalCost)}</b></td>
+        <td class="n ${x.estMg != null ? (x.estMg >= 0 ? 'pos' : 'neg') : 'mut'}">${x.estMg != null ? fmt(x.estMg, 1) + '%' : '—'}</td>
+      </tr>`).join('')}</tbody>
+      <tfoot><tr class="rep-tot-row">
+        <td>TOTAL (${list.length})</td>
+        <td class="n">${fBat}</td>
+        <td class="n">${esc(formatUnitSummary(fUM))}</td>
+        <td class="n">—</td>
+        <td class="n">${U(fCost)}</td>
+        <td class="n">—</td>
+      </tr></tfoot>
+    </table>`;
+  };
+
+  const drawMatTbl = () => {
+    const el = $('#rpPdTblM'); if (!el) return;
+    const list = getFiltMat();
+    if (!list.length) { el.innerHTML = '<p class="mut" style="margin:.2rem 0">Sin insumos con esa búsqueda.</p>'; return; }
+    const fCost = list.reduce((s, x) => s + x.totalCost, 0);
+    const fPct = totalMatCost > 0.005 ? (fCost / totalMatCost * 100) : 0;
+    const fUM = {}; list.forEach(x => { fUM[x.unit] = (fUM[x.unit] || 0) + x.qty; });
+    el.innerHTML = `<table class="rep-tbl">
+      <thead><tr><th>Insumo / Materia prima</th><th class="n">Consumido</th><th class="n">Costo prom.</th><th class="n">Costo total</th><th class="n">% Costo</th></tr></thead>
+      <tbody>${list.map(x => `<tr class="rep-row-tap" data-mk="${esc(x.key)}">
+        <td><b>${esc(x.name)}</b><small class="rep-tap-hint">Usado en ${x.usesList.length} ${x.usesList.length === 1 ? 'producto' : 'productos'} &rsaquo;</small></td>
+        <td class="n"><b>${qty(x.qty)} ${esc(x.unit)}</b></td>
+        <td class="n mut">${fmtCur(x.avgCost, 4)}</td>
+        <td class="n"><b>${U(x.totalCost)}</b></td>
+        <td class="n">${fmt(x.pct, 1)}%</td>
+      </tr>`).join('')}</tbody>
+      <tfoot><tr class="rep-tot-row">
+        <td>TOTAL (${list.length})</td>
+        <td class="n">${esc(formatUnitSummary(fUM))}</td>
+        <td class="n">—</td>
+        <td class="n">${U(fCost)}</td>
+        <td class="n">${fmt(fPct, 1)}%</td>
+      </tr></tfoot>
+    </table>`;
+  };
+
+  drawFinTbl();
+  drawMatTbl();
+  bindRpPeriodBar();
+
+  if ($('#rpPdQF')) $('#rpPdQF').oninput = (e) => { RP_PD.qProd = e.target.value; drawFinTbl(); };
+  if ($('#rpPdQM')) $('#rpPdQM').oninput = (e) => { RP_PD.qMat = e.target.value; drawMatTbl(); };
+  if ($('#rpPdSF')) {
+    $('#rpPdSF').onclick = (e) => {
+      const b = e.target.closest('[data-s]'); if (!b) return;
+      RP_PD.sortProd = b.dataset.s;
+      document.querySelectorAll('#rpPdSF button').forEach(x => x.classList.toggle('on', x === b));
+      drawFinTbl();
+    };
+  }
+  if ($('#rpPdSM')) {
+    $('#rpPdSM').onclick = (e) => {
+      const b = e.target.closest('[data-s]'); if (!b) return;
+      RP_PD.sortMat = b.dataset.s;
+      document.querySelectorAll('#rpPdSM button').forEach(x => x.classList.toggle('on', x === b));
+      drawMatTbl();
+    };
+  }
+  if ($('#rpPdTblF')) {
+    $('#rpPdTblF').onclick = (e) => {
+      const tr = e.target.closest('[data-fk]'); if (!tr) return;
+      const x = finArr.find(f => f.key === tr.dataset.fk); if (!x) return;
+      openSheet(`Lotes de ${x.name}`, `
+        <p class="mut" style="margin:0 0 .6rem">Período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b> · ${x.batches} ${x.batches === 1 ? 'lote' : 'lotes'} · Total: <b>${qty(x.qty)} ${esc(x.unit)}</b></p>
+        <div class="scroll"><table class="rep-tbl">
+          <thead><tr><th>Lote</th><th>Fecha</th><th class="n">Producido</th><th class="n">Costo/und</th><th class="n">Costo total</th></tr></thead>
+          <tbody>${x.orders.map(o => `<tr>
+            <td><b>#${o.id}</b>${o.notes ? `<small style="display:block;color:var(--mut)">${esc(o.notes)}</small>` : ''}</td>
+            <td>${dmy(o.date)}</td>
+            <td class="n"><b>${qty(o.qty)} ${esc(x.unit)}</b></td>
+            <td class="n">${fmtCur(o.unitCost, 4)}</td>
+            <td class="n"><b>${U(o.totalCost)}</b></td>
+          </tr>`).join('')}</tbody>
+          <tfoot><tr class="rep-tot-row">
+            <td colspan="2">TOTAL (${x.batches})</td>
+            <td class="n">${qty(x.qty)} ${esc(x.unit)}</td>
+            <td class="n">${fmtCur(x.avgCost, 4)}</td>
+            <td class="n">${U(x.totalCost)}</td>
+          </tr></tfoot>
+        </table></div>`);
+    };
+  }
+  if ($('#rpPdTblM')) {
+    $('#rpPdTblM').onclick = (e) => {
+      const tr = e.target.closest('[data-mk]'); if (!tr) return;
+      const x = matArr.find(m => m.key === tr.dataset.mk); if (!x) return;
+      openSheet(`Consumo de ${x.name}`, `
+        <p class="mut" style="margin:0 0 .6rem">Período: <b>${dmy(from)}</b> al <b>${dmy(to)}</b> · Total consumido: <b>${qty(x.qty)} ${esc(x.unit)}</b> (${U(x.totalCost)})</p>
+        <div class="scroll"><table class="rep-tbl">
+          <thead><tr><th>Producto fabricado</th><th class="n">Lotes</th><th class="n">Consumido</th><th class="n">Costo</th></tr></thead>
+          <tbody>${x.usesList.map(u => `<tr>
+            <td><b>${esc(u.name)}</b></td>
+            <td class="n">${u.batches}</td>
+            <td class="n"><b>${qty(u.qty)} ${esc(x.unit)}</b></td>
+            <td class="n">${U(u.cost)}</td>
+          </tr>`).join('')}</tbody>
+          <tfoot><tr class="rep-tot-row">
+            <td>TOTAL</td>
+            <td class="n">${x.usesList.reduce((s, u) => s + u.batches, 0)}</td>
+            <td class="n">${qty(x.qty)} ${esc(x.unit)}</td>
+            <td class="n">${U(x.totalCost)}</td>
+          </tr></tfoot>
+        </table></div>`);
+    };
+  }
+  $('#rpPdWa').onclick = () => {
+    if (!doneOrders.length) return toast('No hay lotes completados en este período', true);
+    const lines = [
+      `*REPORTE DE PRODUCCIÓN — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+      `Período: ${dmy(from)} al ${dmy(to)}`,
+      `Lotes completados: ${doneOrders.length} | Costo total: ${U(totalProdCost)}`,
+      '',
+      '*Productos fabricados:*',
+      ...finArr.slice(0, 15).map(x => `• ${x.name}: ${qty(x.qty)} ${x.unit} (${x.batches} lotes · ${fmtCur(x.avgCost, 4)}/${x.unit} · ${U(x.totalCost)})`),
+      '',
+      '*Principales insumos consumidos:*',
+      ...matArr.slice(0, 15).map(x => `• ${x.name}: ${qty(x.qty)} ${x.unit} · ${U(x.totalCost)} (${fmt(x.pct, 0)}%)`)
+    ];
+    window.open(`https://wa.me/${waDigits(set?.business_phone || '')}?text=${encodeURIComponent(lines.join('\n'))}`, '_blank');
+  };
+  $('#rpPdXlsx').onclick = () => run(async () => {
+    if (!doneOrders.length) return toast('No hay lotes completados en este período', true);
+    const cc = curCode();
+    const finSheet = [
+      ['PRODUCCIÓN DEL PERÍODO', set?.business_name || 'Mi negocio'],
+      ['Período', `${from} al ${to}`],
+      [],
+      ['Producto fabricado', 'Lotes', 'Cantidad', 'Unidad', `Costo prom. (${cc})`, `Costo total (${cc})`, 'Margen est. %'],
+      ...finArr.map(x => [x.name, x.batches, x.qty, x.unit, x.avgCost, x.totalCost, x.estMg ?? '']),
+      [],
+      [`TOTAL (${finArr.length} productos)`, doneOrders.length, '', '', '', totalProdCost, '']
+    ];
+    const matSheet = [
+      ['Insumo / Materia prima', 'Cantidad consumida', 'Unidad', `Costo prom. (${cc})`, `Costo total (${cc})`, '% del costo'],
+      ...matArr.map(x => [x.name, x.qty, x.unit, x.avgCost, x.totalCost, x.pct]),
+      [],
+      [`TOTAL (${matArr.length} insumos)`, '', '', '', totalMatCost, 100]
+    ];
+    const ordSheet = [
+      ['Orden #', 'Fecha', 'Producto', 'Cantidad', 'Unidad', `Costo/und (${cc})`, `Costo total (${cc})`, 'Nota'],
+      ...doneOrders.map(o => {
+        const pr = prodMap.get(Number(o.product_id));
+        const qp = Number(o.qty_produced || 0), tc = Number(o.total_cost_usd || 0);
+        return [o.id, repToCaracasDay(o.produced_at || o.created_at), pr?.name || ('#' + o.product_id), qp, pr?.unit || 'und', qp > 0 ? Math.round((tc / qp) * 10000) / 10000 : 0, tc, o.notes || ''];
+      })
+    ];
+    await exportExcelSheets(`produccion_${from}_${to}.xlsx`, [
+      {name: 'Fabricados', rows: finSheet},
+      {name: 'Insumos Consumidos', rows: matSheet},
+      {name: 'Lotes Completados', rows: ordSheet}
+    ]);
+  });
 }
 
 async function viewRepDiario() {
@@ -657,38 +1715,53 @@ const REP_MAP = {
   evolucion: {title: 'Evolución mensual', fn: viewEvolucionMensual},
   equilibrio: {title: 'Libro de equilibrio', fn: viewEquilibrio},
   gastos: {title: 'Gastos por tipo', fn: viewRepGastos},
+  productos: {title: 'Productos y categorías', fn: viewRepProductos},
+  clientes: {title: 'Ventas por cliente', fn: viewRepClientes},
   cobranza: {title: 'Ventas vs. Cobranza', fn: viewRepCobranza},
   metodos: {title: 'Cobros por método', fn: viewRepMetodos},
-  productos: {title: 'Productos y categorías', fn: viewRepProductos},
   diario: {title: 'Ventas por día', fn: viewRepDiario},
   dinero: {title: 'Dinero y divisas', fn: viewRepDinero},
   flujo: {title: 'Movimiento de caja', fn: viewRepFlujo},
-  posicion: {title: 'Posición y capital', fn: viewRepPosicion}
+  posicion: {title: 'Posición y capital', fn: viewRepPosicion},
+  produccion: {title: 'Producción e insumos', fn: viewRepProduccion, mod: 'production'}
 };
 
 async function viewReportesHub() {
   if (SUB.rep === 'resumen') SUB.rep = 'resultados';
   const cur = SUB.rep || 'menu';
+  const prodModOn = typeof hasMod === 'function' && hasMod('production');
 
   if (cur !== 'menu' && REP_MAP[cur]) {
-    await REP_MAP[cur].fn();
-    $('#view').insertAdjacentHTML('afterbegin', `
-      <div class="title-row" style="margin-bottom:.75rem">
-        <h1 class="pt">${esc(REP_MAP[cur].title)}</h1>
-        <button type="button" class="lnk" id="repBack" data-nodelay="1">&lsaquo; Reportes</button>
-      </div>`);
-    $('#repBack').onclick = () => { SUB.rep = 'menu'; render(); };
-    return;
+    if (REP_MAP[cur].mod && typeof hasMod === 'function' && !hasMod(REP_MAP[cur].mod)) {
+      SUB.rep = 'menu';
+    } else {
+      await REP_MAP[cur].fn();
+      $('#view').insertAdjacentHTML('afterbegin', `
+        <div class="title-row" style="margin-bottom:.75rem">
+          <h1 class="pt">${esc(REP_MAP[cur].title)}</h1>
+          <button type="button" class="lnk" id="repBack" data-nodelay="1">&lsaquo; Reportes</button>
+        </div>`);
+      $('#repBack').onclick = () => { SUB.rep = 'menu'; render(); };
+      return;
+    }
   }
 
   SUB.rep = 'menu';
   const [from, to] = rpRange();
-  const [r, accs, stock, loans] = await Promise.all([
+  const [r, accs, stock, loans, periodSales, prodDone] = await Promise.all([
     q(db.rpc('reporte_resumen', {p_from: from, p_to: to})),
     q(db.from('cuentas_saldo').select('balance,currency').eq('active', true)),
     q(db.from('stock_actual').select('valor_usd')),
-    loadLoansBalances()
+    loadLoansBalances(),
+    q(db.from('sales').select('customer_id').gte('sale_date', from).lte('sale_date', to).neq('status', 'anulada')).catch(() => []),
+    prodModOn
+      ? db.from('production_orders').select('id,status,produced_at,created_at').eq('status', 'completada').then(x => x.error ? [] : (x.data || []))
+      : Promise.resolve([])
   ]);
+  const uniqClientsCnt = new Set((periodSales || []).map(s => s.customer_id == null ? 'gen' : String(s.customer_id))).size;
+  const prodDoneCnt = prodModOn
+    ? (prodDone || []).filter(o => { const d = repToCaracasDay(o.produced_at || o.created_at); return d >= from && d <= to; }).length
+    : 0;
   const sueldos = Number(r.sueldos || 0);
   const bruta = r.ingresos - r.costo_ventas;
   const neta = bruta - r.gastos - sueldos;
@@ -749,6 +1822,24 @@ async function viewReportesHub() {
       title: 'Ventas y Cobranza',
       items: [
         {
+          k: 'productos',
+          name: 'Productos y categorías',
+          desc: 'Unidades/litros, costo, ganancia y % margen',
+          val: `${(r.top_productos || []).length} prod.`,
+          valCls: '',
+          tag: 'Detalle',
+          ico: '<path d="M3 7l9-4 9 4v10l-9 4-9-4z"/><path d="M3 7l9 4 9-4M12 11v10"/>'
+        },
+        {
+          k: 'clientes',
+          name: 'Ventas por cliente',
+          desc: 'Qué productos y volumen compró cada cliente',
+          val: `${uniqClientsCnt} ${uniqClientsCnt === 1 ? 'cliente' : 'clientes'}`,
+          valCls: '',
+          tag: 'Por cliente',
+          ico: '<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/>'
+        },
+        {
           k: 'cobranza',
           name: 'Ventas vs. Cobranza',
           desc: 'Facturado, fiado y cobro efectivo',
@@ -767,18 +1858,9 @@ async function viewReportesHub() {
           ico: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>'
         },
         {
-          k: 'productos',
-          name: 'Productos y categorías',
-          desc: 'Más vendidos y margen por categoría',
-          val: `${(r.top_productos || []).length} prod.`,
-          valCls: '',
-          tag: 'Ranking',
-          ico: '<path d="M3 7l9-4 9 4v10l-9 4-9-4z"/><path d="M3 7l9 4 9-4M12 11v10"/>'
-        },
-        {
           k: 'diario',
           name: 'Ventas por día',
-          desc: 'Gráfica diaria interactiva',
+          desc: 'Gráfica diaria interactiva y detalle',
           val: `${(r.por_dia || []).length} ${(r.por_dia || []).length === 1 ? 'día' : 'días'}`,
           valCls: '',
           tag: 'Barras',
@@ -787,7 +1869,7 @@ async function viewReportesHub() {
       ]
     },
     {
-      title: 'Dinero y Patrimonio',
+      title: prodModOn ? 'Dinero, Producción y Patrimonio' : 'Dinero y Patrimonio',
       items: [
         {
           k: 'dinero',
@@ -815,7 +1897,16 @@ async function viewReportesHub() {
           valCls: cap < 0 ? 'neg' : 'pos',
           tag: 'Hoy',
           ico: '<circle cx="12" cy="12" r="9"/><path d="M12 3v9l6 6"/>'
-        }
+        },
+        ...(prodModOn ? [{
+          k: 'produccion',
+          name: 'Producción e insumos',
+          desc: 'Fabricado por producto y consumo de materias primas',
+          val: U(r.costo_produccion || 0),
+          valCls: '',
+          tag: `${prodDoneCnt} ${prodDoneCnt === 1 ? 'lote' : 'lotes'}`,
+          ico: '<path d="M9 3h6M10 3v6L4.5 19a1.5 1.5 0 001.3 2h12.4a1.5 1.5 0 001.3-2L14 9V3"/><path d="M7.5 15h9"/>'
+        }] : [])
       ]
     }
   ];
@@ -864,7 +1955,7 @@ async function viewReportesHub() {
   $('#rpHubWa').onclick = () => run(() => shareFullReportWhatsApp(from, to));
   $('#rpHubXlsx').onclick = () => run(() => exportFullReportXlsx(from, to));
   $('#rpHubCsv').onclick = () => run(() => exportVentasCsv(from, to));
-  $('#rpHubProdCsv').onclick = () => run(() => exportProductosCsv(from, to, r.top_productos || []));
+  $('#rpHubProdCsv').onclick = () => run(() => exportProductosCsv(from, to));
 }
 const viewReportes = viewReportesHub;
 
