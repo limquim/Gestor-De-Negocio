@@ -1792,10 +1792,10 @@ async function viewReportesHub() {
         {
           k: 'evolucion',
           name: 'Evolución mensual',
-          desc: 'Comparativa de 3, 6 o 12 meses',
+          desc: 'Mes a mes del año en curso y años anteriores',
           val: 'Mes a mes',
           valCls: '',
-          tag: 'Gráficas',
+          tag: caracasDate().slice(0, 4),
           ico: '<path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/>'
         },
         {
@@ -1960,34 +1960,51 @@ async function viewReportesHub() {
 const viewReportes = viewReportesHub;
 
 // ---------- Evolución mensual (Ventas - Costo - Gastos - Sueldos = Utilidad con gráficas individuales) ----------
-const EV = {months: 6};
+const EV = {year: null}; // null = año calendario actual (se reinicia automáticamente en enero)
 const MES_CORTO = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
 async function viewEvolucionMensual() {
-  const nMonths = [3, 6, 12].includes(Number(EV.months)) ? Number(EV.months) : 6;
   const hoy = caracasDate();
   const baseDate = new Date(hoy + 'T12:00:00');
   const cy = baseDate.getFullYear(), cm = baseDate.getMonth();
 
-  // Generar los últimos N meses calendario hasta el mes actual
+  // Detectar años disponibles con movimientos (siempre incluye año actual y año pasado)
+  const [sDates, eDates, pDates, set] = await Promise.all([
+    db.from('sales').select('sale_date').neq('status', 'anulada').then(r => r.error ? [] : (r.data || [])),
+    db.from('expenses').select('expense_date').neq('status', 'anulado').then(r => r.error ? [] : (r.data || [])),
+    db.from('payroll_runs').select('pay_date').neq('status', 'anulada').then(r => r.error ? [] : (r.data || [])),
+    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
+  ]);
+
+  const yearSet = new Set([cy, cy - 1]);
+  const addYr = (dt) => {
+    const y = parseInt(String(dt || '').slice(0, 4), 10);
+    if (Number.isFinite(y) && y >= 2000 && y <= cy) yearSet.add(y);
+  };
+  sDates.forEach(x => addYr(x.sale_date));
+  eDates.forEach(x => addYr(x.expense_date));
+  pDates.forEach(x => addYr(x.pay_date));
+  const years = [...yearSet].sort((a, b) => b - a);
+
+  const selYear = (EV.year != null && yearSet.has(Number(EV.year))) ? Number(EV.year) : cy;
+  const isCurYear = selYear === cy;
+  const lastMonthIdx = isCurYear ? cm : 11;
+
+  // Generar solo los meses del año seleccionado (en el año actual: desde Enero hasta el mes en curso)
   const periods = [];
-  for (let i = nMonths - 1; i >= 0; i--) {
-    const d0 = new Date(cy, cm - i, 1);
-    const d1 = i === 0 ? baseDate : new Date(cy, cm - i + 1, 0);
-    const yr = d0.getFullYear(), mo = d0.getMonth();
+  for (let mo = 0; mo <= lastMonthIdx; mo++) {
+    const d0 = new Date(selYear, mo, 1);
+    const d1 = (isCurYear && mo === cm) ? baseDate : new Date(selYear, mo + 1, 0);
     periods.push({
-      ym: `${yr}-${String(mo + 1).padStart(2, '0')}`,
+      ym: `${selYear}-${String(mo + 1).padStart(2, '0')}`,
       short: MES_CORTO[mo],
-      full: `${MES_CORTO[mo]} ${yr}`,
+      full: `${MES_CORTO[mo]} ${selYear}`,
       from: dstr(d0),
       to: dstr(d1)
     });
   }
 
-  const [reps, set] = await Promise.all([
-    Promise.all(periods.map(p => q(db.rpc('reporte_resumen', {p_from: p.from, p_to: p.to})))),
-    q(db.from('settings').select('business_name,business_phone').eq('id', 1).single()).catch(() => ({}))
-  ]);
+  const reps = await Promise.all(periods.map(p => q(db.rpc('reporte_resumen', {p_from: p.from, p_to: p.to}))));
 
   const rows = periods.map((p, idx) => {
     const r = reps[idx] || {};
@@ -2009,6 +2026,7 @@ async function viewEvolucionMensual() {
     };
   });
 
+  const nMonths = rows.length;
   const sumOf = (k) => Math.round(rows.reduce((a, x) => a + Number(x[k] || 0), 0) * 100) / 100;
   const tot = {
     ventas: sumOf('ventas'),
@@ -2017,7 +2035,7 @@ async function viewEvolucionMensual() {
     sueldos: sumOf('sueldos'),
     utilidad: sumOf('utilidad')
   };
-  const avgOf = (k) => rows.length ? (tot[k] / rows.length) : 0;
+  const avgOf = (k) => nMonths ? (tot[k] / nMonths) : 0;
   const totMargin = tot.ventas > 0 ? (tot.utilidad / tot.ventas * 100) : 0;
   const showSueldos = tot.sueldos > 0.005 || (typeof hasMod === 'function' && hasMod('payroll'));
   const hasProdMod = typeof hasMod === 'function' && hasMod('production');
@@ -2034,6 +2052,7 @@ async function viewEvolucionMensual() {
   };
   const curRow = rows[rows.length - 1] || {};
   const prevRow = rows.length >= 2 ? rows[rows.length - 2] : null;
+  const rangeLabel = rows.length === 1 ? rows[0].full : `${rows[0].full} a ${curRow.full}`;
 
   const renderEvoCard = ({key, title, sub, tone, signed = false, lowerBetter = false}) => {
     const vals = rows.map(r => Number(r[key] || 0));
@@ -2060,9 +2079,8 @@ async function viewEvolucionMensual() {
 
     let chartHtml = '';
     if (allZero) {
-      chartHtml = `<p class="mut" style="margin:.35rem 0 0;font-size:.84rem">Sin movimientos registrados en estos ${nMonths} meses.</p>`;
+      chartHtml = `<p class="mut" style="margin:.35rem 0 0;font-size:.84rem">Sin movimientos registrados en ${selYear}.</p>`;
     } else if (hasNeg) {
-      // Gráfica con línea central de cero: verde hacia arriba (ganancia), rojo hacia abajo (pérdida)
       chartHtml = `<div class="evo-chart split" data-evc="${key}">
         ${rows.map((r, i) => {
           const v = Number(r[key] || 0);
@@ -2117,13 +2135,13 @@ async function viewEvolucionMensual() {
   ];
 
   $('#view').innerHTML = `
-    <div class="chips sub" id="evRange">
-      ${[3, 6, 12].map(n => `<button type="button" data-m="${n}" class="${n === nMonths ? 'on' : ''}">Últimos ${n} meses</button>`).join('')}
+    <div class="chips sub" id="evYear">
+      ${years.map(y => `<button type="button" data-y="${y}" class="${y === selYear ? 'on' : ''}">${y === cy ? `${y} (Este año)` : y}</button>`).join('')}
     </div>
 
     <div class="card stack" style="padding:.85rem 1rem">
       <div class="title-row">
-        <span class="mut">Evolución: <b>${esc(rows[0].full)}</b> a <b>${esc(curRow.full)}</b></span>
+        <span class="mut">Evolución <b>${selYear}</b>: <b>${esc(rangeLabel)}</b>${isCurYear ? ` <small>(${nMonths} ${nMonths === 1 ? 'mes' : 'meses'})</small>` : ''}</span>
         <button type="button" class="lnk" id="evWa" style="padding:0">WhatsApp</button>
       </div>
       <div class="evo-eq">
@@ -2141,7 +2159,7 @@ async function viewEvolucionMensual() {
     ${renderEvoCard({key: 'utilidad', title: 'Utilidad neta', sub: `Resultado final: Ventas − Costo − Gastos${showSueldos ? ' − Sueldos' : ''}`, tone: 'profit', signed: true})}
 
     <div class="card">
-      <h2>Comparativo mes a mes</h2>
+      <h2>Comparativo mes a mes (${selYear})</h2>
       <div class="scroll">
         <table>
           <thead>
@@ -2166,7 +2184,7 @@ async function viewEvolucionMensual() {
               <td class="n">${r.ventas > 0 ? fmt(r.margen, 0) + '%' : '—'}</td>
             </tr>`).join('')}
             <tr style="font-weight:800;border-top:2px solid var(--line)">
-              <td>Total (${nMonths}m)</td>
+              <td>Total ${selYear} (${nMonths} ${nMonths === 1 ? 'mes' : 'meses'})</td>
               <td class="n">${U(tot.ventas)}</td>
               <td class="n">${U(tot.costo)}</td>
               <td class="n">${U(tot.gastos)}</td>
@@ -2179,9 +2197,10 @@ async function viewEvolucionMensual() {
       </div>
     </div>`;
 
-  $('#evRange').onclick = (e) => {
-    const b = e.target.closest('[data-m]'); if (!b) return;
-    EV.months = Number(b.dataset.m) || 6;
+  $('#evYear').onclick = (e) => {
+    const b = e.target.closest('[data-y]'); if (!b) return;
+    const yr = Number(b.dataset.y);
+    EV.year = yr === cy ? null : yr;
     render();
   };
 
@@ -2206,8 +2225,8 @@ async function viewEvolucionMensual() {
 
   $('#evWa').onclick = () => {
     const lines = [
-      `*EVOLUCIÓN MENSUAL (${nMonths} MESES) — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
-      `${rows[0].full} a ${curRow.full}`,
+      `*EVOLUCIÓN MENSUAL ${selYear} — ${String(set?.business_name || 'Mi negocio').toUpperCase()}*`,
+      rangeLabel,
       '',
       `• Ventas: ${U(tot.ventas)} (prom. ${U(avgOf('ventas'))}/mes)`,
       `• ${costTitle}: -${U(tot.costo)}`,
@@ -2232,7 +2251,7 @@ async function viewEvolucionMensual() {
       r.num_ventas
     ]);
     const totRow = [
-      `TOTAL (${nMonths} meses)`, tot.ventas, tot.costo, tot.gastos,
+      `TOTAL ${selYear} (${nMonths} ${nMonths === 1 ? 'mes' : 'meses'})`, tot.ventas, tot.costo, tot.gastos,
       ...(showSueldos ? [tot.sueldos] : []),
       tot.utilidad,
       tot.ventas > 0 ? Math.round(totMargin * 10) / 10 : 0,
@@ -2247,8 +2266,8 @@ async function viewEvolucionMensual() {
       Math.round(avgOf('utilidad') * 100) / 100,
       '', ''
     ];
-    await exportExcelSheets(`evolucion_mensual_${nMonths}m_${hoy}.xlsx`, [
-      {name: 'Evolucion Mensual', rows: [['EVOLUCIÓN MENSUAL DEL NEGOCIO', set?.business_name || 'Mi negocio'], ['Período', `${rows[0].full} a ${curRow.full}`], [], headers, ...dataRows, [], totRow, avgRow]}
+    await exportExcelSheets(`evolucion_mensual_${selYear}_${hoy}.xlsx`, [
+      {name: `Evolucion ${selYear}`, rows: [[`EVOLUCIÓN MENSUAL ${selYear}`, set?.business_name || 'Mi negocio'], ['Período', rangeLabel], [], headers, ...dataRows, [], totRow, avgRow]}
     ]);
   });
 }

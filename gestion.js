@@ -1750,9 +1750,9 @@ async function debtSheet(c) {
   const bi = S.bimoneda !== false;
 
   openSheet(esc(c.customer), `<form id="dcForm" class="stack"><p><b>Deuda total: ${fmtCur(total)}</b>${bi && S.rate ? ' (' + fmtSec(total * S.rate) + ' a la tasa de hoy)' : ''}</p>
-    <p class="mut" style="margin:0">Marca las ventas a cobrar. Si el abono no alcanza para todas, se saldan primero las más antiguas y la siguiente queda con abono.</p>
-    <div class="list" id="dcS">${sales.map(s => `<div class="item"><label class="chk" style="flex:1"><input type="checkbox" data-s="${s.id}" checked><span><b>Venta #${s.id}</b>
-      <small>${dmy(s.sale_date)}${s.due_date && s.due_date < hoy ? ' | <span class="bad">vencida</span>' : s.due_date ? ' | vence ' + dmy(s.due_date) : ''} | debe ${fmtCur(bal(s))}</small><small class="al" style="display:block"></small></span></label></div>`).join('')}</div>
+    <p class="mut" style="margin:0">Marca las ventas a cobrar (toca la flecha <b>&rsaquo;</b> si deseas abrir una venta). Si el abono no alcanza para todas, se saldan primero las más antiguas.</p>
+    <div class="list" id="dcS">${sales.map(s => `<div class="item dc-sale-row"><label class="chk" style="flex:1;min-width:0"><input type="checkbox" data-s="${s.id}" checked><span><b>Venta #${s.id}</b>
+      <small>${dmy(s.sale_date)}${s.due_date && s.due_date < hoy ? ' | <span class="bad">vencida</span>' : s.due_date ? ' | vence ' + dmy(s.due_date) : ''} | debe ${fmtCur(bal(s))}</small><small class="al" style="display:block"></small></span></label><button type="button" class="dc-go-sale" data-viewsale="${s.id}" data-nodelay="1" title="Abrir Venta #${s.id}" aria-label="Abrir Venta #${s.id}"><svg class="ic" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button></div>`).join('')}</div>
     <label>Cuenta<select name="acc">${acctOpts(accs)}</select></label>
     <small id="dcAccBal" style="display:block;margin-top:-.45rem"></small>
     <div id="dcRateW" class="${bi ? '' : 'hidden'}">
@@ -1812,6 +1812,16 @@ async function debtSheet(c) {
   const conv = () => { syncRateUI(); const nf = factor(), usd = pf ? (num(el.amount.value) || 0) / pf : selDebt(); pf = nf; if (nf > 0) el.amount.value = (usd * nf).toFixed(2); paint(); };
   fillM(); fill();
   $('#dcS').addEventListener('change', fill);
+  $('#dcS').addEventListener('click', (e) => {
+    const goBtn = e.target.closest('[data-viewsale]');
+    if (!goBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const sid = +goBtn.dataset.viewsale;
+    if (sid && typeof saleSheet === 'function') {
+      run(() => saleSheet(sid, {backLabel: '‹ Volver a deuda', onBack: () => debtSheet(c)}));
+    }
+  });
   el.acc.onchange = () => { fillM(); conv(); };
   if (el.rate) el.rate.oninput = conv;
   el.amount.oninput = paint;

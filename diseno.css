@@ -454,3 +454,10 @@ button.rate-chip-btn:active{transform:scale(.985)}
 /* Creación rápida inline de productos/ingredientes en Producción (v4.40) */
 .qp-inline{padding:.75rem .85rem;border-radius:12px;background:color-mix(in srgb,var(--pri) 6%,var(--card));border:1px solid color-mix(in srgb,var(--pri) 34%,var(--line));gap:.55rem}
 .fp-create-opt{border-style:dashed;border-color:color-mix(in srgb,var(--pri) 45%,var(--line));background:color-mix(in srgb,var(--pri) 5%,var(--card))}
+
+/* Botón flecha para abrir venta desde Por cobrar (v4.42) */
+.dc-sale-row{align-items:center;gap:.55rem}
+.dc-go-sale{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:none;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--pri);cursor:pointer;padding:0;transition:background .12s ease,border-color .12s ease,transform .1s ease}
+.dc-go-sale:hover{border-color:color-mix(in srgb,var(--pri) 50%,var(--line));background:color-mix(in srgb,var(--pri) 10%,var(--card))}
+.dc-go-sale:active{transform:scale(.95)}
+.dc-go-sale .ic{width:19px;height:19px}

@@ -928,12 +928,13 @@ async function viewHistVentas() {
   $('#hL').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) run(() => saleSheet(+b.dataset.id)); };
 }
 
-async function saleSheet(id) {
+async function saleSheet(id, opts = {}) {
   const d = await saleDetail(id), s = d.s, paid = covered(d), bal = s.total_usd - paid, anul = s.status === 'anulada';
   const canProfit = typeof staffCan === 'function' ? staffCan('ver_ganancias') : S.role !== 'vendedor';
   const canEdit = typeof staffCan === 'function' ? staffCan('anular_corregir') : S.role !== 'vendedor';
   const showBs = S.bimoneda !== false && Number(s.exchange_rate || S.rate || 0) > 0;
-  openSheet('Venta ' + (Number(id) < 0 ? 'LOC-' + Math.abs(id) + ' (Sin subir)' : '#' + id), `<p>${esc(s.parties?.name || 'Cliente general')} | ${dmy(s.sale_date)} | ${(s.doc_type === 'factura' || Number(s.tax_usd || 0) > 0) ? 'Con IVA' : 'Sin IVA'}${anul ? ' | <b class="warn">ANULADA</b>' : ''}</p>
+  const hasBack = typeof opts?.onBack === 'function';
+  openSheet('Venta ' + (Number(id) < 0 ? 'LOC-' + Math.abs(id) + ' (Sin subir)' : '#' + id), `${hasBack ? `<div style="margin:-.15rem 0 .5rem"><button type="button" class="lnk" id="sBackBtn" data-nodelay="1" style="padding:0;font-size:.86rem">${esc(opts.backLabel || '‹ Volver')}</button></div>` : ''}<p>${esc(s.parties?.name || 'Cliente general')} | ${dmy(s.sale_date)} | ${(s.doc_type === 'factura' || Number(s.tax_usd || 0) > 0) ? 'Con IVA' : 'Sin IVA'}${anul ? ' | <b class="warn">ANULADA</b>' : ''}</p>
     <div class="scroll"><table><thead><tr><th>Producto</th><th class="n">Cant.</th><th class="n">Precio</th><th class="n">Total</th></tr></thead><tbody>${d.items.map(i => `<tr><td>${esc(i.name)}</td><td class="n">${qty(i.quantity)}</td><td class="n">${fmt(i.unit_price_usd)}</td><td class="n">${fmt(i.quantity * i.unit_price_usd)}</td></tr>`).join('')}</tbody></table></div>
     <p>Subtotal ${fmtCur(s.subtotal_usd)} | Desc. ${fmtCur(s.discount_usd)} | IVA ${fmtCur(s.tax_usd)}<br><b>Total ${fmtCur(s.total_usd)}</b>${showBs ? ` (${fmtSec(s.total_usd * s.exchange_rate)})` : ''}<br>Pagado ${fmtCur(paid)}${!anul && bal > 0.01 ? ` | <span class="warn">Debe ${fmtCur(bal)}${showBs ? ' (' + fmtSec(bal * (S.rate || s.exchange_rate)) + ' a la tasa de hoy)' : ''}</span>` : ''}</p>
     ${d.pays.length ? `<div class="stack" id="sPaysList" style="gap:.35rem;margin:.55rem 0">
@@ -957,11 +958,12 @@ async function saleSheet(id) {
       ${d.items.length ? '<button class="btn ghost" id="sDup">Duplicar</button>' : ''}
       ${!anul && canEdit ? '<button class="btn ghost" id="sE">Corregir</button><button class="btn ghost" id="sR">Devolución</button><button class="btn ghost" id="sA" style="color:var(--bad)">Anular</button>' : ''}
     </div>`);
+  if (hasBack && $('#sBackBtn')) $('#sBackBtn').onclick = () => run(() => opts.onBack());
   $('#sT').onclick = () => run(() => showTicket(id));
   if ($('#sPaysList') && typeof paymentSheet === 'function') {
     $('#sPaysList').onclick = (e) => {
       const b = e.target.closest('[data-payid]');
-      if (b) run(() => paymentSheet(+b.dataset.payid, {backTo: () => saleSheet(id)}));
+      if (b) run(() => paymentSheet(+b.dataset.payid, {backTo: () => saleSheet(id, opts)}));
     };
   }
   if ($('#sDup')) {
