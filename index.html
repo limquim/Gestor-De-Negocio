@@ -179,7 +179,7 @@ const q = async (p) => { const {data, error} = await p; if (error) throw error; 
 
 // ---------- Tasa (USD y EUR BCV · fuente principal datos.cromstudio.com.ve/tasa + /dolar + respaldo DolarApi) ----------
 const activeRateCur = () => String(S.curCode || S.baseCurrency || 'USD').toUpperCase();
-const TS = {viewCur: null};
+const TS = {viewCur: null, showAllHist: false, focusManual: false};
 const AUTO_RATE_SRCS = new Set(['cromstudio', 'bcv_auto', 'bcv_backup']);
 
 function caracasClock() {
@@ -644,12 +644,20 @@ async function viewTasa() {
 
   const viewCur = TS.viewCur;
   const isDefault = viewCur === defCur;
+  const shortCurName = (c) => {
+    const code = String(c?.code || '').toUpperCase();
+    if (code === 'USD') return 'Dólar';
+    if (code === 'EUR') return 'Euro';
+    return String(c?.name || code).split(' ')[0];
+  };
   const viewObj = pickCurrs.find(c => String(c.code || '').toUpperCase() === viewCur)
-    || {code: viewCur, symbol: viewCur === 'EUR' ? '€' : (viewCur === 'USD' ? '$' : viewCur), name: viewCur === 'EUR' ? 'Euro' : (viewCur === 'USD' ? 'Dólar estadounidense' : viewCur)};
+    || {code: viewCur, symbol: viewCur === 'EUR' ? '€' : (viewCur === 'USD' ? '$' : viewCur), name: viewCur === 'EUR' ? 'Euro' : (viewCur === 'USD' ? 'Dólar' : viewCur)};
   const defObj = pickCurrs.find(c => String(c.code || '').toUpperCase() === defCur)
     || {code: defCur, symbol: curLabel(), name: defCur};
   const viewSym = String(viewObj.symbol || viewCur).trim();
   const defSym = String(defObj.symbol || curLabel()).trim();
+  const viewShort = shortCurName(viewObj);
+  const defShort = shortCurName(defObj);
 
   let shownRate = S.rate;
   let shownHist = S.rates || [];
@@ -666,100 +674,163 @@ async function viewTasa() {
 
   const today = caracasDate();
   const bcvSupported = ['USD', 'EUR'].includes(viewCur);
-  const srcLabel = (s) => s === 'cromstudio' ? 'BCV (CromStudio)' : s === 'bcv_auto' ? 'BCV (DolarApi)' : s === 'bcv_backup' ? 'BCV respaldo' : 'Manual';
-  const rows = shownHist.map(r => {
-    const isFut = String(r.rate_date || '') > today;
-    const isAct = rState.hasDual
-      ? ((rState.usingNext && rState.nextRow && r.id === rState.nextRow.id) || (!rState.usingNext && rState.curRow && r.id === rState.curRow.id))
-      : false;
-    return `<tr>
-      <td>${dmy(r.rate_date)}${isFut ? ' <span class="badge prep" style="font-size:.66rem">Próxima</span>' : ''}${isAct ? ' <span class="badge ok" style="font-size:.66rem">Activa</span>' : ''}</td>
-      <td class="n">${fmt(r.rate, 4)}</td>
-      <td>${srcLabel(r.source)}</td>
-    </tr>`;
-  }).join('');
+  const isAuto = isDefault && bcvSupported && S.mode === 'auto';
+  const srcShort = (s) => (s === 'cromstudio' || s === 'bcv_auto' || s === 'bcv_backup') ? 'BCV' : 'Manual';
+  const activeRow = rState.usingNext ? rState.nextRow : (rState.curRow || shownHist[0] || null);
+
+  let badgeTxt = 'Solo consulta', badgeCls = '';
+  if (isDefault) {
+    if (S.mode === 'manual' || !bcvSupported) {
+      badgeTxt = 'Manual';
+      badgeCls = 'low';
+    } else if (rState.hasDual && rState.usingNext) {
+      badgeTxt = 'BCV Adelantada';
+      badgeCls = 'prep';
+    } else {
+      badgeTxt = 'BCV Auto';
+      badgeCls = 'ok';
+    }
+  }
+
+  const metaTxt = activeRow
+    ? `${rState.usingNext ? 'Adelantada para' : 'Vigente:'} ${rateDayLabel(activeRow.rate_date)} · ${srcShort(activeRow.source)}`
+    : 'Aún no hay una tasa registrada';
 
   const curDayTxt = rState.curRow ? rateDayLabel(rState.curRow.rate_date) : 'vigente';
   const nextDayTxt = rState.nextRow ? rateDayLabel(rState.nextRow.rate_date) : 'próximo día hábil';
-  const dualCard = (rState.hasDual && bcvSupported) ? `
-    <div class="cat-inline stack" id="tsDualBox" style="gap:.5rem">
+
+  const dualBlock = (rState.hasDual && bcvSupported) ? `
+    <div class="ts-dual stack" id="tsDualBox">
       <div class="title-row" style="gap:.4rem">
-        <b style="font-size:.9rem">Tasa del ${esc(nextDayTxt)} ya publicada</b>
-        <span class="badge ${rState.usingNext ? 'prep' : 'ok'}" style="font-size:.7rem">${rState.usingNext ? 'Adelantada' : 'Vigente activa'}</span>
+        <span class="ts-dual-title">Tasa del ${esc(nextDayTxt)} publicada</span>
+        <span class="badge ${rState.usingNext ? 'prep' : 'ok'}" style="font-size:.68rem">${rState.usingNext ? 'Adelantada' : 'Vigente activa'}</span>
       </div>
-      <div class="stack" style="gap:.22rem;font-size:.86rem">
-        <div class="rl" style="padding:.22rem 0">
-          <span>Vigente (${esc(curDayTxt)})${!rState.usingNext ? ' <span class="badge ok" style="font-size:.65rem">Activa</span>' : ''}</span>
+      <div class="ts-dual-grid">
+        <div class="ts-dual-opt ${!rState.usingNext ? 'on' : ''}">
+          <small>Vigente · ${esc(curDayTxt)}</small>
           <b>${fmtSec(rState.curRow.rate, 4)}</b>
         </div>
-        <div class="rl" style="padding:.22rem 0;border:0">
-          <span>Publicada (${esc(nextDayTxt)})${rState.usingNext ? ' <span class="badge ok" style="font-size:.65rem">Activa</span>' : ''}</span>
+        <div class="ts-dual-opt ${rState.usingNext ? 'on' : ''}">
+          <small>Próxima · ${esc(nextDayTxt)}</small>
           <b>${fmtSec(rState.nextRow.rate, 4)}</b>
         </div>
       </div>
-      <div class="row" style="margin:0">
-        <button type="button" class="btn ${rState.usingNext ? 'ghost' : ''}" id="tsToggleNext" data-nodelay="1" style="min-height:40px;font-size:.88rem">
-          ${rState.usingNext ? `Volver a la tasa del ${esc(curDayTxt)}` : `Adelantar tasa del ${esc(nextDayTxt)} ahora`}
-        </button>
-      </div>
-      <small class="mut" style="display:block;line-height:1.35">Este cambio aplica solo hasta el <b>${esc(nextDayTxt)}</b> y mantiene activo tu modo automático.</small>
+      <button type="button" class="btn ${rState.usingNext ? 'ghost' : ''}" id="tsToggleNext" data-nodelay="1" style="min-height:40px;font-size:.88rem">
+        ${rState.usingNext ? `Volver a la tasa del ${esc(curDayTxt)}` : `Adelantar tasa del ${esc(nextDayTxt)}`}
+      </button>
+      <small class="mut" style="text-align:center;display:block">Aplica solo hasta el ${esc(nextDayTxt)} · Mantiene tu modo automático</small>
     </div>` : '';
 
   const wkndPol = S.wkndPolicy || 'friday';
-  const wkndCard = (isDefault && bcvSupported && S.mode === 'auto') ? `
-    <div class="stack" style="gap:.35rem;padding:.65rem .75rem;border-radius:12px;background:var(--bg);border:1px solid var(--line)">
-      <span style="font-size:.84rem;font-weight:700;color:var(--mut)">Cuando el BCV publique la tasa del lunes (viernes tarde / fin de semana):</span>
-      <div class="v-seg" id="tsWkndPol" role="group" aria-label="Preferencia de tasa de fin de semana">
-        <button type="button" data-wpol="friday" class="${wkndPol !== 'monday' ? 'on' : ''}">Mantener del viernes</button>
-        <button type="button" data-wpol="monday" class="${wkndPol === 'monday' ? 'on' : ''}">Adelantar del lunes</button>
+  const refreshIco = '<svg class="ic" style="width:17px;height:17px" viewBox="0 0 24 24"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+
+  const modeCard = isDefault ? `
+    <div class="card stack" style="gap:.7rem">
+      <div class="title-row" style="gap:.4rem">
+        <h2 style="margin:0">Modo de actualización</h2>
       </div>
-      <small class="mut" style="display:block;line-height:1.35">${wkndPol === 'monday'
-        ? 'Apenas salga la tasa del lunes el viernes en la tarde, la app la activará de una vez.'
-        : 'Predeterminado: mantiene la tasa del viernes durante todo el fin de semana y cambia sola el lunes (siempre podrás adelantarla en 1 toque arriba).'}</small>
-    </div>` : '';
+      ${bcvSupported ? `
+        <div class="v-seg" id="tsModeSeg" role="group" aria-label="Modo de tasa">
+          <button type="button" data-mode="auto" class="${S.mode === 'auto' ? 'on' : ''}">Automática (BCV)</button>
+          <button type="button" data-mode="manual" class="${S.mode !== 'auto' ? 'on' : ''}">Manual</button>
+        </div>` : ''}
+      ${isAuto ? `
+        <small class="mut" style="display:block;line-height:1.35">La tasa se sincroniza sola con el BCV cada día.</small>
+        <details class="v-more" id="tsWkndMore">
+          <summary>
+            <span><b>Fin de semana (tasa del lunes)</b></span>
+            <small class="mut">${wkndPol === 'monday' ? 'Adelantar lunes' : 'Mantener viernes'}</small>
+          </summary>
+          <div class="stack" style="margin-top:.6rem;gap:.5rem">
+            <div class="v-seg" id="tsWkndPol" role="group" aria-label="Preferencia de tasa de fin de semana">
+              <button type="button" data-wpol="friday" class="${wkndPol !== 'monday' ? 'on' : ''}">Mantener del viernes</button>
+              <button type="button" data-wpol="monday" class="${wkndPol === 'monday' ? 'on' : ''}">Adelantar del lunes</button>
+            </div>
+            <small class="mut" style="display:block;line-height:1.35">${wkndPol === 'monday'
+              ? 'Cuando el BCV publique la tasa del lunes el viernes en la tarde, la app la activará de inmediato.'
+              : 'Mantiene la tasa del viernes durante sábado y domingo y cambia sola el lunes (siempre podrás adelantarla arriba en 1 toque).'}</small>
+            <small class="mut" style="display:block;opacity:.85">Fuente BCV: CromStudio · Respaldo automático: DolarApi</small>
+          </div>
+        </details>
+      ` : `
+        <form id="rForm" class="stack" style="gap:.55rem">
+          <label style="margin:0">Tasa manual (${esc(secSym())} por 1 ${esc(viewSym)})
+            <div class="row" style="margin:.25rem 0 0;gap:.45rem">
+              <input name="rate" id="tsManInp" type="number" step="0.0001" min="0.0001" placeholder="${shownRate ? fmt(shownRate, 4) : 'Ej: 52.40'}" required style="margin:0">
+              <button class="btn" type="submit" style="flex:none;padding:.55rem 1.05rem">Guardar</button>
+            </div>
+          </label>
+          <small class="mut" style="display:block;line-height:1.35">${bcvSupported
+            ? 'La tasa quedará fija hasta que la cambies o vuelvas a Automática (BCV).'
+            : `Para ${esc(viewCur)} la tasa se actualiza de forma manual.`}</small>
+        </form>
+      `}
+    </div>` : `
+    <div class="card stack" style="gap:.65rem">
+      <div class="title-row" style="gap:.5rem;align-items:center">
+        <div style="min-width:0">
+          <b style="font-size:.92rem;display:block">Solo estás consultando ${esc(viewShort)} (${esc(viewSym)})</b>
+          <small class="mut">Tu negocio sigue operando con <b>${esc(defShort)} (${esc(defSym)})</b>.</small>
+        </div>
+      </div>
+      <button type="button" class="btn" id="tsSetDefBtn" data-nodelay="1">Usar ${esc(viewShort)} (${esc(viewSym)}) como principal</button>
+      <details class="v-more">
+        <summary>
+          <span><b>Registrar tasa manual de ${esc(viewCur)}</b></span>
+          <small class="mut">Opcional</small>
+        </summary>
+        <form id="rForm" class="row" style="margin:.6rem 0 0;gap:.45rem">
+          <input name="rate" id="tsManInp" type="number" step="0.0001" min="0.0001" placeholder="${shownRate ? fmt(shownRate, 4) : `${esc(secSym())} por 1 ${esc(viewSym)}`}" required style="margin:0">
+          <button class="btn" type="submit" style="flex:none;padding:.55rem 1rem">Guardar</button>
+        </form>
+      </details>
+    </div>`;
+
+  const shownCount = TS.showAllHist ? shownHist.length : Math.min(5, shownHist.length);
+  const visHist = shownHist.slice(0, shownCount);
+  const rows = visHist.map(r => {
+    const isFut = String(r.rate_date || '') > today;
+    const isAct = activeRow && r.id === activeRow.id;
+    return `<tr>
+      <td>${dmy(r.rate_date)}${isFut ? ' <span class="badge prep" style="font-size:.64rem">Próxima</span>' : ''}${isAct ? ' <span class="badge ok" style="font-size:.64rem">Activa</span>' : ''}</td>
+      <td class="n"><b>${fmt(r.rate, 4)}</b></td>
+      <td class="mut">${srcShort(r.source)}</td>
+    </tr>`;
+  }).join('');
 
   $('#view').innerHTML = `
-  <div class="card stack">
-    <div class="title-row" style="align-items:flex-start;gap:.5rem">
-      <div>
-        <h2 style="margin-bottom:.2rem">${isDefault ? `Tasa predeterminada (${esc(secSym())} por 1 ${esc(viewSym)})` : `Consulta de tasa: ${esc(viewObj.name)} (${esc(secSym())} por 1 ${esc(viewSym)})`}</h2>
-        <small class="mut">${isDefault ? 'Esta es la tasa activa que se visualiza en la barra superior y se usa en tus operaciones.' : `Solo estás consultando ${esc(viewCur)}. Tu barra superior sigue usando ${esc(defObj.name)} (${esc(defSym)}).`}</small>
-      </div>
-      <span class="badge ${isDefault ? 'ok' : ''}" style="flex:none">${isDefault ? 'Predeterminada' : 'Solo consulta'}</span>
+  ${pickCurrs.length > 1 ? `<div class="v-seg ts-cur-seg" id="tsCurPick" style="margin-bottom:.75rem;grid-template-columns:repeat(${Math.min(pickCurrs.length, 3)},1fr)">
+    ${pickCurrs.map(c => {
+      const code = String(c.code || '').toUpperCase();
+      const isSel = code === viewCur;
+      const isDef = code === defCur;
+      return `<button type="button" data-tcur="${esc(code)}" class="${isSel ? 'on' : ''}">${esc(shortCurName(c))} (${esc(c.symbol || code)})${isDef ? ' ★' : ''}</button>`;
+    }).join('')}
+  </div>` : ''}
+
+  <div class="card stack ts-hero-card">
+    <div class="title-row" style="gap:.45rem;align-items:center">
+      <span class="ts-pair">1 ${esc(viewShort)} (${esc(viewSym)})</span>
+      <span class="badge ${badgeCls}" style="flex:none">${esc(badgeTxt)}</span>
     </div>
-
-    ${pickCurrs.length > 1 ? `<div class="chips" id="tsCurPick">
-      ${pickCurrs.map(c => {
-        const code = String(c.code || '').toUpperCase();
-        const isSel = code === viewCur;
-        const isDef = code === defCur;
-        return `<button type="button" data-tcur="${esc(code)}" class="${isSel ? 'on' : ''}">${esc(c.name || code)} (${esc(c.symbol || code)})${isDef ? ' ★' : ''}</button>`;
-      }).join('')}
-    </div>` : ''}
-
-    <p class="big" style="margin:.1rem 0">${shownRate ? fmtSec(shownRate, 4) : 'Sin tasa registrada'}</p>
-
-    ${dualCard}
-
-    ${!isDefault ? `<div class="cat-inline stack" style="gap:.45rem">
-      <small class="mut" style="display:block;line-height:1.35">Ver esta divisa <b>no cambia</b> la tasa que usa tu negocio (hoy: <b>${esc(defObj.name)} · ${esc(defSym)}</b>). Si quieres pasar a trabajar con <b>${esc(viewObj.name)} (${esc(viewSym)})</b> en la barra superior, púlsalo aquí:</small>
-      <button type="button" class="btn" id="tsSetDefBtn" data-nodelay="1" style="min-height:42px;font-size:.9rem">Usar ${esc(viewObj.name)} (${esc(viewSym)}) como predeterminada</button>
-    </div>` : ''}
-
-    ${isDefault ? `<div class="radios">
-      <label><input type="radio" name="mode" value="auto" ${S.mode === 'auto' ? 'checked' : ''}> Automática (BCV)</label>
-      <label><input type="radio" name="mode" value="manual" ${S.mode === 'manual' ? 'checked' : ''}> Manual</label></div>` : ''}
-
-    ${wkndCard}
-
-    ${bcvSupported ? `<div class="row" style="margin:0"><button class="btn ghost" data-act="bcv" data-bcv-cur="${esc(viewCur)}">Traer tasa BCV (${esc(viewCur)}) ahora</button></div>
-    <small class="mut" style="display:block">Fuente principal: <b>datos.cromstudio.com.ve/tasa</b> (y <code>/dolar</code>) · Respaldo automático: DolarApi BCV</small>` : `<p class="mut" style="margin:0">Para <b>${esc(viewCur)}</b> ingresa la tasa manual abajo.</p>`}
-
-    <form id="rForm" class="row" style="margin:0"><input name="rate" type="number" step="0.0001" min="0.0001" placeholder="Tasa manual (${esc(secSym())} por 1 ${esc(viewSym)})" required><button class="btn" type="submit">Guardar tasa manual</button></form>
-    <p class="mut" style="margin:0">${isDefault ? 'Al guardar una tasa manual, el sistema pasa a modo manual y la usa en todo.' : `Guarda una tasa manual solo para el historial de ${esc(viewCur)} (sin cambiar tu moneda predeterminada).`}</p>
+    <div class="ts-rate-wrap">
+      <div class="ts-rate-big">${shownRate ? fmtSec(shownRate, 4) : 'Sin tasa'}</div>
+      <small class="mut">${esc(metaTxt)}</small>
+    </div>
+    ${bcvSupported ? `<button type="button" class="btn ${isAuto || !isDefault ? '' : 'ghost'} ts-sync-btn" data-act="bcv" data-bcv-cur="${esc(viewCur)}">${refreshIco}<span>Actualizar tasa BCV (${esc(viewCur)})</span></button>` : ''}
+    ${dualBlock}
   </div>
-  <div class="card"><h2>Historial (${esc(viewCur)})</h2>
-    ${rows ? `<div class="scroll"><table><thead><tr><th>Fecha</th><th class="n">Tasa</th><th>Origen</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="mut">Aún no hay tasas guardadas para esta moneda.</p>'}</div>`;
+
+  ${modeCard}
+
+  <div class="card stack" style="gap:.55rem">
+    <div class="title-row" style="gap:.4rem">
+      <h2 style="margin:0">Historial (${esc(viewCur)})</h2>
+      ${shownHist.length ? `<small class="mut">${shownHist.length} ${shownHist.length === 1 ? 'registro' : 'registros'}</small>` : ''}
+    </div>
+    ${rows ? `<div class="scroll"><table class="ts-hist-tbl"><thead><tr><th>Fecha</th><th class="n">Tasa (${esc(secSym())})</th><th>Origen</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="mut" style="margin:0">Aún no hay tasas guardadas para esta moneda.</p>'}
+    ${shownHist.length > 5 ? `<button type="button" class="lnk" id="tsHistToggle" data-nodelay="1" style="align-self:center;padding:.15rem .4rem;font-size:.84rem">${TS.showAllHist ? 'Mostrar menos' : `Ver los ${shownHist.length} registros`}</button>` : ''}
+  </div>`;
 
   if ($('#tsCurPick')) {
     $('#tsCurPick').onclick = (e) => {
@@ -767,7 +838,23 @@ async function viewTasa() {
       const nextCode = b.dataset.tcur;
       if (nextCode === TS.viewCur) return;
       TS.viewCur = nextCode;
+      TS.showAllHist = false;
       render();
+    };
+  }
+  if ($('#tsModeSeg')) {
+    $('#tsModeSeg').onclick = (e) => {
+      const b = e.target.closest('[data-mode]'); if (!b) return;
+      const nextMode = b.dataset.mode;
+      if (nextMode === S.mode) return;
+      run(async () => {
+        await q(db.from('settings').update({rate_mode: nextMode, rate_weekend_override: null, updated_at: new Date().toISOString()}).eq('id', 1));
+        await loadRate();
+        if (nextMode === 'auto') await autoRate();
+        TS.focusManual = nextMode === 'manual';
+        toast(nextMode === 'auto' ? 'Modo automático (BCV) activado' : 'Modo manual activado');
+        render();
+      });
     };
   }
   if ($('#tsToggleNext') && rState.hasDual && rState.nextRow) {
@@ -803,30 +890,40 @@ async function viewTasa() {
   }
   if ($('#tsSetDefBtn')) {
     $('#tsSetDefBtn').onclick = () => run(async () => {
-      if (!confirm(`¿Establecer ${viewObj.name} (${viewSym}) como tu moneda y tasa predeterminada?\n\nA partir de ahora se mostrará en la barra superior y se usará en tus operaciones.`)) return;
+      if (!confirm(`¿Usar ${viewShort} (${viewSym}) como tu moneda y tasa principal?\n\nSe mostrará en la barra superior y se aplicará en tus operaciones.`)) return;
       if (typeof setDefaultBaseCurrency === 'function') {
         await setDefaultBaseCurrency({code: viewCur, symbol: viewSym, name: viewObj.name});
       }
       TS.viewCur = viewCur;
-      toast(`Moneda y tasa predeterminada cambiada a ${viewObj.name} (${viewSym})`);
+      toast(`Moneda principal cambiada a ${viewShort} (${viewSym})`);
       render();
     });
   }
-  $('#rForm').onsubmit = (e) => {
-    e.preventDefault();
-    const rate = +new FormData(e.target).get('rate');
-    run(async () => {
-      await q(db.from('exchange_rates').insert({currency: viewCur, rate, rate_date: caracasDate(), source: 'manual'}));
-      if (isDefault) {
-        await q(db.from('settings').update({rate_mode: 'manual', rate_weekend_override: null, updated_at: new Date().toISOString()}).eq('id', 1));
-        await loadRate();
-        toast(`Tasa manual (${viewCur}) guardada y activada`);
-      } else {
-        toast(`Tasa manual de ${viewCur} guardada (tu predeterminada sigue siendo ${defCur})`);
-      }
-      render();
-    });
-  };
+  if ($('#tsHistToggle')) {
+    $('#tsHistToggle').onclick = () => { TS.showAllHist = !TS.showAllHist; render(); };
+  }
+  if ($('#rForm')) {
+    $('#rForm').onsubmit = (e) => {
+      e.preventDefault();
+      const rate = +new FormData(e.target).get('rate');
+      if (!(rate > 0)) return toast('Ingresa una tasa mayor que cero', true);
+      run(async () => {
+        await q(db.from('exchange_rates').insert({currency: viewCur, rate, rate_date: caracasDate(), source: 'manual'}));
+        if (isDefault) {
+          await q(db.from('settings').update({rate_mode: 'manual', rate_weekend_override: null, updated_at: new Date().toISOString()}).eq('id', 1));
+          await loadRate();
+          toast(`Tasa manual (${viewCur}) guardada y activada`);
+        } else {
+          toast(`Tasa manual de ${viewCur} guardada (tu principal sigue siendo ${defCur})`);
+        }
+        render();
+      });
+    };
+    if (TS.focusManual) {
+      TS.focusManual = false;
+      setTimeout(() => $('#tsManInp')?.focus(), 40);
+    }
+  }
 }
 
 // ---------- Navegación ----------

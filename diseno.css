@@ -461,3 +461,18 @@ button.rate-chip-btn:active{transform:scale(.985)}
 .dc-go-sale:hover{border-color:color-mix(in srgb,var(--pri) 50%,var(--line));background:color-mix(in srgb,var(--pri) 10%,var(--card))}
 .dc-go-sale:active{transform:scale(.95)}
 .dc-go-sale .ic{width:19px;height:19px}
+
+/* Panel Tasa del dólar organizado (v4.43) */
+.ts-hero-card{gap:.75rem}
+.ts-pair{font-size:.86rem;font-weight:700;color:var(--mut)}
+.ts-rate-wrap{display:grid;gap:.18rem;padding:.15rem 0}
+.ts-rate-big{font-size:2rem;font-weight:800;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--ink)}
+.ts-sync-btn{display:inline-flex;align-items:center;justify-content:center;gap:.45rem}
+.ts-dual{padding:.75rem .85rem;border-radius:14px;background:color-mix(in srgb,var(--pri) 6%,var(--bg));border:1px solid color-mix(in srgb,var(--pri) 26%,var(--line));gap:.55rem}
+.ts-dual-title{font-size:.86rem;font-weight:800;color:var(--ink)}
+.ts-dual-grid{display:grid;grid-template-columns:1fr 1fr;gap:.45rem}
+.ts-dual-opt{padding:.52rem .65rem;border-radius:10px;background:var(--card);border:1px solid var(--line);min-width:0}
+.ts-dual-opt.on{border-color:var(--pri);box-shadow:0 0 0 1px color-mix(in srgb,var(--pri) 35%,transparent)}
+.ts-dual-opt small{display:block;font-size:.72rem;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ts-dual-opt b{display:block;font-size:.94rem;margin-top:.12rem;font-variant-numeric:tabular-nums}
+.ts-hist-tbl th,.ts-hist-tbl td{padding:.48rem .5rem;font-size:.86rem}
